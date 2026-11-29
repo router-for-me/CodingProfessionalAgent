@@ -10,7 +10,7 @@ import { getHashRoutePathname } from '@cpa/plugin-ui'
 import { getHostBridge, subscribeHostNativeEvents, onHostReconnect } from '@/application/services/hostTransport'
 import { registerHostAgentController } from '@/application/services/createHostServices'
 import type { SessionDelegateRunRequest } from '@/features/agent-runtime/native/types'
-import { clearForkedSessionPromptState, waitForForkedSessionPrompt } from '@/features/agent-runtime/session/forkSession'
+import { clearForkedSessionPromptState, isForkedSession, waitForForkedSessionPrompt } from '@/features/agent-runtime/session/forkSession'
 import {
     createContext,
     createElement,
@@ -116,6 +116,8 @@ export type AgentSendPayload = {
     queuedUserEntryIds?: string[]
     /** Original retry start time, preserved across worktree setup and delegation. */
     userEntryCreatedAt?: number
+    /** Explicit from-0 session creation intent captured prior to browser optimistic writes. */
+    isNewSession?: boolean
     followUpMode?: 'steer' | 'queue'
     isQueuedExecution?: boolean
     modelId?: string
@@ -1359,6 +1361,7 @@ async function executeDelegateRun(
             userEntryId: req.userEntryId,
             requestId: req.requestId,
             userEntryCreatedAt: req.userEntryCreatedAt,
+            isNewSession: req.isNewSession,
             skillReferences: req.skillReferences,
             followUpMode: req.followUpMode,
             onRunFinish: markDelegateRunFinished,
@@ -1540,6 +1543,88 @@ function broadcastFollowUpPending(entry: UserEntry, runId: string): void {
         pendingStatus: entry.pendingStatus,
         createdAt: entry.createdAt,
     })
+}
+
+function isDelegatedFirstPromptAt(
+    session: Session | undefined,
+    entries: readonly ConversationEntry[],
+    payload: Pick<AgentSendPayload, 'isNewSession' | 'userEntryId' | 'userEntryCreatedAt'>,
+): boolean {
+    if (payload.isNewSession !== true || !payload.userEntryId) {
+        return false
+    }
+    const matchingUserEntry = entries.find(
+        (entry): entry is UserEntry =>
+            entry.kind === 'user' && entry.id === payload.userEntryId,
+    )
+    if (matchingUserEntry) {
+        return (
+            session?.firstPromptAt === matchingUserEntry.createdAt ||
+            (typeof payload.userEntryCreatedAt === 'number' &&
+                session?.firstPromptAt === payload.userEntryCreatedAt)
+        )
+    }
+    return (
+        typeof payload.userEntryCreatedAt === 'number' &&
+        session?.firstPromptAt === payload.userEntryCreatedAt
+    )
+}
+
+function hasPriorHistoryBeforeTurn(
+    sessionId: string | null | undefined,
+    session: Session | undefined,
+    entries: readonly ConversationEntry[],
+    payload: Pick<
+        AgentSendPayload,
+        'editMessageId' | 'isNewSession' | 'userEntryId' | 'userEntryCreatedAt'
+    >,
+): boolean {
+    if (
+        payload.editMessageId ||
+        session?.pendingSystemPromptFrom ||
+        (sessionId && isForkedSession(sessionId)) ||
+        payload.isNewSession === false
+    ) {
+        return true
+    }
+    const allowOwnDelegatedUserEntry =
+        payload.isNewSession === true && Boolean(payload.userEntryId)
+    const ownIndex = allowOwnDelegatedUserEntry
+        ? entries.findIndex(
+              (entry) =>
+                  entry.kind === 'user' && entry.id === payload.userEntryId,
+          )
+        : -1
+    const hasBlockingEntry =
+        ownIndex >= 0
+            ? entries.some((entry, idx) => {
+                  if (idx === ownIndex) {
+                      return false
+                  }
+                  if (idx < ownIndex) {
+                      return !(
+                          entry.kind === 'user' &&
+                          entry.pendingStatus === 'queue'
+                      )
+                  }
+                  // Trailing optimistic user messages sent before the first turn executed
+                  // do not turn the first turn into an existing conversation, but any
+                  // non-user entry (assistant/tool/compaction) indicates prior execution.
+                  return entry.kind !== 'user'
+              })
+            : entries.some(
+                  (entry) =>
+                      !(entry.kind === 'user' && entry.pendingStatus === 'queue'),
+              )
+    if (hasBlockingEntry) {
+        return true
+    }
+    if (typeof session?.firstPromptAt === 'number' && session.firstPromptAt > 0) {
+        if (!isDelegatedFirstPromptAt(session, entries, payload)) {
+            return true
+        }
+    }
+    return false
 }
 
 function markSteerQueued(steer: UserEntry): UserEntry {
@@ -2215,6 +2300,7 @@ interface PrepareExecutionRunParams {
     signal: AbortSignal
     allowSetup?: boolean
     resumeSubAgentsOnly?: boolean
+    isNewSession?: boolean
 }
 
 type PrepareExecutionRunResult =
@@ -2253,6 +2339,7 @@ async function prepareExecutionRun(
                 localMemoryEnabled: params.settings.localMemoryEnabled,
                 scheduleId: params.scheduleId ?? null,
                 sessionId: params.sessionId,
+                isNewSession: params.isNewSession,
                 resumeSubAgentsOnly: params.resumeSubAgentsOnly,
                 subagentsSettings: params.settings.subagents,
                 skillsSettings: params.settings.skills,
@@ -2388,6 +2475,7 @@ async function prepareExecutionRun(
             localMemoryEnabled: params.settings.localMemoryEnabled,
             scheduleId: params.scheduleId ?? null,
             sessionId: params.sessionId,
+            isNewSession: params.isNewSession,
             resumeSubAgentsOnly: params.resumeSubAgentsOnly,
             subagentsSettings: params.settings.subagents,
             skillsSettings: params.settings.skills,
@@ -2716,6 +2804,7 @@ export function useAgentStream(
                     workLocation: session?.workLocation,
                     projectPaths,
                     branch: session?.branch,
+                    isNewSession: false,
                     environmentId: session?.environmentId,
                     scheduleId: session?.scheduleId ?? null,
                     signal: ac.signal,
@@ -3158,6 +3247,22 @@ export function useAgentStream(
             let boundRunId: string | null = null
             let streamStarted = false
 
+            const prePrepareEntries = targetSessionId
+                ? useMessageStore.getState().getEntries(targetSessionId)
+                : []
+            const isDefinitelyExistingBeforePrepare = hasPriorHistoryBeforeTurn(
+                targetSessionId,
+                targetSession,
+                prePrepareEntries,
+                payload,
+            )
+            const initialPrepareIsNewSession: boolean | undefined =
+                isDefinitelyExistingBeforePrepare
+                    ? false
+                    : !targetSessionId || payload.isNewSession === true
+                      ? true
+                      : undefined
+
             try {
                 // Preflight first — no session/user side effects on failure.
                 // Pass signal into prepare (service aborts each await) and keep
@@ -3184,6 +3289,7 @@ export function useAgentStream(
                         localMemoryEnabled: settings.localMemoryEnabled,
                         scheduleId: payload.scheduleId ?? targetSession?.scheduleId ?? null,
                         sessionId: targetSessionId ?? null,
+                        isNewSession: initialPrepareIsNewSession,
                         subagentsSettings: settings.subagents,
                         skillsSettings: settings.skills,
                         gitSettings: settings.git,
@@ -3308,12 +3414,20 @@ export function useAgentStream(
                 boundSessionId = sessionId
 
                 // Append user entry immediately so UI displays user message and setup card
-                const effectiveEffort = useSessionStore
+                const sessionBeforeMutation = useSessionStore
                     .getState()
-                    .sessions.find((s) => s.id === sessionId)?.reasoningEffort ?? settings.reasoningLevel
+                    .sessions.find((s) => s.id === sessionId)
+                const effectiveEffort =
+                    sessionBeforeMutation?.reasoningEffort ?? settings.reasoningLevel
                 const existingEntries = useMessageStore
                     .getState()
                     .getEntries(sessionId)
+                const isFreshMainSession = !hasPriorHistoryBeforeTurn(
+                    sessionId,
+                    sessionBeforeMutation,
+                    existingEntries,
+                    payload,
+                )
                 let priorEntries: ConversationEntry[]
                 let userEntry: UserEntry
                 let activatedUserEntries: UserEntry[] = []
@@ -3445,6 +3559,7 @@ export function useAgentStream(
                         scheduleId: payload.scheduleId ?? targetSession?.scheduleId ?? null,
                         signal: ac.signal,
                         allowSetup: true,
+                        isNewSession: isFreshMainSession,
                     })
                     if (!prepResult.ok || !prepResult.prepared) {
                         flushFlightFinishCallbacks(rt, token, false)
@@ -3553,6 +3668,7 @@ export function useAgentStream(
                             runId: boundRunId!,
                             entries,
                             userEntry,
+                            isNewSession: isFreshMainSession,
                             signal: ac.signal,
                             onSystemPromptBuildChange: reportSystemPromptBuild(rt, boundSessionId!, boundRunId!, token),
                             getRuntimeSettings: createRuntimeSettingsResolver(boundSessionId!),
@@ -3917,6 +4033,7 @@ export function useAgentStream(
                           requestId: input.requestId,
                           queuedUserEntryIds: input.queuedUserEntryIds,
                           userEntryCreatedAt: input.userEntryCreatedAt,
+                          isNewSession: input.isNewSession,
                           followUpMode: input.followUpMode,
                           isQueuedExecution: input.isQueuedExecution,
                           modelId: input.modelId,
@@ -4044,9 +4161,18 @@ export function useAgentStream(
                     speed: settings.speed,
                 })
 
-                const effectiveEffort = useSessionStore
+                const preMutationSession = useSessionStore
                     .getState()
-                    .sessions.find((s) => s.id === sessionId)?.reasoningEffort ?? settings.reasoningLevel
+                    .sessions.find((s) => s.id === sessionId)
+                const preMutationEntries = useMessageStore.getState().getEntries(sessionId)
+                const delegatedIsNewSession = !hasPriorHistoryBeforeTurn(
+                    sessionId,
+                    preMutationSession,
+                    preMutationEntries,
+                    payload,
+                )
+                const effectiveEffort =
+                    preMutationSession?.reasoningEffort ?? settings.reasoningLevel
                 let userEntry: UserEntry
                 if (payload.editMessageId) {
                     const existingEntries = useMessageStore.getState().getEntries(sessionId)
@@ -4165,6 +4291,7 @@ export function useAgentStream(
                             editMessageId: payload.editMessageId,
                             userEntryId: userEntry.id,
                             userEntryCreatedAt: userEntry.createdAt,
+                            isNewSession: delegatedIsNewSession,
                             skillReferences: userEntry.skillReferences,
                             followUpMode: payload.followUpMode,
                         })
@@ -4338,6 +4465,7 @@ export function useAgentStream(
                 workLocation: session.workLocation,
                 projectPaths: capturedProjectPaths,
                 branch: session.branch,
+                isNewSession: false,
                 environmentId: session.environmentId,
                 scheduleId: session.scheduleId ?? null,
                 signal: ac.signal,
@@ -4388,6 +4516,7 @@ export function useAgentStream(
                         sessionId: boundSessionId,
                         runId: boundRunId,
                         entries,
+                        isNewSession: false,
                         signal: ac.signal,
                         onSystemPromptBuildChange: reportSystemPromptBuild(rt, boundSessionId, boundRunId, token),
                         getRuntimeSettings: createRuntimeSettingsResolver(boundSessionId),

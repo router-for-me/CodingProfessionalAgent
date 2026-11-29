@@ -7960,4 +7960,225 @@ describe('useAgentStreamSync', () => {
 
         unmount()
     })
+
+    it('forwards browser isNewSession intent and preserves isNewSession=true on Desktop even when optimistic first userEntry and firstPromptAt are already loaded', async () => {
+        // 1. Browser sends first message of a brand-new session -> delegates with isNewSession: true
+        Object.defineProperty(navigator, 'userAgent', {
+            value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
+            configurable: true,
+        })
+
+        const browserHook = renderHook(() => useAgentStream(), {
+            wrapper: createWrapper(service),
+        })
+
+        let webSessionId: string | null = null
+        await act(async () => {
+            webSessionId = await browserHook.result.current.send('First prompt from web')
+        })
+        expect(webSessionId).toBeTruthy()
+        expect(delegateRunMock).toHaveBeenCalledTimes(1)
+        const firstDelegatedReq = delegateRunMock.mock.calls[0][0]
+        expect(firstDelegatedReq.isNewSession).toBe(true)
+
+        // Browser sends second message on the same session -> delegates with isNewSession: false
+        await act(async () => {
+            await browserHook.result.current.send({
+                sessionId: webSessionId!,
+                text: 'Second prompt from web',
+            })
+        })
+        expect(delegateRunMock).toHaveBeenCalledTimes(2)
+        const secondDelegatedReq = delegateRunMock.mock.calls[1][0]
+        expect(secondDelegatedReq.isNewSession).toBe(false)
+        browserHook.unmount()
+
+        // 2. Desktop receives the first delegated run AFTER browser's optimistic [u1, u2] + firstPromptAt have ALREADY synced
+        Object.defineProperty(navigator, 'userAgent', {
+            value: 'Mozilla/5.0 Electron/34.0.0',
+            configurable: true,
+        })
+        __resetAgentStreamForTests()
+        __resetDelegateRunsForTests()
+        useSessionStore.setState({ sessions: [], currentSessionId: null })
+        useMessageStore.setState({ bySession: {}, loadedSessions: {}, loadingSessions: {} } as any)
+        useSessionRunStore.setState({ activeRuns: {} })
+
+        const optimisticEntry1: UserEntry = {
+            id: firstDelegatedReq.userEntryId,
+            sessionId: webSessionId!,
+            createdAt: firstDelegatedReq.userEntryCreatedAt,
+            kind: 'user',
+            content: [{ type: 'text', text: 'First prompt from web' }],
+        }
+        const optimisticEntry2: UserEntry = {
+            id: secondDelegatedReq.userEntryId,
+            sessionId: webSessionId!,
+            createdAt: secondDelegatedReq.userEntryCreatedAt,
+            kind: 'user',
+            content: [{ type: 'text', text: 'Second prompt from web' }],
+        }
+        useSessionStore.getState().upsertRemoteSession({
+            id: webSessionId!,
+            title: 'First prompt from web',
+            pinned: false,
+            createdAt: firstDelegatedReq.userEntryCreatedAt,
+            updatedAt: secondDelegatedReq.userEntryCreatedAt,
+            firstPromptAt: firstDelegatedReq.userEntryCreatedAt,
+        })
+        useMessageStore.getState().replaceSessionEntries(webSessionId!, [optimisticEntry1, optimisticEntry2])
+
+        const prepareInputs: AgentPrepareInput[] = []
+        const desktopService = new FakeSyncService()
+        desktopService.prepareImpl = async (input) => {
+            prepareInputs.push(input)
+            return makePrepared({ isNewSession: input.isNewSession })
+        }
+
+        const desktopListeners: Array<(event: any) => void> = []
+        setHostBridge({
+            SessionBroadcastRunStatus: broadcastRunStatusMock,
+            SessionBroadcastStreamEvent: broadcastStreamEventMock,
+            SessionAbortRun: abortRunMock,
+            SessionDelegateRun: delegateRunMock,
+            SessionGet: vi.fn().mockResolvedValue({ entries: [optimisticEntry1, optimisticEntry2] }),
+            SessionClaimPendingDelegateRuns: vi.fn().mockResolvedValue([]),
+            SessionAckDelegateRun: vi.fn().mockResolvedValue(undefined),
+            onNativeEvent: vi.fn((cb: (event: any) => void) => {
+                desktopListeners.push(cb)
+                return () => {}
+            }),
+        } as any)
+
+        const desktopHook = renderHook(() => useAgentStream(), {
+            wrapper: createWrapper(desktopService),
+        })
+
+        // First delegated message u1 MUST still be recognized as isNewSession: true despite optimistic trailing u2
+        await act(async () => {
+            for (const listener of desktopListeners) {
+                listener({
+                    kind: 'session:delegate-run',
+                    data: JSON.stringify(firstDelegatedReq),
+                })
+            }
+        })
+
+        await waitFor(() => {
+            expect(desktopService.streamChatCalls).toHaveLength(1)
+        })
+        expect(prepareInputs).toHaveLength(1)
+        expect(prepareInputs[0]?.isNewSession).toBe(true)
+        expect(desktopService.streamChatCalls[0]?.isNewSession).toBe(true)
+
+        // Second delegated message u2 MUST be treated as continuation (isNewSession: false)
+        await act(async () => {
+            for (const listener of desktopListeners) {
+                listener({
+                    kind: 'session:delegate-run',
+                    data: JSON.stringify(secondDelegatedReq),
+                })
+            }
+        })
+
+        await waitFor(() => {
+            expect(desktopService.streamChatCalls).toHaveLength(2)
+        })
+        expect(prepareInputs[1]?.isNewSession).toBe(false)
+        expect(desktopService.streamChatCalls[1]?.isNewSession).toBe(false)
+
+        // 3. Host cross-check: if Desktop already has prior history or an assistant reply, a delegated request claiming isNewSession: true MUST be downgraded to false
+        const existingId = useSessionStore.getState().createSession({
+            id: 'delegated-spoof-existing',
+            title: 'Already Has History',
+        })
+        useSessionStore.getState().setSessionFirstPromptAt(existingId, 1000)
+        const priorUser: UserEntry = {
+            id: 'u-prior-1',
+            sessionId: existingId,
+            createdAt: 1000,
+            kind: 'user',
+            content: [{ type: 'text', text: 'Earlier message' }],
+        }
+        const newUser: UserEntry = {
+            id: 'u-spoof-2',
+            sessionId: existingId,
+            createdAt: 2000,
+            kind: 'user',
+            content: [{ type: 'text', text: 'Second message' }],
+        }
+        useMessageStore.getState().replaceSessionEntries(existingId, [priorUser, newUser])
+        ;(getHostBridge()!.SessionGet as any).mockResolvedValueOnce({ entries: [priorUser, newUser] })
+
+        await act(async () => {
+            for (const listener of desktopListeners) {
+                listener({
+                    kind: 'session:delegate-run',
+                    data: JSON.stringify({
+                        requestId: 'req-spoof-new',
+                        sessionId: existingId,
+                        text: 'Second message',
+                        userEntryId: 'u-spoof-2',
+                        userEntryCreatedAt: 2000,
+                        isNewSession: true,
+                    }),
+                })
+            }
+        })
+
+        await waitFor(() => {
+            expect(desktopService.streamChatCalls).toHaveLength(3)
+        })
+        expect(prepareInputs[2]?.isNewSession).toBe(false)
+        expect(desktopService.streamChatCalls[2]?.isNewSession).toBe(false)
+
+        // Also reject spoofed isNewSession: true for u1 when an assistant reply already exists after u1
+        const withReplyId = useSessionStore.getState().createSession({
+            id: 'delegated-spoof-assistant-reply',
+            title: 'Already Replied',
+        })
+        useSessionStore.getState().setSessionFirstPromptAt(withReplyId, 3000)
+        const repliedUser: UserEntry = {
+            id: 'u-replied-1',
+            sessionId: withReplyId,
+            createdAt: 3000,
+            kind: 'user',
+            content: [{ type: 'text', text: 'Already answered' }],
+        }
+        const assistantReply: any = {
+            id: 'a-replied-1',
+            sessionId: withReplyId,
+            createdAt: 3100,
+            kind: 'assistant',
+            content: [{ type: 'text', text: 'Done' }],
+            status: 'done',
+            stopReason: 'stop',
+        }
+        useMessageStore.getState().replaceSessionEntries(withReplyId, [repliedUser, assistantReply])
+        ;(getHostBridge()!.SessionGet as any).mockResolvedValueOnce({ entries: [repliedUser, assistantReply] })
+
+        await act(async () => {
+            for (const listener of desktopListeners) {
+                listener({
+                    kind: 'session:delegate-run',
+                    data: JSON.stringify({
+                        requestId: 'req-spoof-replied',
+                        sessionId: withReplyId,
+                        text: 'Already answered',
+                        userEntryId: 'u-replied-1',
+                        userEntryCreatedAt: 3000,
+                        isNewSession: true,
+                    }),
+                })
+            }
+        })
+
+        await waitFor(() => {
+            expect(desktopService.streamChatCalls).toHaveLength(4)
+        })
+        expect(prepareInputs[3]?.isNewSession).toBe(false)
+        expect(desktopService.streamChatCalls[3]?.isNewSession).toBe(false)
+
+        desktopHook.unmount()
+    })
 })

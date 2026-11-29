@@ -42,6 +42,7 @@ export interface HookExecutionResult {
 export interface HookProviderContext {
     extensionRegistry?: RendererRegistry
     hooks?: readonly HookContribution[]
+    abortOnSignal?: boolean
 }
 
 /**
@@ -122,6 +123,22 @@ export async function executeHookContributions(
     let lastPermissionMode: 'allow' | 'deny' | 'ask' | undefined = undefined
 
     for (const hook of matchingHooks) {
+        if (context.abortOnSignal && input.signal?.aborted) {
+            return {
+                continue: false,
+                shouldStop: true,
+                message: 'Aborted',
+                stopReason: 'Aborted',
+                additionalContexts,
+                additionalContext:
+                    additionalContexts.length > 0 ? additionalContexts.join('\n\n') : undefined,
+                updatedInput: lastUpdatedInput,
+                systemMessage: lastSystemMessage,
+                decision: lastDecision,
+                permissionMode: lastPermissionMode,
+                errors,
+            }
+        }
         const currentInput: HookInput = {
             ...input,
             event,

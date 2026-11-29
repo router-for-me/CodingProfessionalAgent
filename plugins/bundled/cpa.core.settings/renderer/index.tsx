@@ -310,6 +310,12 @@ export const settingsRendererEntry = definePluginEntry({
                         keywords: ['system prompt', 'enhancement', 'rewrite'],
                     },
                     {
+                        id: 'systemPromptEnhancementAlways',
+                        labelKey: 'settings.personalization.systemPromptEnhancement.always',
+                        descriptionKey: 'settings.personalization.systemPromptEnhancement.alwaysDesc',
+                        keywords: ['system prompt', 'always enhance', 'subagent', 'new session'],
+                    },
+                    {
                         id: 'systemPromptEnhancementModel',
                         labelKey: 'settings.personalization.systemPromptEnhancement.model',
                         descriptionKey: 'settings.personalization.systemPromptEnhancement.modelDesc',

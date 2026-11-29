@@ -180,6 +180,20 @@ export async function waitForForkedSessionPrompt(sessionId: string): Promise<voi
     throw priorError
 }
 
+/**
+ * Returns true when the given session was created by forking another session.
+ */
+export function isForkedSession(sessionId: string): boolean {
+    if (!sessionId) return false
+    if (forkedSourceSessions.has(sessionId)) return true
+    return Boolean(
+        useSessionStore
+            .getState()
+            .sessions.find((session) => session.id === sessionId)
+            ?.pendingSystemPromptFrom,
+    )
+}
+
 export function clearForkedSessionPromptState(sessionId: string): void {
     if (!sessionId) return
     forkPromptEpochBySession.set(
@@ -295,7 +309,10 @@ export function forkSession({
         projectId: sourceSession.projectId,
         branch: branch !== undefined ? (branch ?? undefined) : sourceSession.branch,
         baseBranch: sourceSession.baseBranch,
-        firstPromptAt: sourceSession.firstPromptAt,
+        firstPromptAt:
+            sourceSession.firstPromptAt ??
+            clonedEntries[0]?.createdAt ??
+            sourceSession.createdAt,
         workLocation: workLocation ?? sourceSession.workLocation,
         worktreePath: worktreePath !== undefined
             ? worktreePath

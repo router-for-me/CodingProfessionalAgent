@@ -97,6 +97,8 @@ export interface AgentPrepareInput {
     scheduleId?: string | null
     /** Optional target session identifier. */
     sessionId?: string | null
+    /** Whether this run represents a brand-new session created from scratch (from 0). */
+    isNewSession?: boolean
     /** Prepare parent context only to resume subagents, without a parent model request. */
     resumeSubAgentsOnly?: boolean
     /** Optional loader for session entries used by subagent resume/spawn. */
@@ -161,6 +163,8 @@ export interface PreparedAgentRun {
     readonly skillsSettings?: Partial<SkillsSettings>
     readonly modelSettings?: ModelSettingsConfig
     readonly systemPromptEnhancement?: SystemPromptEnhancementSettings
+    /** Whether this prepared run represents a brand-new session created from scratch (from 0). */
+    readonly isNewSession?: boolean
     /** Frozen snapshot of providers, tools, resources, hooks, middleware, and lease for this run. */
     readonly generationSnapshot?: AgentGenerationSnapshot
 }
@@ -172,6 +176,8 @@ export interface AgentStreamChatInput {
     /** Existing conversation entries (before or including userEntry). */
     entries: readonly ConversationEntry[]
     userEntry?: UserEntry
+    /** Whether this stream represents the initial turn of a brand-new session created from scratch. */
+    isNewSession?: boolean
     signal?: AbortSignal
     /** Reports when this run starts or finishes building a new enhanced system prompt. */
     onSystemPromptBuildChange?: (active: boolean) => void

@@ -722,6 +722,8 @@
   "settings.personalization.systemPromptEnhancement.desc": "每个会话首次对话时由指定模型重构核心系统提示词，同时原文保留 AGENTS.md 指令",
   "settings.personalization.systemPromptEnhancement.enable": "启用系统提示词增强",
   "settings.personalization.systemPromptEnhancement.enableDesc": "为每个新会话生成唯一重构的核心系统提示词，并在后续轮次、派生与压缩中持久复用",
+  "settings.personalization.systemPromptEnhancement.always": "总是系统提示增强",
+  "settings.personalization.systemPromptEnhancement.alwaysDesc": "每次使用适用模型从 0 创建新会话（含新派发的子代理）时均独立生成增强系统提示词；压缩与 send_message 续接子代理时不新建",
   "settings.personalization.systemPromptEnhancement.multilingual": "允许多语言构造",
   "settings.personalization.systemPromptEnhancement.multilingualDesc": "从已选语言中随机挑选一种语言构造增强后的系统提示词（不影响用户回复语言规则）",
   "settings.personalization.systemPromptEnhancement.languages": "允许构造的语言",

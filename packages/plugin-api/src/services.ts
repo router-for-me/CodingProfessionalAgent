@@ -346,6 +346,8 @@ const VALID_SYSTEM_PROMPT_LANGUAGES = new Set<string>(ALL_SYSTEM_PROMPT_LANGUAGE
 export interface SystemPromptEnhancementSettings {
   /** Whether per-session unique system prompt enhancement is enabled. */
   enabled: boolean
+  /** Whether every new session created from scratch (including newly spawned sub-agents) synthesizes its own enhanced system prompt. */
+  alwaysEnhance?: boolean
   /** Whether multilingual construction is allowed; when false only English ('en') is used. */
   multilingualEnabled: boolean
   /** Allowed target languages sampled when multilingual construction is enabled (minimum 1 item). */
@@ -358,6 +360,7 @@ export interface SystemPromptEnhancementSettings {
 
 export const DEFAULT_SYSTEM_PROMPT_ENHANCEMENT_SETTINGS: SystemPromptEnhancementSettings = Object.freeze({
   enabled: false,
+  alwaysEnhance: false,
   multilingualEnabled: false,
   allowedLanguages: Object.freeze(['en']) as SystemPromptLanguage[],
   modelId: '',
@@ -374,6 +377,9 @@ export function normalizeSystemPromptEnhancementSettings(raw: unknown): SystemPr
   const enabled = typeof value.enabled === 'boolean'
     ? value.enabled
     : DEFAULT_SYSTEM_PROMPT_ENHANCEMENT_SETTINGS.enabled
+  const alwaysEnhance = typeof value.alwaysEnhance === 'boolean'
+    ? value.alwaysEnhance
+    : Boolean(DEFAULT_SYSTEM_PROMPT_ENHANCEMENT_SETTINGS.alwaysEnhance)
   const multilingualEnabled = typeof value.multilingualEnabled === 'boolean'
     ? value.multilingualEnabled
     : DEFAULT_SYSTEM_PROMPT_ENHANCEMENT_SETTINGS.multilingualEnabled
@@ -404,6 +410,7 @@ export function normalizeSystemPromptEnhancementSettings(raw: unknown): SystemPr
 
   return {
     enabled,
+    alwaysEnhance,
     multilingualEnabled,
     allowedLanguages,
     modelId,

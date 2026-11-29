@@ -89,6 +89,7 @@ export interface SessionDelegateRunRequest {
     editMessageId?: string
     userEntryId?: string
     userEntryCreatedAt?: number
+    isNewSession?: boolean
 }
 
 export interface ActiveRunInfo {

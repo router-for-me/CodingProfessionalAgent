@@ -659,8 +659,16 @@ export class FakeNativeBridge implements NativeBridge {
         return this.sessionSystemPrompts.get(sessionId) ?? null
     }
 
-    async SessionSetSystemPrompt(sessionId: string, systemPrompt: string): Promise<boolean> {
-        this.record('SessionSetSystemPrompt', sessionId, systemPrompt)
+    async SessionSetSystemPrompt(
+        sessionId: string,
+        systemPrompt: string,
+        options?: { isSubagent?: boolean; parentSessionId?: string },
+    ): Promise<boolean> {
+        if (options !== undefined) {
+            this.record('SessionSetSystemPrompt', sessionId, systemPrompt, options)
+        } else {
+            this.record('SessionSetSystemPrompt', sessionId, systemPrompt)
+        }
         if (!sessionId || !systemPrompt) {
             return false
         }

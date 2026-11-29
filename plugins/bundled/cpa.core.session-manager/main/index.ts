@@ -7,6 +7,7 @@ import type {
     ResumePromptSyncState,
     SessionDelegateRunRequest,
     SessionItem,
+    SessionSetSystemPromptOptions,
 } from '../../../../src/shared/types.js'
 
 export const sessionManagerMainEntry = definePluginEntry({
@@ -97,7 +98,11 @@ export const sessionManagerMainEntry = definePluginEntry({
                 ipcChannel: 'session:setSystemPrompt',
                 capability: 'sessions.write',
                 invoke: async (_rpcCtx, args) =>
-                    sessionService.setSystemPrompt(args[0] as string, args[1] as string),
+                    sessionService.setSystemPrompt(
+                        args[0] as string,
+                        args[1] as string,
+                        args[2] as SessionSetSystemPromptOptions | undefined,
+                    ),
             },
             {
                 method: 'session:delete',

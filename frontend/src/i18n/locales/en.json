@@ -722,6 +722,8 @@
   "settings.personalization.systemPromptEnhancement.desc": "Rewrite the core system prompt once per session using a configured model while preserving AGENTS.md verbatim",
   "settings.personalization.systemPromptEnhancement.enable": "Enable system prompt enhancement",
   "settings.personalization.systemPromptEnhancement.enableDesc": "Generate a unique rewritten core system prompt for each new session and cache it for subsequent turns",
+  "settings.personalization.systemPromptEnhancement.always": "Always enhance system prompt",
+  "settings.personalization.systemPromptEnhancement.alwaysDesc": "Generate an independent enhanced system prompt each time a new session (including newly spawned sub-agents) is created from scratch with an eligible model; compaction and send_message continuations reuse the existing prompt",
   "settings.personalization.systemPromptEnhancement.multilingual": "Allow multilingual construction",
   "settings.personalization.systemPromptEnhancement.multilingualDesc": "Randomly pick one selected language to write the enhanced system prompt (user reply language rules remain unchanged)",
   "settings.personalization.systemPromptEnhancement.languages": "Allowed construction languages",

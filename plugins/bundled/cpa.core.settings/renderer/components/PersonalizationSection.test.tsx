@@ -261,6 +261,7 @@ describe('PersonalizationSection', () => {
             }
             const savedEnhancement: SystemPromptEnhancementSettings = {
                 enabled: true,
+                alwaysEnhance: true,
                 modelId: 'model-b',
                 appliedModelIds: ['model-a'],
                 multilingualEnabled: true,
@@ -286,6 +287,7 @@ describe('PersonalizationSection', () => {
 
             expect(toggle).not.toBeChecked()
             for (const label of [
+                'Always enhance system prompt',
                 'Builder model',
                 'Apply to models',
                 'Allow multilingual construction',
@@ -303,6 +305,7 @@ describe('PersonalizationSection', () => {
 
             expect(toggle).toBeChecked()
             expect(toggleRow).toHaveClass('border-b')
+            expect(screen.getByRole('switch', { name: 'Always enhance system prompt' })).toBeChecked()
             expect(screen.getByRole('combobox', { name: 'Builder model' })).toHaveTextContent('Model B')
             expect(screen.getByRole('switch', { name: 'Allow multilingual construction' })).toBeChecked()
             expect(screen.getByRole('button', { name: 'German', pressed: true })).toBeInTheDocument()
@@ -669,6 +672,7 @@ describe('PersonalizationSection', () => {
         // All 3 SettingsRow titles, descriptions, and Builder model CustomSelect trigger must inherit typography
         const rowTitles = [
             screen.getByText('Enable system prompt enhancement'),
+            screen.getByText('Always enhance system prompt'),
             screen.getByText('Builder model'),
             screen.getByText('Allow multilingual construction'),
         ]
@@ -681,6 +685,7 @@ describe('PersonalizationSection', () => {
 
         const rowDescriptions = [
             screen.getByText(/Generate a unique rewritten core system prompt for each new session/i),
+            screen.getByText(/created from scratch with an eligible model/i),
             screen.getByText(/Model used to synthesize each session's enhanced core system prompt/i),
             screen.getByText(/Randomly pick one selected language to write the enhanced system prompt/i),
         ]
@@ -696,6 +701,29 @@ describe('PersonalizationSection', () => {
         expect(modelSelectTrigger.className).toContain('--ui-font-size')
         expect(modelSelectTrigger.className).not.toMatch(/text-\[\d+px\]/)
         expect(modelSelectTrigger.className).not.toMatch(/font-(medium|semibold|bold|thin|light|normal)/)
+    })
+
+    it.each([
+        ['en', 'Always enhance system prompt'],
+        ['zh-CN', '总是系统提示增强'],
+    ])('toggles alwaysEnhance switch in %s and updates store', async (locale, label) => {
+        const user = userEvent.setup()
+        await i18n.changeLanguage(locale)
+        useSettingsStore.getState().setSystemPromptEnhancement({
+            enabled: true,
+            alwaysEnhance: false,
+        })
+        renderWithServices(<BasePersonalizationSection />)
+
+        const alwaysToggle = screen.getByRole('switch', { name: label })
+        expect(alwaysToggle).not.toBeChecked()
+        await user.click(alwaysToggle)
+        expect(alwaysToggle).toBeChecked()
+        expect(useSettingsStore.getState().settings.systemPromptEnhancement?.alwaysEnhance).toBe(true)
+
+        await user.click(alwaysToggle)
+        expect(alwaysToggle).not.toBeChecked()
+        expect(useSettingsStore.getState().settings.systemPromptEnhancement?.alwaysEnhance).toBe(false)
     })
 
 })

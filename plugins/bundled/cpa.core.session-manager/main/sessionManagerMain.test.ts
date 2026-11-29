@@ -215,4 +215,120 @@ describe('cpa.core.session-manager main entry', () => {
         }
     })
 
+    it('persists subagent system prompts with is_subagent=1 without polluting listSessions, honors parent tombstones, and cascades on parent delete', async () => {
+        const service = new SessionService({ dbPath: ':memory:' })
+        try {
+            await service.set('parent-1', { title: 'Main Session', entries: [] })
+
+            // Write subagent prompt before parent SessionSet creates the child session row
+            expect(
+                await (service as any).setSystemPrompt('sa-child-1', 'CHILD_PROMPT_1', {
+                    isSubagent: true,
+                    parentSessionId: 'parent-1',
+                }),
+            ).toBe(true)
+            expect(await service.getSystemPrompt('sa-child-1')).toBe('CHILD_PROMPT_1')
+
+            // Must not appear in main listSessions()
+            const mainSessions = await service.listSessions()
+            expect(mainSessions.map((s) => s.id)).toEqual(['parent-1'])
+
+            // First-write-wins still applies to subagent prompts
+            expect(
+                await (service as any).setSystemPrompt('sa-child-1', 'CHILD_PROMPT_2', {
+                    isSubagent: true,
+                    parentSessionId: 'parent-1',
+                }),
+            ).toBe(true)
+            expect(await service.getSystemPrompt('sa-child-1')).toBe('CHILD_PROMPT_1')
+
+            // Parent delete must cascade to child session and its prompt
+            await service.delete('parent-1')
+            expect(await service.getSystemPrompt('sa-child-1')).toBeNull()
+            expect(await service.list()).not.toContain('sa-child-1')
+
+            // Late subagent prompt write for a tombstoned parent must be rejected
+            expect(
+                await (service as any).setSystemPrompt('sa-late', 'LATE_CHILD_PROMPT', {
+                    isSubagent: true,
+                    parentSessionId: 'parent-1',
+                }),
+            ).toBe(false)
+            expect(await service.getSystemPrompt('sa-late')).toBeNull()
+            expect(await service.list()).not.toContain('sa-late')
+        } finally {
+            service.close()
+        }
+    })
+
+    it('forwards optional subagent metadata through session:setSystemPrompt RPC', async () => {
+        const registeredRpcs = new Map<string, any>()
+        let registeredService: SessionService | undefined
+        const fakeContext: any = {
+            options: { dbPath: ':memory:' },
+            register(contribution: any) {
+                if (contribution.kind === 'rpc') {
+                    registeredRpcs.set(contribution.id, contribution.value)
+                } else if (contribution.kind === 'service' && contribution.id === 'sessionService') {
+                    registeredService = contribution.value.create()
+                }
+            },
+        }
+        await sessionManagerMainEntry.activate(fakeContext)
+        try {
+            const setPromptRpc = registeredRpcs.get('session:setSystemPrompt')
+            const getPromptRpc = registeredRpcs.get('session:getSystemPrompt')
+            expect(registeredService).toBeDefined()
+            expect(setPromptRpc).toBeDefined()
+            expect(getPromptRpc).toBeDefined()
+
+            await registeredService!.set('rpc-parent', { title: 'Parent', entries: [] })
+            const saved = await setPromptRpc.invoke(
+                {},
+                ['rpc-child', 'RPC_CHILD_PROMPT', { isSubagent: true, parentSessionId: 'rpc-parent' }],
+            )
+            expect(saved).toBe(true)
+            expect(await getPromptRpc.invoke({}, ['rpc-child'])).toBe('RPC_CHILD_PROMPT')
+            expect((await registeredService!.listSessions()).map((s) => s.id)).toEqual(['rpc-parent'])
+        } finally {
+            registeredService?.close()
+        }
+    })
+
+    it('rejects sub-agent setSystemPrompt when parentSessionId is missing, blank, or self-referential', async () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpa-subagent-invalid-parent-'))
+        let service: SessionService | null = null
+        try {
+            service = new SessionService(tmpDir)
+
+            expect(
+                await service.setSystemPrompt('orphan-sub-1', 'PROMPT_1', {
+                    isSubagent: true,
+                }),
+            ).toBe(false)
+            expect(
+                await service.setSystemPrompt('orphan-sub-2', 'PROMPT_2', {
+                    isSubagent: true,
+                    parentSessionId: '   ',
+                }),
+            ).toBe(false)
+            expect(
+                await service.setSystemPrompt('self-sub-1', 'PROMPT_3', {
+                    isSubagent: true,
+                    parentSessionId: 'self-sub-1',
+                }),
+            ).toBe(false)
+
+            expect(await service.getSystemPrompt('orphan-sub-1')).toBeNull()
+            expect(await service.getSystemPrompt('orphan-sub-2')).toBeNull()
+            expect(await service.getSystemPrompt('self-sub-1')).toBeNull()
+            expect(await service.get('orphan-sub-1')).toBeNull()
+            expect(await service.get('orphan-sub-2')).toBeNull()
+            expect(await service.get('self-sub-1')).toBeNull()
+        } finally {
+            service?.close()
+            fs.rmSync(tmpDir, { recursive: true, force: true })
+        }
+    })
+
 })

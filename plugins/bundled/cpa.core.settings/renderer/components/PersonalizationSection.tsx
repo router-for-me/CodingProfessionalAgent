@@ -396,6 +396,19 @@ export function BasePersonalizationSection(props: PersonalizationSectionProps = 
                     {enhancement.enabled ? (
                         <>
                             <SettingsRow
+                                id="systemPromptEnhancementAlways"
+                                title={t('settings.personalization.systemPromptEnhancement.always')}
+                                description={t('settings.personalization.systemPromptEnhancement.alwaysDesc')}
+                                inheritTypography
+                                control={
+                                    <ToggleSwitch
+                                        checked={Boolean(enhancement.alwaysEnhance)}
+                                        label={t('settings.personalization.systemPromptEnhancement.always')}
+                                        onChange={(next) => updateEnhancement({ alwaysEnhance: next })}
+                                    />
+                                }
+                            />
+                            <SettingsRow
                                 id="systemPromptEnhancementModel"
                                 title={t('settings.personalization.systemPromptEnhancement.model')}
                                 description={t('settings.personalization.systemPromptEnhancement.modelDesc')}

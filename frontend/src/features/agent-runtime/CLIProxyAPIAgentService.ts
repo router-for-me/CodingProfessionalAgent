@@ -34,7 +34,11 @@ import {
     type ResourceDiagnostic,
     type ResourceSnapshot,
 } from './context/resourceLoader'
-import type { NativeBridge, RuntimeInfo } from './native/types'
+import type {
+    NativeBridge,
+    RuntimeInfo,
+    SessionSetSystemPromptOptions,
+} from './native/types'
 import { canonicalizeBaseUrl } from './context/baseUrl'
 import {
     rendererRegistry,
@@ -79,6 +83,7 @@ import {
 } from './context/systemPromptEnhancer'
 import {
     clearForkedSessionPromptState,
+    isForkedSession,
     waitForForkedSessionPrompt,
 } from './session/forkSession'
 import {
@@ -86,6 +91,7 @@ import {
     codingToolsOnly,
     isSubAgentToolName,
     resolveChildReasoning,
+    type SubAgentEnhancedPromptRequest,
     type SubAgentHostConfig,
     type SubAgentRunRequest,
 } from './host/SubAgentHost'
@@ -947,6 +953,12 @@ export function adaptCodexClientToProtocolClient(
 /**
  * Production agent service: validates config, freezes resources, runs AgentLoop.
  */
+export function hasPriorConversationHistory(
+    entries: readonly ConversationEntry[] | undefined,
+): boolean {
+    return Array.isArray(entries) && entries.some((entry) => entry.kind !== 'user')
+}
+
 export class CLIProxyAPIAgentService implements AgentService {
     private readonly bridge: NativeBridge
     private readonly extensionRegistry: RendererRegistry
@@ -1029,6 +1041,8 @@ export class CLIProxyAPIAgentService implements AgentService {
     private readonly subAgentConfigs = new WeakMap<PreparedAgentRun, SubAgentHostConfig>()
     /** Per-session locked enhanced system prompt cache. */
     private readonly sessionSystemPrompts = new Map<string, string>()
+    private readonly childPromptSessionsByParent = new Map<string, Set<string>>()
+    private readonly sessionEvictionEpochs = new Map<string, number>()
     /** Single-flight lock preventing duplicate concurrent prompt synthesis per session. */
     private readonly inFlightPromptBuilds = new Map<string, InFlightPromptBuild>()
     /** Abort controllers for sub-agent initiated parent prompt enhancement builds. */
@@ -1236,7 +1250,47 @@ export class CLIProxyAPIAgentService implements AgentService {
                     }
                     throwIfAborted(signal)
                     this.assertNotDisposed()
-                    if (!existingLockedPrompt) {
+                    let skipBuilderPreflight = Boolean(existingLockedPrompt)
+                    if (
+                        !skipBuilderPreflight &&
+                        input.systemPromptEnhancement.alwaysEnhance === true
+                    ) {
+                        if (
+                            input.isNewSession === false ||
+                            (sessionId && isForkedSession(sessionId))
+                        ) {
+                            skipBuilderPreflight = true
+                        } else if (
+                            input.isNewSession !== true &&
+                            sessionId &&
+                            typeof input.getEntries === 'function'
+                        ) {
+                            try {
+                                const existingEntries = await abortablePromise(
+                                    Promise.resolve(input.getEntries(sessionId)),
+                                    signal,
+                                )
+                                throwIfAborted(signal)
+                                this.assertNotDisposed()
+                                if (hasPriorConversationHistory(existingEntries)) {
+                                    skipBuilderPreflight = true
+                                }
+                            } catch (error) {
+                                if (
+                                    signal?.aborted ||
+                                    (error instanceof Error && error.name === 'AbortError')
+                                ) {
+                                    throw new AgentPreflightError(
+                                        'aborted',
+                                        'System prompt enhancement aborted',
+                                        'agent.preflight.aborted',
+                                    )
+                                }
+                                // Fail closed: keep builder preflight enforcement when history cannot be verified.
+                            }
+                        }
+                    }
+                    if (!skipBuilderPreflight) {
                         throw new AgentPreflightError(
                             'system_prompt_enhancement_no_model',
                             'No available model to build enhanced system prompt',
@@ -1473,6 +1527,9 @@ export class CLIProxyAPIAgentService implements AgentService {
                           ),
                       }
                     : {}),
+                ...(input.isNewSession !== undefined
+                    ? { isNewSession: input.isNewSession }
+                    : {}),
                 ...(worktreePolicy ? { worktreePolicy } : {}),
                 generationSnapshot,
             }) as PreparedAgentRun
@@ -1498,6 +1555,15 @@ export class CLIProxyAPIAgentService implements AgentService {
                         prepared,
                         parentSessionId,
                         input.getEntries,
+                        signal,
+                    ),
+                resolveSubAgentEnhancedPrompt: (
+                    request: SubAgentEnhancedPromptRequest,
+                    signal?: AbortSignal,
+                ) =>
+                    this.resolveSubAgentIndependentEnhancedPrompt(
+                        prepared,
+                        request,
                         signal,
                     ),
             }
@@ -1687,6 +1753,15 @@ export class CLIProxyAPIAgentService implements AgentService {
                     prepared,
                     parentSessionId,
                     () => [...input.entries],
+                    signal,
+                ),
+            resolveSubAgentEnhancedPrompt: (
+                request: SubAgentEnhancedPromptRequest,
+                signal?: AbortSignal,
+            ) =>
+                this.resolveSubAgentIndependentEnhancedPrompt(
+                    prepared,
+                    request,
                     signal,
                 ),
         }
@@ -1923,6 +1998,7 @@ export class CLIProxyAPIAgentService implements AgentService {
                     sessionId,
                     client,
                     entries: input.entries,
+                    isNewSession: input.isNewSession,
                     additionalContexts,
                     effectiveTools,
                     signal: controller.signal,
@@ -2155,7 +2231,12 @@ export class CLIProxyAPIAgentService implements AgentService {
                 let persistedSessionPrompt = appliesToModel
                     ? await this.resolvePersistedEnhancedPrompt(sessionId, controller.signal)
                     : undefined
-                if (appliesToModel && !persistedSessionPrompt && prepared.systemPromptEnhancement?.enabled) {
+                if (
+                    appliesToModel &&
+                    !persistedSessionPrompt &&
+                    prepared.systemPromptEnhancement?.enabled &&
+                    prepared.systemPromptEnhancement.alwaysEnhance !== true
+                ) {
                     const promptInputs = await this.resolveSessionPromptInputs({
                         prepared,
                         sessionId,
@@ -2543,8 +2624,26 @@ export class CLIProxyAPIAgentService implements AgentService {
         return record.context
     }
 
+    private trackChildPromptSession(parentSessionId: string, childSessionId: string): void {
+        if (!parentSessionId || !childSessionId || parentSessionId === childSessionId) return
+        let tracked = this.childPromptSessionsByParent.get(parentSessionId)
+        if (!tracked) {
+            tracked = new Set<string>()
+            this.childPromptSessionsByParent.set(parentSessionId, tracked)
+        }
+        tracked.add(childSessionId)
+    }
+
+    private bumpSessionEvictionEpoch(sessionId: string): void {
+        this.sessionEvictionEpochs.set(
+            sessionId,
+            (this.sessionEvictionEpochs.get(sessionId) ?? 0) + 1,
+        )
+    }
+
     evictSessionCache(sessionId: string): void {
         if (!sessionId) return
+        this.bumpSessionEvictionEpoch(sessionId)
         this.sessionSystemPrompts.delete(sessionId)
         this.sessionCachedContexts.delete(sessionId)
         const inFlight = this.inFlightPromptBuilds.get(sessionId)
@@ -2553,6 +2652,20 @@ export class CLIProxyAPIAgentService implements AgentService {
             inFlight.controller.abort()
         }
         clearForkedSessionPromptState(sessionId)
+        const childSessionIds = this.childPromptSessionsByParent.get(sessionId)
+        if (childSessionIds) {
+            this.childPromptSessionsByParent.delete(sessionId)
+            for (const childId of childSessionIds) {
+                this.bumpSessionEvictionEpoch(childId)
+                this.sessionSystemPrompts.delete(childId)
+                this.sessionCachedContexts.delete(childId)
+                const childInFlight = this.inFlightPromptBuilds.get(childId)
+                if (childInFlight) {
+                    this.inFlightPromptBuilds.delete(childId)
+                    childInFlight.controller.abort()
+                }
+            }
+        }
     }
 
     private getActiveInFlightPromptBuild(
@@ -2703,6 +2816,7 @@ export class CLIProxyAPIAgentService implements AgentService {
     private async resolvePersistedEnhancedPrompt(
         sessionId: string,
         signal?: AbortSignal,
+        isStale?: () => boolean,
     ): Promise<string | undefined> {
         if (signal?.aborted) {
             throw new AgentPreflightError(
@@ -2711,6 +2825,7 @@ export class CLIProxyAPIAgentService implements AgentService {
                 'agent.preflight.aborted',
             )
         }
+        const startEpoch = this.sessionEvictionEpochs.get(sessionId) ?? 0
         const cached = this.sessionSystemPrompts.get(sessionId)
         if (cached) {
             return cached
@@ -2735,6 +2850,16 @@ export class CLIProxyAPIAgentService implements AgentService {
                 'agent.preflight.system_prompt_enhancement_failed',
             )
         }
+        if (
+            (this.sessionEvictionEpochs.get(sessionId) ?? 0) !== startEpoch ||
+            isStale?.()
+        ) {
+            throw new AgentPreflightError(
+                'session_gone',
+                'Session was evicted during system prompt resolution',
+                'agent.preflight.session_gone',
+            )
+        }
         if (typeof this.bridge.SessionGetSystemPrompt === 'function') {
             let persisted: string | null | undefined
             try {
@@ -2756,6 +2881,16 @@ export class CLIProxyAPIAgentService implements AgentService {
                     'agent.preflight.system_prompt_enhancement_failed',
                 )
             }
+            if (
+                (this.sessionEvictionEpochs.get(sessionId) ?? 0) !== startEpoch ||
+                isStale?.()
+            ) {
+                throw new AgentPreflightError(
+                    'session_gone',
+                    'Session was evicted during system prompt resolution',
+                    'agent.preflight.session_gone',
+                )
+            }
             if (typeof persisted === 'string' && persisted.length > 0) {
                 this.sessionSystemPrompts.set(sessionId, persisted)
                 return persisted
@@ -2772,6 +2907,13 @@ export class CLIProxyAPIAgentService implements AgentService {
         additionalContexts: readonly string[]
         effectiveTools: readonly AgentTool[]
         signal: AbortSignal
+        mutableCoreOverride?: string
+        verbatimContextOverride?: string
+        requiredToolNamesOverride?: readonly string[]
+        targetModel?: ModelCatalogEntry
+        targetReasoningEffort?: string
+        skipDynamicTitleAugment?: boolean
+        persistOptions?: SessionSetSystemPromptOptions
     }): Promise<string> {
         const {
             prepared,
@@ -2781,6 +2923,13 @@ export class CLIProxyAPIAgentService implements AgentService {
             additionalContexts,
             effectiveTools,
             signal,
+            mutableCoreOverride,
+            verbatimContextOverride,
+            requiredToolNamesOverride,
+            targetModel,
+            targetReasoningEffort,
+            skipDynamicTitleAugment = false,
+            persistOptions,
         } = params
         try {
             const enhancement = prepared.systemPromptEnhancement!
@@ -2808,21 +2957,30 @@ export class CLIProxyAPIAgentService implements AgentService {
             }
 
             let mutableCore =
-                prepared.snapshot.mutableCoreSystemPrompt ?? prepared.systemPrompt
-            const hasTitleTool =
-                toolPreview.tools.some((tool) => tool.name === SET_SESSION_TITLE_TOOL_NAME) ||
-                toolPreview.nestedTools.some((tool) => tool.name === SET_SESSION_TITLE_TOOL_NAME)
-            if (
-                hasTitleTool &&
-                !mutableCore.includes(CONDITIONAL_TITLE_GUIDELINE) &&
-                !mutableCore.includes('call the title tool')
-            ) {
-                mutableCore += `\n\n${CONDITIONAL_TITLE_GUIDELINE}`
+                mutableCoreOverride ??
+                prepared.snapshot.mutableCoreSystemPrompt ??
+                prepared.systemPrompt
+            if (!skipDynamicTitleAugment) {
+                const hasTitleTool =
+                    toolPreview.tools.some((tool) => tool.name === SET_SESSION_TITLE_TOOL_NAME) ||
+                    toolPreview.nestedTools.some((tool) => tool.name === SET_SESSION_TITLE_TOOL_NAME)
+                if (
+                    hasTitleTool &&
+                    !mutableCore.includes(CONDITIONAL_TITLE_GUIDELINE) &&
+                    !mutableCore.includes('call the title tool')
+                ) {
+                    mutableCore += `\n\n${CONDITIONAL_TITLE_GUIDELINE}`
+                }
             }
             if (additionalContexts.length > 0) {
                 mutableCore += `\n\n${additionalContexts.join('\n\n')}`
             }
 
+            const effectiveModel = targetModel ?? prepared.model
+            const effectiveReasoningEffort =
+                'targetReasoningEffort' in params
+                    ? targetReasoningEffort
+                    : prepared.reasoningEffort
             const middlewares =
                 prepared.generationSnapshot?.middleware ??
                 this.extensionRegistry.getProtocolMiddlewares()
@@ -2830,7 +2988,7 @@ export class CLIProxyAPIAgentService implements AgentService {
                 const pipeline = new ProtocolMiddlewarePipeline(middlewares)
                 const probed = await pipeline.executeRequest(
                     {
-                        model: prepared.model,
+                        model: effectiveModel,
                         systemPrompt: mutableCore,
                         entries: [...entries],
                         tools: toolPreview.tools.map((t) => ({
@@ -2838,14 +2996,14 @@ export class CLIProxyAPIAgentService implements AgentService {
                             description: t.description,
                             parameters: t.parameters,
                         })),
-                        reasoningEffort: prepared.reasoningEffort,
+                        reasoningEffort: effectiveReasoningEffort,
                         speed: prepared.speed,
                         seed: {
                             id: this.generateId(),
                             sessionId,
                             createdAt: this.now(),
                             kind: 'assistant',
-                            model: prepared.model.id,
+                            model: effectiveModel.id,
                             content: [],
                             status: 'streaming',
                             stopReason: 'pending',
@@ -2869,9 +3027,11 @@ export class CLIProxyAPIAgentService implements AgentService {
                 client,
                 model: builderModel,
                 mutableCorePrompt: mutableCore,
-                verbatimContextPrompt: prepared.snapshot.verbatimContextPrompt ?? '',
+                verbatimContextPrompt:
+                    verbatimContextOverride ?? prepared.snapshot.verbatimContextPrompt ?? '',
                 enhancement,
-                requiredToolNames: toolPreview.tools.map((tool) => tool.name),
+                requiredToolNames:
+                    requiredToolNamesOverride ?? toolPreview.tools.map((tool) => tool.name),
                 requiredCwd: prepared.projectCwd,
                 hadGitSection: Boolean(prepared.gitSettings),
                 sessionId,
@@ -2897,7 +3057,9 @@ export class CLIProxyAPIAgentService implements AgentService {
                             'agent.preflight.aborted',
                         )
                     }
-                    const saved = await this.bridge.SessionSetSystemPrompt(sessionId, built)
+                    const saved = persistOptions
+                        ? await this.bridge.SessionSetSystemPrompt(sessionId, built, persistOptions)
+                        : await this.bridge.SessionSetSystemPrompt(sessionId, built)
                     if (saved === false || signal.aborted) {
                         throw new AgentPreflightError(
                             signal.aborted ? 'aborted' : 'session_gone',
@@ -3062,11 +3224,167 @@ export class CLIProxyAPIAgentService implements AgentService {
         }
     }
 
+    private async resolveSubAgentIndependentEnhancedPrompt(
+        prepared: PreparedAgentRun,
+        request: SubAgentEnhancedPromptRequest,
+        signal?: AbortSignal,
+    ): Promise<string | undefined> {
+        try {
+            if (signal?.aborted) {
+                throw new AgentPreflightError(
+                    'aborted',
+                    'System prompt enhancement aborted',
+                    'agent.preflight.aborted',
+                )
+            }
+            const parentEvictionEpoch =
+                this.sessionEvictionEpochs.get(request.parentSessionId) ?? 0
+            const childEvictionEpoch =
+                this.sessionEvictionEpochs.get(request.childSessionId) ?? 0
+            const isEvicted = (): boolean =>
+                (this.sessionEvictionEpochs.get(request.parentSessionId) ?? 0) !==
+                    parentEvictionEpoch ||
+                (this.sessionEvictionEpochs.get(request.childSessionId) ?? 0) !==
+                    childEvictionEpoch
+            this.trackChildPromptSession(request.parentSessionId, request.childSessionId)
+
+            const existingChild = await this.resolvePersistedEnhancedPrompt(
+                request.childSessionId,
+                signal,
+                isEvicted,
+            )
+            if (isEvicted()) {
+                throw new AgentPreflightError(
+                    'session_gone',
+                    'Parent session was evicted during sub-agent system prompt resolution',
+                    'agent.preflight.session_gone',
+                )
+            }
+            if (existingChild) {
+                return existingChild
+            }
+            if (!request.isNewSession) {
+                // Continuations (send_message / resumeSubAgent) never synthesize a new prompt;
+                // fall back read-only to an already-persisted parent prompt for legacy sub-agents.
+                return await this.resolvePersistedEnhancedPrompt(
+                    request.parentSessionId,
+                    signal,
+                    isEvicted,
+                )
+            }
+            if (!prepared.systemPromptEnhancement?.enabled) {
+                return undefined
+            }
+            this.assertNotDisposed()
+            if (signal?.aborted) {
+                throw new AgentPreflightError(
+                    'aborted',
+                    'System prompt enhancement aborted',
+                    'agent.preflight.aborted',
+                )
+            }
+
+            const inFlight = this.getActiveInFlightPromptBuild(request.childSessionId)
+            if (inFlight) {
+                const waited = await this.awaitInFlightPromptBuild(
+                    request.childSessionId,
+                    inFlight,
+                    signal,
+                )
+                this.trackChildPromptSession(request.parentSessionId, request.childSessionId)
+                return waited
+            }
+
+            const buildController = new AbortController()
+            this.pendingSubAgentPromptControllers.add(buildController)
+            this.trackChildPromptSession(request.parentSessionId, request.childSessionId)
+            const buildPromise = (async (): Promise<string> => {
+                try {
+                    const promptCtx = await request.buildPromptContext()
+                    throwIfAborted(buildController.signal)
+                    this.assertNotDisposed()
+
+                    const { manager, namespace } = await this.ensureConnectionManager(
+                        prepared,
+                        buildController.signal,
+                    )
+                    throwIfAborted(buildController.signal)
+                    this.assertNotDisposed()
+
+                    const effectiveProviderId = this.resolveEffectiveProtocolProviderId(
+                        prepared.protocolProviderId,
+                    )
+                    const client = this.createClientInstance({
+                        bridge: this.bridge,
+                        apiKey: prepared.apiKey,
+                        baseUrl: prepared.baseUrl,
+                        sessionId: request.childSessionId,
+                        protocolProviderId: effectiveProviderId,
+                        now: this.now,
+                        generateRequestId: this.generateId,
+                        connectionManager: manager ?? undefined,
+                        connectionNamespace: namespace,
+                    })
+
+                    const built = await this.synthesizeAndPersistEnhancedPrompt({
+                        prepared,
+                        sessionId: request.childSessionId,
+                        client,
+                        entries: promptCtx.entries,
+                        additionalContexts: [],
+                        effectiveTools: promptCtx.effectiveTools,
+                        signal: buildController.signal,
+                        mutableCoreOverride: promptCtx.mutableCoreSystemPrompt,
+                        verbatimContextOverride: promptCtx.verbatimContextPrompt,
+                        requiredToolNamesOverride: promptCtx.requiredToolNames,
+                        targetModel: request.model,
+                        targetReasoningEffort: request.reasoningEffort,
+                        skipDynamicTitleAugment: true,
+                        persistOptions: {
+                            isSubagent: true,
+                            parentSessionId: request.parentSessionId,
+                        },
+                    })
+                    if (!built.trim()) {
+                        throw new AgentPreflightError(
+                            'system_prompt_enhancement_failed',
+                            'Enhanced system prompt is unavailable for sub-agent execution',
+                            'agent.preflight.system_prompt_enhancement_failed',
+                        )
+                    }
+                    return built
+                } catch (error) {
+                    throw redactErrorWithSecrets(error, [prepared.apiKey])
+                }
+            })()
+            observePromise(buildPromise)
+
+            const entry: InFlightPromptBuild = {
+                promise: buildPromise,
+                controller: buildController,
+                activeWaiters: new Set(),
+            }
+            this.inFlightPromptBuilds.set(request.childSessionId, entry)
+            const cleanup = (): void => {
+                this.pendingSubAgentPromptControllers.delete(buildController)
+                if (this.inFlightPromptBuilds.get(request.childSessionId) === entry) {
+                    this.inFlightPromptBuilds.delete(request.childSessionId)
+                }
+            }
+            void buildPromise.then(cleanup, cleanup)
+
+            return await this.awaitInFlightPromptBuild(request.childSessionId, entry, signal)
+        } catch (error) {
+            throw redactErrorWithSecrets(error, [prepared.apiKey])
+        }
+    }
+
     private async resolveEffectiveSessionSystemPrompt(params: {
         prepared: PreparedAgentRun
         sessionId: string
         client: ProtocolClient
         entries?: readonly ConversationEntry[]
+        isNewSession?: boolean
         additionalContexts: readonly string[]
         effectiveTools: readonly AgentTool[]
         signal: AbortSignal
@@ -3077,6 +3395,7 @@ export class CLIProxyAPIAgentService implements AgentService {
             sessionId,
             client,
             entries,
+            isNewSession,
             additionalContexts,
             effectiveTools,
             signal,
@@ -3098,7 +3417,13 @@ export class CLIProxyAPIAgentService implements AgentService {
             )
         }
 
-        if (!appliesToModel || !enhancement?.enabled) {
+        const skipExistingSessionBuild =
+            enhancement?.alwaysEnhance === true &&
+            (isNewSession === false ||
+                prepared.isNewSession === false ||
+                isForkedSession(sessionId) ||
+                hasPriorConversationHistory(entries))
+        if (!appliesToModel || !enhancement?.enabled || skipExistingSessionBuild) {
             let fallback = augmentSystemPromptForSessionTitle(prepared.systemPrompt)
             if (additionalContexts.length > 0) {
                 fallback += '\n\n' + additionalContexts.join('\n\n')
@@ -3201,6 +3526,8 @@ export class CLIProxyAPIAgentService implements AgentService {
         this.approvals.abortAll()
         this.sessionCachedContexts.clear()
         this.sessionSystemPrompts.clear()
+        this.childPromptSessionsByParent.clear()
+        this.sessionEvictionEpochs.clear()
         for (const entry of this.inFlightPromptBuilds.values()) {
             entry.controller.abort()
         }

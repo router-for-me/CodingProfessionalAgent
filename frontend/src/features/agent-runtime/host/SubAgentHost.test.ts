@@ -3451,4 +3451,1164 @@ describe('SubAgentHost', () => {
         const spawnRes = await spawnPromise
         expect(spawnRes).toEqual(resumeRes)
     })
+
+    it('alwaysEnhance=true invokes resolveSubAgentEnhancedPrompt with child core prompt parts on fresh spawn, passes isNewSession=false on sendMessage and resumeSubAgent, and enforces fail-closed only on fresh spawn', async () => {
+        const requests: SubAgentRunRequest[] = []
+        let idSeq = 0
+        const host = new SubAgentHost({
+            generateId: () => `always-sa-${++idSeq}`,
+            now: () => 2000,
+            run: async function* (request) {
+                requests.push(request)
+                const done: AssistantEntry = {
+                    id: `a-${requests.length}`,
+                    sessionId: request.sessionId,
+                    kind: 'assistant',
+                    model: request.model.id,
+                    content: [{ type: 'text', text: `reply-${requests.length}` }],
+                    status: 'done',
+                    stopReason: 'stop',
+                    createdAt: 2001,
+                }
+                yield { type: 'assistant-end', runId: request.runId, sessionId: request.sessionId, entry: done }
+                yield {
+                    type: 'agent-end',
+                    runId: request.runId,
+                    sessionId: request.sessionId,
+                    entries: [...request.entries, request.userEntry, done],
+                }
+            },
+        })
+
+        const observedCalls: Array<{
+            parentSessionId: string
+            childSessionId: string
+            modelId: string
+            isNewSession: boolean
+            mutableCore?: string
+            verbatimContext?: string
+            requiredToolNames?: readonly string[]
+        }> = []
+        const resolveParentSpy = vi.fn(async () => 'SHOULD_NOT_BE_CALLED')
+        const resolveChildSpy = vi.fn(async (req: any, _signal?: AbortSignal): Promise<string | undefined> => {
+            const ctx = req.isNewSession ? await req.buildPromptContext() : undefined
+            observedCalls.push({
+                parentSessionId: req.parentSessionId,
+                childSessionId: req.childSessionId,
+                modelId: req.model.id,
+                isNewSession: req.isNewSession,
+                mutableCore: ctx?.mutableCoreSystemPrompt,
+                verbatimContext: ctx?.verbatimContextPrompt,
+                requiredToolNames: ctx?.requiredToolNames,
+            })
+            return `CHILD_ENHANCED_${req.childSessionId}`
+        })
+
+        const basePrepared = preparedRun()
+        host.configure({
+            prepared: {
+                ...basePrepared,
+                snapshot: {
+                    ...basePrepared.snapshot,
+                    contextFiles: [{ path: '/repo/AGENTS.md', content: 'VERBATIM_AGENTS_RULE' }],
+                    verbatimContextPrompt: 'VERBATIM_AGENTS_RULE',
+                },
+                systemPromptEnhancement: {
+                    enabled: true,
+                    alwaysEnhance: true,
+                    multilingualEnabled: false,
+                    allowedLanguages: ['en'],
+                    modelId: '',
+                },
+            },
+            codingTools: [readTool],
+            models: [model],
+            subagentsSettings: {
+                enabled: true,
+                concurrency: 5,
+                maxPerSession: 5,
+                maxDepth: 2,
+                roles: [
+                    {
+                        id: 'role-reviewer',
+                        name: 'Reviewer',
+                        description: 'Inspect diff strictly.',
+                        modelId: model.id,
+                        reasoningEffort: 'medium',
+                    },
+                ],
+            },
+            resolveEnhancedSystemPrompt: resolveParentSpy,
+            resolveSubAgentEnhancedPrompt: resolveChildSpy,
+        } as any, 'session-main')
+        host.setParentContext({ sessionId: 'session-main', runId: 'run-main' })
+
+        const spawnRes = await host.spawn('Audit module', { name: 'RevA', role: 'role-reviewer' })
+        expect(spawnRes.isError).toBeFalsy()
+        expect(resolveParentSpy).not.toHaveBeenCalled()
+        expect(observedCalls).toHaveLength(1)
+        expect(observedCalls[0]).toMatchObject({
+            parentSessionId: 'session-main',
+            childSessionId: 'always-sa-1',
+            modelId: model.id,
+            isNewSession: true,
+            verbatimContext: 'VERBATIM_AGENTS_RULE',
+            requiredToolNames: ['read'],
+        })
+        expect(observedCalls[0]?.mutableCore).toContain('RevA')
+        expect(observedCalls[0]?.mutableCore).not.toContain('VERBATIM_AGENTS_RULE')
+        expect(observedCalls[0]?.mutableCore).not.toContain('Inspect diff strictly.')
+        expect(requests[0]?.systemPrompt).toBe('CHILD_ENHANCED_always-sa-1')
+        expect(requests[0]?.enhancedSystemPrompt).toBe('CHILD_ENHANCED_always-sa-1')
+        expect(requests[0]?.developerPrompt).toBe('[Reviewer]\nInspect diff strictly.')
+
+        // sendMessage continuation must pass isNewSession: false and reuse child prompt
+        const sendRes = await host.sendMessage('always-sa-1', 'Check edge case')
+        expect(sendRes.isError).toBeFalsy()
+        expect(observedCalls).toHaveLength(2)
+        expect(observedCalls[1]).toMatchObject({
+            childSessionId: 'always-sa-1',
+            isNewSession: false,
+        })
+        expect(requests[1]?.systemPrompt).toBe('CHILD_ENHANCED_always-sa-1')
+
+        // Legacy hydrated sub-agent without persisted prompt under alwaysEnhance=true:
+        // resumeSubAgent and sendMessage pass isNewSession=false and fall back cleanly instead of failing closed.
+        resolveChildSpy.mockImplementationOnce(async (req: any) => {
+            observedCalls.push({
+                parentSessionId: req.parentSessionId,
+                childSessionId: req.childSessionId,
+                modelId: req.model.id,
+                isNewSession: req.isNewSession,
+            })
+            return undefined
+        })
+        host.hydrate([
+            {
+                id: 'legacy-sa',
+                sessionId: 'legacy-sa',
+                parentSessionId: 'session-main',
+                name: 'LegacyWorker',
+                color: '#3dd68c',
+                icon: 'atom',
+                status: 'aborted',
+                modelId: model.id,
+                createdAt: 100,
+                updatedAt: 200,
+            },
+        ])
+        const resumeRes = await host.resumeSubAgent('legacy-sa', {
+            entries: [
+                {
+                    id: 'u-legacy',
+                    sessionId: 'legacy-sa',
+                    kind: 'user',
+                    content: [{ type: 'text', text: 'Continue legacy' }],
+                    createdAt: 101,
+                },
+            ],
+        })
+        expect(resumeRes.isError).toBeFalsy()
+        expect(observedCalls[2]).toMatchObject({ childSessionId: 'legacy-sa', isNewSession: false })
+        expect(requests[2]?.enhancedSystemPrompt).toBeUndefined()
+        expect(requests[2]?.systemPrompt).toContain('LegacyWorker')
+
+        // Fresh spawn returning undefined MUST fail closed
+        resolveChildSpy.mockResolvedValueOnce(undefined)
+        const failSpawn = await host.spawn('Must fail closed', { name: 'FailWorker' })
+        expect(failSpawn.isError).toBe(true)
+        expect(requests).toHaveLength(3)
+    })
+
+    it('excludes main-only title tool and current role description from mutableCoreSystemPrompt for depth-1 delegating sub-agents while preserving developerPrompt and role metadata', async () => {
+        const requests: SubAgentRunRequest[] = []
+        let idSeq = 0
+        const host = new SubAgentHost({
+            generateId: () => `nested-role-${++idSeq}`,
+            now: () => 2000,
+            run: async function* (req) {
+                requests.push(req)
+                yield { type: 'agent-start', runId: req.runId, sessionId: req.sessionId }
+                yield {
+                    type: 'assistant-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entry: assistant(req.sessionId, 'ok'),
+                }
+                yield { type: 'agent-end', runId: req.runId, sessionId: req.sessionId }
+            },
+        })
+
+        let capturedCtx:
+            | {
+                  mutableCoreSystemPrompt: string
+                  requiredToolNames: readonly string[]
+              }
+            | undefined
+        const spawnTool: AgentTool = { ...readTool, name: 'spawn_agent', label: 'spawn_agent', exposure: 'direct' }
+        const sendTool: AgentTool = { ...readTool, name: 'send_message', label: 'send_message', exposure: 'direct' }
+        const titleTool: AgentTool = { ...readTool, name: 'title', label: 'title', targetAgent: 'main' }
+        const targetModel: ModelCatalogEntry = { ...model, id: 'target-model' }
+        const basePrepared = preparedRun()
+        host.configure({
+            prepared: {
+                ...basePrepared,
+                systemPromptEnhancement: {
+                    enabled: true,
+                    alwaysEnhance: true,
+                    multilingualEnabled: false,
+                    allowedLanguages: ['en'],
+                    modelId: 'builder-model',
+                    appliedModelIds: [targetModel.id],
+                },
+            },
+            codingTools: [readTool],
+            allTools: [readTool, spawnTool, sendTool, titleTool],
+            models: [targetModel],
+            subagentsSettings: {
+                enabled: true,
+                concurrency: 5,
+                maxPerSession: 5,
+                maxDepth: 2,
+                roles: [
+                    {
+                        id: 'role-reviewer',
+                        name: 'Reviewer',
+                        description: 'CURRENT_ROLE_SECRET_INSTRUCTIONS',
+                        modelId: targetModel.id,
+                        reasoningEffort: 'medium',
+                    },
+                    {
+                        id: 'role-coder',
+                        name: 'Coder',
+                        description: 'OTHER_ROLE_DELEGATION_GUIDANCE',
+                        modelId: targetModel.id,
+                        reasoningEffort: 'high',
+                    },
+                ],
+            },
+            resolveSubAgentEnhancedPrompt: async (req: any) => {
+                const ctx = await req.buildPromptContext()
+                capturedCtx = {
+                    mutableCoreSystemPrompt: ctx.mutableCoreSystemPrompt,
+                    requiredToolNames: ctx.requiredToolNames,
+                }
+                return `ENHANCED_${req.childSessionId}`
+            },
+        } as any, 'session-main')
+        host.setParentContext({ sessionId: 'session-main', runId: 'run-main' })
+
+        const res = await host.spawn('Audit diff', { name: 'RevNested', role: 'role-reviewer' })
+        expect(res.isError).toBeFalsy()
+        expect(capturedCtx).toBeDefined()
+        // Main-only title tool must NOT enter requiredToolNames, mutableCore, or runtime tools
+        expect(capturedCtx!.requiredToolNames).not.toContain('title')
+        expect(capturedCtx!.requiredToolNames).toContain('spawn_agent')
+        expect(capturedCtx!.mutableCoreSystemPrompt).not.toContain('- title:')
+        expect(requests[0]?.tools.map((t) => t.name)).not.toContain('title')
+        // Current role description must NOT leak into mutableCore while keeping role metadata and other role descriptions
+        expect(capturedCtx!.mutableCoreSystemPrompt).not.toContain('CURRENT_ROLE_SECRET_INSTRUCTIONS')
+        expect(capturedCtx!.mutableCoreSystemPrompt).toContain('<id>role-reviewer</id>')
+        expect(capturedCtx!.mutableCoreSystemPrompt).toContain('<id>role-coder</id>')
+        expect(capturedCtx!.mutableCoreSystemPrompt).toContain('OTHER_ROLE_DELEGATION_GUIDANCE')
+        expect(requests[0]?.developerPrompt).toBe('[Reviewer]\nCURRENT_ROLE_SECRET_INSTRUCTIONS')
+    })
+
+    it('queues send_message arriving during SubagentStart hook behind the initial spawn turn so synthesis runs once with isNewSession=true', async () => {
+        const executedPrompts: string[] = []
+        const seenNewFlags: boolean[] = []
+        let releaseHook!: () => void
+        const hookStarted = new Promise<void>((resolve) => {
+            // resolved when SubagentStart hook runs
+            void resolve
+        })
+        let notifyHookStarted!: () => void
+        const hookEntered = new Promise<void>((resolve) => {
+            notifyHookStarted = resolve
+        })
+        const hookDeferred = new Promise<void>((resolve) => {
+            releaseHook = resolve
+        })
+        void hookStarted
+
+        let idSeq = 0
+        const host = new SubAgentHost({
+            generateId: () => `race-sa-${++idSeq}`,
+            now: () => 3000,
+            run: async function* (req) {
+                const txt = req.userEntry.content.find((b) => b.type === 'text')
+                executedPrompts.push(txt && txt.type === 'text' ? txt.text : '')
+                const reply = assistant(req.sessionId, `done:${executedPrompts.length}`)
+                yield { type: 'agent-start', runId: req.runId, sessionId: req.sessionId }
+                yield {
+                    type: 'assistant-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entry: reply,
+                }
+                yield {
+                    type: 'agent-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entries: [...req.entries, req.userEntry, reply],
+                }
+            },
+        })
+
+        const targetModel: ModelCatalogEntry = { ...model, id: 'target-model' }
+        const basePrepared = preparedRun()
+        let synthCalls = 0
+        host.configure({
+            prepared: {
+                ...basePrepared,
+                generationSnapshot: {
+                    hooks: [
+                        {
+                            event: 'SubagentStart',
+                            async execute() {
+                                notifyHookStarted()
+                                await hookDeferred
+                                return {}
+                            },
+                        },
+                    ],
+                },
+                systemPromptEnhancement: {
+                    enabled: true,
+                    alwaysEnhance: true,
+                    multilingualEnabled: false,
+                    allowedLanguages: ['en'],
+                    modelId: 'builder-model',
+                    appliedModelIds: [targetModel.id],
+                },
+            },
+            codingTools: [readTool],
+            models: [targetModel],
+            subagentsSettings: { enabled: true, concurrency: 5, maxPerSession: 5, maxDepth: 1 },
+            resolveSubAgentEnhancedPrompt: async (req: any) => {
+                seenNewFlags.push(req.isNewSession)
+                if (req.isNewSession) {
+                    synthCalls += 1
+                    return 'RACE_CHILD_ENHANCED_PROMPT'
+                }
+                return synthCalls > 0 ? 'RACE_CHILD_ENHANCED_PROMPT' : undefined
+            },
+        } as any, 'session-main')
+        host.setParentContext({ sessionId: 'session-main', runId: 'run-main' })
+
+        const spawnPromise = host.spawn('initial spawn task', { name: 'RaceWorker', modelId: targetModel.id })
+        await hookEntered
+
+        // Send a follow-up while SubagentStart hook is still in flight
+        const sendPromise = host.sendMessage('RaceWorker', 'early follow-up')
+        releaseHook()
+
+        const [spawnRes, sendRes] = await Promise.all([spawnPromise, sendPromise])
+        expect(spawnRes.isError).toBeFalsy()
+        expect(sendRes.isError).toBeFalsy()
+        expect(executedPrompts).toEqual(['initial spawn task', 'early follow-up'])
+        expect(seenNewFlags).toEqual([true, false])
+        expect(synthCalls).toBe(1)
+    })
+
+    it('preserves baseline depth-1 tool set including title when alwaysEnhance is omitted or false, and filters title only on the independent alwaysEnhance path', async () => {
+        const spawnTool: AgentTool = { ...readTool, name: 'spawn_agent', label: 'spawn_agent', exposure: 'direct' }
+        const sendTool: AgentTool = { ...readTool, name: 'send_message', label: 'send_message', exposure: 'direct' }
+        const titleTool: AgentTool = { ...readTool, name: 'title', label: 'title', targetAgent: 'main' }
+        const targetModel: ModelCatalogEntry = { ...model, id: 'target-model' }
+        const basePrepared = preparedRun()
+
+        const runCase = async (alwaysEnhance: boolean | undefined) => {
+            const requests: SubAgentRunRequest[] = []
+            let capturedRequiredTools: readonly string[] | undefined
+            let idSeq = 0
+            const host = new SubAgentHost({
+                generateId: () => `parity-${String(alwaysEnhance)}-${++idSeq}`,
+                now: () => 2500,
+                run: async function* (req) {
+                    requests.push(req)
+                    yield { type: 'agent-start', runId: req.runId, sessionId: req.sessionId }
+                    yield {
+                        type: 'assistant-end',
+                        runId: req.runId,
+                        sessionId: req.sessionId,
+                        entry: assistant(req.sessionId, 'ok'),
+                    }
+                    yield { type: 'agent-end', runId: req.runId, sessionId: req.sessionId }
+                },
+            })
+
+            const enhancementConfig: NonNullable<PreparedAgentRun['systemPromptEnhancement']> = {
+                enabled: true,
+                ...(alwaysEnhance !== undefined ? { alwaysEnhance } : {}),
+                multilingualEnabled: false,
+                allowedLanguages: ['en'],
+                modelId: 'builder-model',
+                appliedModelIds: [targetModel.id],
+            }
+
+            host.configure({
+                prepared: {
+                    ...basePrepared,
+                    systemPromptEnhancement: enhancementConfig,
+                },
+                codingTools: [readTool],
+                allTools: [readTool, spawnTool, sendTool, titleTool],
+                models: [targetModel],
+                subagentsSettings: {
+                    enabled: true,
+                    concurrency: 5,
+                    maxPerSession: 5,
+                    maxDepth: 2,
+                },
+                resolveEnhancedSystemPrompt: async () => 'PARENT_ENHANCED_PROMPT',
+                resolveSubAgentEnhancedPrompt: async (req: any) => {
+                    const ctx = await req.buildPromptContext()
+                    capturedRequiredTools = ctx.requiredToolNames
+                    return 'CHILD_ENHANCED_PROMPT'
+                },
+            } as any, 'session-main')
+            host.setParentContext({ sessionId: 'session-main', runId: 'run-main' })
+
+            const res = await host.spawn('inspect repo', { name: 'Depth1Worker', modelId: targetModel.id })
+            expect(res.isError).toBeFalsy()
+            expect(requests).toHaveLength(1)
+            return {
+                requestToolNames: requests[0]!.tools.map((t) => t.name),
+                capturedRequiredTools,
+            }
+        }
+
+        const omitted = await runCase(undefined)
+        expect(omitted.requestToolNames).toContain('title')
+
+        const disabled = await runCase(false)
+        expect(disabled.requestToolNames).toContain('title')
+
+        const enabled = await runCase(true)
+        expect(enabled.requestToolNames).not.toContain('title')
+        expect(enabled.capturedRequiredTools).toBeDefined()
+        expect(enabled.capturedRequiredTools).not.toContain('title')
+    })
+
+    it('reuses pending initial spawn for same toolCallId replay and explicit resumeSubAgent during SubagentStart hook', async () => {
+        const executedPrompts: string[] = []
+        const seenNewFlags: boolean[] = []
+        let synthCalls = 0
+        let notifyHookEntered!: () => void
+        const hookEntered = new Promise<void>((resolve) => {
+            notifyHookEntered = resolve
+        })
+        let releaseHook!: () => void
+        const hookDeferred = new Promise<void>((resolve) => {
+            releaseHook = resolve
+        })
+
+        let idSeq = 0
+        const host = new SubAgentHost({
+            generateId: () => `replay-sa-${++idSeq}`,
+            now: () => 4000,
+            run: async function* (req) {
+                const txt = req.userEntry.content.find((b) => b.type === 'text')
+                executedPrompts.push(txt && txt.type === 'text' ? txt.text : '')
+                const reply = assistant(req.sessionId, `completed:${executedPrompts.length}`)
+                yield { type: 'agent-start', runId: req.runId, sessionId: req.sessionId }
+                yield {
+                    type: 'assistant-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entry: reply,
+                }
+                yield {
+                    type: 'agent-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entries: [...req.entries, req.userEntry, reply],
+                }
+            },
+        })
+
+        const targetModel: ModelCatalogEntry = { ...model, id: 'target-model' }
+        const basePrepared = preparedRun()
+        host.configure({
+            prepared: {
+                ...basePrepared,
+                generationSnapshot: {
+                    hooks: [
+                        {
+                            event: 'SubagentStart',
+                            async execute() {
+                                notifyHookEntered()
+                                await hookDeferred
+                                return {}
+                            },
+                        },
+                    ],
+                },
+                systemPromptEnhancement: {
+                    enabled: true,
+                    alwaysEnhance: true,
+                    multilingualEnabled: false,
+                    allowedLanguages: ['en'],
+                    modelId: 'builder-model',
+                    appliedModelIds: [targetModel.id],
+                },
+            },
+            codingTools: [readTool],
+            models: [targetModel],
+            subagentsSettings: { enabled: true, concurrency: 5, maxPerSession: 5, maxDepth: 1 },
+            resolveSubAgentEnhancedPrompt: async (req: any) => {
+                seenNewFlags.push(req.isNewSession)
+                if (req.isNewSession) {
+                    synthCalls += 1
+                    return 'REPLAY_CHILD_ENHANCED_PROMPT'
+                }
+                return synthCalls > 0 ? 'REPLAY_CHILD_ENHANCED_PROMPT' : undefined
+            },
+        } as any, 'session-main')
+        host.setParentContext({ sessionId: 'session-main', runId: 'run-main' })
+
+        const initialSpawn = host.spawn('single execution task', {
+            name: 'ReplayWorker',
+            modelId: targetModel.id,
+            toolCallId: 'tc-replay-start-1',
+        })
+        await hookEntered
+
+        const replaySpawn = host.spawn('single execution task', {
+            name: 'ReplayWorker',
+            modelId: targetModel.id,
+            toolCallId: 'tc-replay-start-1',
+        })
+        const explicitResume = host.resumeSubAgent('replay-sa-1', {
+            initialPrompt: 'single execution task',
+        })
+
+        releaseHook()
+
+        const [initialRes, replayRes, resumeRes] = await Promise.all([
+            initialSpawn,
+            replaySpawn,
+            explicitResume,
+        ])
+        expect(initialRes.isError).toBeFalsy()
+        expect(replayRes).toEqual(initialRes)
+        expect(resumeRes).toEqual(initialRes)
+        expect(executedPrompts).toEqual(['single execution task'])
+        expect(seenNewFlags).toEqual([true])
+        expect(synthCalls).toBe(1)
+    })
+
+    it('marks sub-agent aborted and drains queued sub-agent when spawn AbortSignal aborts during SubagentStart hook', async () => {
+        const executedAgents: string[] = []
+        let notifyHookEntered!: () => void
+        const hookEntered = new Promise<void>((resolve) => {
+            notifyHookEntered = resolve
+        })
+        let releaseFirstHook!: () => void
+        const firstHookDeferred = new Promise<void>((resolve) => {
+            releaseFirstHook = resolve
+        })
+        let hookCalls = 0
+
+        let idSeq = 0
+        const host = new SubAgentHost({
+            generateId: () => `abort-slot-sa-${++idSeq}`,
+            now: () => 5000,
+            run: async function* (req) {
+                executedAgents.push(req.agentId)
+                const reply = assistant(req.sessionId, `ran:${req.agentId}`)
+                yield { type: 'agent-start', runId: req.runId, sessionId: req.sessionId }
+                yield {
+                    type: 'assistant-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entry: reply,
+                }
+                yield {
+                    type: 'agent-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entries: [...req.entries, req.userEntry, reply],
+                }
+            },
+        })
+
+        const targetModel: ModelCatalogEntry = { ...model, id: 'target-model' }
+        const basePrepared = preparedRun()
+        host.configure({
+            prepared: {
+                ...basePrepared,
+                generationSnapshot: {
+                    hooks: [
+                        {
+                            event: 'SubagentStart',
+                            async execute() {
+                                hookCalls += 1
+                                if (hookCalls === 1) {
+                                    notifyHookEntered()
+                                    await firstHookDeferred
+                                }
+                                return {}
+                            },
+                        },
+                    ],
+                },
+            },
+            codingTools: [readTool],
+            models: [targetModel],
+            subagentsSettings: { enabled: true, concurrency: 1, maxPerSession: 1, maxDepth: 1 },
+        } as any, 'session-main')
+        host.setParentContext({ sessionId: 'session-main', runId: 'run-main' })
+
+        const ac1 = new AbortController()
+        const firstSpawn = host.spawn('first task', {
+            name: 'FirstWorker',
+            modelId: targetModel.id,
+            toolCallId: 'tc-abort-hook-1',
+            signal: ac1.signal,
+        })
+        await hookEntered
+
+        // Replay waiting on firstSpawn while hook is hung
+        const firstReplay = host.spawn('first task', {
+            name: 'FirstWorker',
+            modelId: targetModel.id,
+            toolCallId: 'tc-abort-hook-1',
+        })
+
+        const secondSpawn = host.spawn('second task', {
+            name: 'SecondWorker',
+            modelId: targetModel.id,
+        })
+        expect(host.resolveAgent('SecondWorker')?.status).toBe('queued')
+
+        // Abort ONLY via spawn signal while SubagentStart hook is STILL hung (do NOT release hook yet!)
+        ac1.abort()
+
+        const [firstRes, replayRes] = await Promise.race([
+            Promise.all([firstSpawn, firstReplay]),
+            new Promise<never>((_, reject) =>
+                setTimeout(() => reject(new Error('Aborted spawn/replay hung waiting for unresponsive SubagentStart hook')), 500),
+            ),
+        ])
+        expect(firstRes.isError).toBe(true)
+        expect(replayRes).toEqual(firstRes)
+        const firstRecord = host.resolveAgent('FirstWorker')
+        expect(firstRecord?.status).toBe('aborted')
+        expect(firstRecord?.completedAt).toBe(5000)
+
+        // Queued second sub-agent MUST drain and complete even while first SubagentStart hook never returned
+        const secondRes = await Promise.race([
+            secondSpawn,
+            new Promise<never>((_, reject) =>
+                setTimeout(() => reject(new Error('Second queued sub-agent stayed stuck in queue')), 500),
+            ),
+        ])
+        expect(secondRes.isError).toBeFalsy()
+        expect(executedAgents).toEqual([host.resolveAgent('SecondWorker')!.id])
+
+        // Releasing the stale first hook later must NOT start FirstWorker
+        releaseFirstHook()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        expect(executedAgents).toEqual([host.resolveAgent('SecondWorker')!.id])
+    })
+
+    it('prevents stale SubagentStart hook from re-running or queueing task after stop() and immediate same-toolCallId replay', async () => {
+        const executedPrompts: string[] = []
+        let notifyHookEntered!: () => void
+        const hookEntered = new Promise<void>((resolve) => {
+            notifyHookEntered = resolve
+        })
+        let releaseStaleHook!: () => void
+        const staleHookDeferred = new Promise<void>((resolve) => {
+            releaseStaleHook = resolve
+        })
+        let notifyReplayTurnStarted!: () => void
+        const replayTurnStarted = new Promise<void>((resolve) => {
+            notifyReplayTurnStarted = resolve
+        })
+        let releaseReplayTurn!: () => void
+        const replayTurnHold = new Promise<void>((resolve) => {
+            releaseReplayTurn = resolve
+        })
+
+        let idSeq = 0
+        const host = new SubAgentHost({
+            generateId: () => `stop-replay-sa-${++idSeq}`,
+            now: () => 6000,
+            run: async function* (req) {
+                const txt = req.userEntry.content.find((b) => b.type === 'text')
+                executedPrompts.push(txt && txt.type === 'text' ? txt.text : '')
+                if (executedPrompts.length === 1) {
+                    notifyReplayTurnStarted()
+                    await replayTurnHold
+                }
+                const reply = assistant(req.sessionId, `done:${executedPrompts.length}`)
+                yield { type: 'agent-start', runId: req.runId, sessionId: req.sessionId }
+                yield {
+                    type: 'assistant-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entry: reply,
+                }
+                yield {
+                    type: 'agent-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entries: [...req.entries, req.userEntry, reply],
+                }
+            },
+        })
+
+        const targetModel: ModelCatalogEntry = { ...model, id: 'target-model' }
+        const basePrepared = preparedRun()
+        host.configure({
+            prepared: {
+                ...basePrepared,
+                generationSnapshot: {
+                    hooks: [
+                        {
+                            event: 'SubagentStart',
+                            async execute() {
+                                notifyHookEntered()
+                                await staleHookDeferred
+                                return {}
+                            },
+                        },
+                    ],
+                },
+            },
+            codingTools: [readTool],
+            models: [targetModel],
+            subagentsSettings: { enabled: true, concurrency: 5, maxPerSession: 5, maxDepth: 1 },
+        } as any, 'session-main')
+        host.setParentContext({ sessionId: 'session-main', runId: 'run-main' })
+
+        // 1. Start spawn #1 and suspend in SubagentStart hook
+        const originalSpawn = host.spawn('original task', {
+            name: 'StopReplayWorker',
+            modelId: targetModel.id,
+            toolCallId: 'tc-stop-replay-1',
+        })
+        await hookEntered
+        const agentId = host.resolveAgent('StopReplayWorker')!.id
+
+        // 2. Stop agent while hook #1 is still suspended
+        host.stop(agentId)
+        expect(host.resolveAgent(agentId)?.status).toBe('aborted')
+
+        // 3. Immediately replay with the same toolCallId -> resumes and enters active running turn
+        const replaySpawn = host.spawn('original task', {
+            name: 'StopReplayWorker',
+            modelId: targetModel.id,
+            toolCallId: 'tc-stop-replay-1',
+        })
+        await replayTurnStarted
+        expect(host.resolveAgent(agentId)?.status).toBe('running')
+
+        // 4. Release stale hook #1 while replay is still running -> must NOT enqueue or re-run original task
+        releaseStaleHook()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+
+        releaseReplayTurn()
+        const [origRes, replayRes] = await Promise.all([originalSpawn, replaySpawn])
+        expect(origRes.isError).toBe(true)
+        expect(replayRes.isError).toBeFalsy()
+        expect(executedPrompts).toEqual(['original task'])
+    })
+
+    it('queues send_message synchronously into pending start before any async getEntries await so aborting spawn cannot resurrect the sub-agent', async () => {
+        let executedTurns = 0
+        let getEntriesCalls = 0
+        let releaseGetEntries!: () => void
+        const getEntriesDeferred = new Promise<any[]>((resolve) => {
+            releaseGetEntries = () => resolve([])
+        })
+        let notifyHookEntered!: () => void
+        const hookEntered = new Promise<void>((resolve) => {
+            notifyHookEntered = resolve
+        })
+        let releaseHook!: () => void
+        const hookDeferred = new Promise<void>((resolve) => {
+            releaseHook = resolve
+        })
+
+        let idSeq = 0
+        const host = new SubAgentHost({
+            generateId: () => `send-abort-sa-${++idSeq}`,
+            now: () => 7000,
+            run: async function* (req) {
+                executedTurns += 1
+                const reply = assistant(req.sessionId, `ran:${executedTurns}`)
+                yield { type: 'agent-start', runId: req.runId, sessionId: req.sessionId }
+                yield {
+                    type: 'assistant-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entry: reply,
+                }
+                yield {
+                    type: 'agent-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entries: [...req.entries, req.userEntry, reply],
+                }
+            },
+        })
+
+        const targetModel: ModelCatalogEntry = { ...model, id: 'target-model' }
+        const basePrepared = preparedRun()
+        host.configure({
+            prepared: {
+                ...basePrepared,
+                generationSnapshot: {
+                    hooks: [
+                        {
+                            event: 'SubagentStart',
+                            async execute() {
+                                notifyHookEntered()
+                                await hookDeferred
+                                return {}
+                            },
+                        },
+                    ],
+                },
+            },
+            codingTools: [readTool],
+            models: [targetModel],
+            getEntries: async () => {
+                getEntriesCalls += 1
+                return getEntriesDeferred
+            },
+            subagentsSettings: { enabled: true, concurrency: 5, maxPerSession: 5, maxDepth: 1 },
+        } as any, 'session-main')
+        host.setParentContext({ sessionId: 'session-main', runId: 'run-main' })
+
+        const ac = new AbortController()
+        const spawnPromise = host.spawn('initial task', {
+            name: 'AbortSendWorker',
+            modelId: targetModel.id,
+            signal: ac.signal,
+        })
+        await hookEntered
+        const agentId = host.resolveAgent('AbortSendWorker')!.id
+
+        // Send a follow-up while SubagentStart hook is pending (with slow getEntries configured)
+        const sendPromise = host.sendMessage(agentId, 'follow-up before abort')
+
+        // Abort initial spawn BEFORE releasing getEntries or hook
+        ac.abort()
+        const spawnRes = await spawnPromise
+        expect(spawnRes.isError).toBe(true)
+        expect(host.resolveAgent(agentId)?.status).toBe('aborted')
+
+        // Release deferred getEntries & stale hook — sub-agent MUST remain aborted and never execute
+        releaseGetEntries()
+        releaseHook()
+        const sendRes = await sendPromise
+        await new Promise((resolve) => setTimeout(resolve, 20))
+
+        expect(sendRes.isError).toBeFalsy()
+        expect(getEntriesCalls).toBe(0)
+        expect(executedTurns).toBe(0)
+        expect(host.resolveAgent(agentId)?.status).toBe('aborted')
+    })
+
+    it('preserves original queued task prompt on same-toolCallId replay after send_message while queued and stop()', async () => {
+        const storedEntries = new Map<string, any[]>()
+        const executedByAgent: Array<{ agentId: string; prompt: string; entryPrompts: string[] }> = []
+        let releaseSlotA!: () => void
+        const holdSlotA = new Promise<void>((resolve) => {
+            releaseSlotA = resolve
+        })
+        let notifyAStarted!: () => void
+        const aStarted = new Promise<void>((resolve) => {
+            notifyAStarted = resolve
+        })
+
+        let idSeq = 0
+        const host = new SubAgentHost({
+            generateId: () => `queued-replay-${++idSeq}`,
+            now: () => 8000,
+            run: async function* (req) {
+                const txt = req.userEntry.content.find((b) => b.type === 'text')
+                const prompt = txt && txt.type === 'text' ? txt.text : ''
+                const entryPrompts = req.entries
+                    .filter((e) => e.kind === 'user')
+                    .map((e) => {
+                        const b = e.content.find((block) => block.type === 'text')
+                        return b && b.type === 'text' ? b.text : ''
+                    })
+                executedByAgent.push({ agentId: req.agentId, prompt, entryPrompts })
+                if (req.agentId === 'queued-replay-1') {
+                    notifyAStarted()
+                    await holdSlotA
+                }
+                const reply = assistant(req.sessionId, `done:${prompt}`)
+                yield { type: 'agent-start', runId: req.runId, sessionId: req.sessionId }
+                yield {
+                    type: 'assistant-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entry: reply,
+                }
+                yield {
+                    type: 'agent-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entries: [...req.entries, req.userEntry, reply],
+                }
+            },
+        })
+        host.subscribe({
+            onStateChange: () => {},
+            onEvent: () => {},
+            onUserEntry: (entry) => {
+                const list = storedEntries.get(entry.sessionId) ?? []
+                if (!list.some((item) => item.id === entry.id)) {
+                    list.push(entry)
+                    storedEntries.set(entry.sessionId, list)
+                }
+            },
+        })
+
+        const targetModel: ModelCatalogEntry = { ...model, id: 'target-model' }
+        host.configure({
+            prepared: preparedRun(),
+            codingTools: [readTool],
+            models: [targetModel],
+            getEntries: async (sid: string) => storedEntries.get(sid) ?? [],
+            subagentsSettings: { enabled: true, concurrency: 1, maxPerSession: 1, maxDepth: 1 },
+        } as any, 'session-main')
+        host.setParentContext({ sessionId: 'session-main', runId: 'run-main' })
+
+        // 1. Occupy the single slot with A
+        const spawnA = host.spawn('task A', { name: 'WorkerA', modelId: targetModel.id })
+        await aStarted
+
+        // 2. Spawn B while slot is full -> B is queued
+        const spawnB = host.spawn('original task B', {
+            name: 'WorkerB',
+            modelId: targetModel.id,
+            toolCallId: 'tc-queued-B',
+        })
+        const bId = host.resolveAgent('WorkerB')!.id
+        expect(host.resolveAgent(bId)?.status).toBe('queued')
+
+        // 3. Send follow-up to B while queued, then stop B
+        await host.sendMessage(bId, 'follow-up note while queued')
+        host.stop(bId)
+        const bStopped = await spawnB
+        expect(bStopped.isError).toBe(true)
+
+        // 4. Release slot A and replay B with same toolCallId
+        releaseSlotA()
+        await spawnA
+
+        const replayB = await host.spawn('original task B', {
+            name: 'WorkerB',
+            modelId: targetModel.id,
+            toolCallId: 'tc-queued-B',
+        })
+        expect(replayB.isError).toBeFalsy()
+        const bExecutions = executedByAgent.filter((e) => e.agentId === bId)
+        expect(bExecutions).toHaveLength(1)
+        expect(bExecutions[0]?.prompt).toBe('original task B')
+        expect(bExecutions[0]?.entryPrompts).toEqual(['original task B'])
+    })
+
+    it('includes current userEntry once in buildPromptContext.entries even when runtime.entries is empty', async () => {
+        let capturedEntryIds: string[] = []
+        let capturedPromptTexts: string[] = []
+        let idSeq = 0
+        const host = new SubAgentHost({
+            generateId: () => `probe-entry-${++idSeq}`,
+            now: () => 8500,
+            run: async function* (req) {
+                const reply = assistant(req.sessionId, 'ok')
+                yield { type: 'agent-start', runId: req.runId, sessionId: req.sessionId }
+                yield { type: 'assistant-end', runId: req.runId, sessionId: req.sessionId, entry: reply }
+                yield { type: 'agent-end', runId: req.runId, sessionId: req.sessionId, entries: [...req.entries, req.userEntry, reply] }
+            },
+        })
+        const targetModel: ModelCatalogEntry = { ...model, id: 'target-model' }
+        host.configure({
+            prepared: {
+                ...preparedRun(),
+                systemPromptEnhancement: {
+                    enabled: true,
+                    alwaysEnhance: true,
+                    multilingualEnabled: false,
+                    allowedLanguages: ['en'],
+                    modelId: 'builder-model',
+                    appliedModelIds: [targetModel.id],
+                },
+            },
+            codingTools: [readTool],
+            models: [targetModel],
+            resolveSubAgentEnhancedPrompt: async (req: any) => {
+                const ctx = await req.buildPromptContext()
+                capturedEntryIds = ctx.entries.map((e: any) => e.id)
+                capturedPromptTexts = ctx.entries
+                    .filter((e: any) => e.kind === 'user')
+                    .map((e: any) => e.content.find((b: any) => b.type === 'text')?.text ?? '')
+                return 'ENHANCED_WITH_USER_ENTRY'
+            },
+        } as any, 'session-main')
+        host.setParentContext({ sessionId: 'session-main', runId: 'run-main' })
+
+        const res = await host.spawn('Task containing TRIGGER_TAG', { name: 'ProbeWorker', modelId: targetModel.id })
+        expect(res.isError).toBeFalsy()
+        expect(capturedPromptTexts).toEqual(['Task containing TRIGGER_TAG'])
+        expect(new Set(capturedEntryIds).size).toBe(capturedEntryIds.length)
+    })
+
+    it('never executes subsequent unstarted SubagentStart hooks after stop() cancels the initial spawn', async () => {
+        let notifyHook1Entered!: () => void
+        const hook1Entered = new Promise<void>((resolve) => {
+            notifyHook1Entered = resolve
+        })
+        let releaseHook1!: () => void
+        const hook1Deferred = new Promise<void>((resolve) => {
+            releaseHook1 = resolve
+        })
+        let secondHookExecutions = 0
+
+        let idSeq = 0
+        const host = new SubAgentHost({
+            generateId: () => `hook-chain-${++idSeq}`,
+            now: () => 9000,
+            run: async function* (req) {
+                const reply = assistant(req.sessionId, 'ok')
+                yield { type: 'agent-start', runId: req.runId, sessionId: req.sessionId }
+                yield { type: 'assistant-end', runId: req.runId, sessionId: req.sessionId, entry: reply }
+                yield { type: 'agent-end', runId: req.runId, sessionId: req.sessionId, entries: [...req.entries, req.userEntry, reply] }
+            },
+        })
+        const targetModel: ModelCatalogEntry = { ...model, id: 'target-model' }
+        host.configure({
+            prepared: {
+                ...preparedRun(),
+                generationSnapshot: {
+                    hooks: [
+                        {
+                            id: 'hook-1',
+                            event: 'SubagentStart',
+                            order: 10,
+                            async execute() {
+                                notifyHook1Entered()
+                                await hook1Deferred
+                                return { continue: true }
+                            },
+                        },
+                        {
+                            id: 'hook-2',
+                            event: 'SubagentStart',
+                            order: 20,
+                            async execute() {
+                                secondHookExecutions += 1
+                                return { continue: true }
+                            },
+                        },
+                    ],
+                },
+            },
+            codingTools: [readTool],
+            models: [targetModel],
+            subagentsSettings: { enabled: true, concurrency: 5, maxPerSession: 5, maxDepth: 1 },
+        } as any, 'session-main')
+        host.setParentContext({ sessionId: 'session-main', runId: 'run-main' })
+
+        const spawn1 = host.spawn('chained task', {
+            name: 'ChainWorker',
+            modelId: targetModel.id,
+            toolCallId: 'tc-two-hooks',
+        })
+        await hook1Entered
+        const agentId = host.resolveAgent('ChainWorker')!.id
+
+        host.stop(agentId)
+        const replay = host.spawn('chained task', {
+            name: 'ChainWorker',
+            modelId: targetModel.id,
+            toolCallId: 'tc-two-hooks',
+        })
+
+        // Release first hook AFTER stop() — second hook MUST NOT execute
+        releaseHook1()
+        const [origRes, replayRes] = await Promise.all([spawn1, replay])
+        await new Promise((resolve) => setTimeout(resolve, 20))
+
+        expect(origRes.isError).toBe(true)
+        expect(replayRes.isError).toBeFalsy()
+        expect(secondHookExecutions).toBe(0)
+    })
+
+    it('invokes SubagentStop hook exactly once with reason aborted when running sub-agent is aborted via external AbortSignal (alwaysEnhance off)', async () => {
+        let notifyRunEntered!: () => void
+        const runEntered = new Promise<void>((resolve) => {
+            notifyRunEntered = resolve
+        })
+        const stopReasons: string[] = []
+
+        let idSeq = 0
+        const host = new SubAgentHost({
+            generateId: () => `stop-hook-${++idSeq}`,
+            now: () => 9500,
+            run: async function* (req) {
+                yield { type: 'agent-start', runId: req.runId, sessionId: req.sessionId }
+                notifyRunEntered()
+                await new Promise<void>((resolve) => {
+                    if (req.signal.aborted) {
+                        resolve()
+                        return
+                    }
+                    req.signal.addEventListener('abort', () => resolve(), { once: true })
+                })
+                yield {
+                    type: 'agent-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    aborted: true,
+                }
+            },
+        })
+        const targetModel: ModelCatalogEntry = { ...model, id: 'target-model' }
+        host.configure({
+            prepared: {
+                ...preparedRun(),
+                generationSnapshot: {
+                    hooks: [
+                        {
+                            id: 'stop-recorder',
+                            event: 'SubagentStop',
+                            order: 10,
+                            failureMode: 'open',
+                            async execute(input: any) {
+                                stopReasons.push(String(input.payload?.reason ?? ''))
+                                return { continue: true }
+                            },
+                        },
+                    ],
+                },
+            },
+            codingTools: [readTool],
+            models: [targetModel],
+            subagentsSettings: { enabled: true, concurrency: 5, maxPerSession: 5, maxDepth: 1 },
+        } as any, 'session-main')
+        host.setParentContext({ sessionId: 'session-main', runId: 'run-main' })
+
+        const ac = new AbortController()
+        const spawnPromise = host.spawn('long running task', {
+            name: 'AbortStopHookWorker',
+            modelId: targetModel.id,
+            signal: ac.signal,
+        })
+        await runEntered
+        ac.abort()
+        await spawnPromise
+
+        expect(stopReasons).toEqual(['aborted'])
+    })
 })

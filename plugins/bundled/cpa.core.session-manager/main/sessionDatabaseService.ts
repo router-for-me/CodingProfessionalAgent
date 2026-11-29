@@ -13,6 +13,7 @@ import type {
   SessionItem,
   SessionRightSidebarState,
   SessionSearchResultItem,
+  SessionSetSystemPromptOptions,
   SessionUnreadState,
   SubAgentItem,
   UnfinishedSessionScanResult,
@@ -1210,19 +1211,52 @@ export class SessionDatabaseService {
     return db.transaction(() => this.resolveSystemPromptChain(sessionId, false))()
   }
 
-  setSystemPrompt(sessionId: string, systemPrompt: string): boolean {
+  setSystemPrompt(
+    sessionId: string,
+    systemPrompt: string,
+    options?: SessionSetSystemPromptOptions,
+  ): boolean {
     if (!sessionId || typeof sessionId !== 'string') return false
     if (typeof systemPrompt !== 'string' || systemPrompt.length === 0) return false
+    const isSubagent = options?.isSubagent === true
+    const parentSessionId =
+      typeof options?.parentSessionId === 'string' && options.parentSessionId.trim().length > 0
+        ? options.parentSessionId.trim()
+        : null
+    if (isSubagent && (!parentSessionId || parentSessionId === sessionId)) {
+      return false
+    }
     const db = this.getDb()
     const now = Date.now()
     const writeTx = db.transaction(() => {
-      const tombstone = this.getStatement(
+      const tombstoneStmt = this.getStatement(
         'SELECT 1 FROM session_tombstones WHERE id = ? LIMIT 1',
-      ).get(sessionId)
-      if (tombstone) {
+      )
+      if (tombstoneStmt.get(sessionId)) {
+        return false
+      }
+      if (isSubagent && parentSessionId && tombstoneStmt.get(parentSessionId)) {
         return false
       }
       this.getSystemPrompt(sessionId)
+      if (isSubagent) {
+        this.getStatement(`
+          INSERT INTO sessions (
+            id, parent_session_id, is_subagent, title, pinned, unread, created_at, updated_at, system_prompt
+          ) VALUES (
+            @id, @parent_session_id, 1, 'Subagent', 0, 0, @now, @now, @system_prompt
+          ) ON CONFLICT(id) DO UPDATE SET
+            system_prompt = COALESCE(NULLIF(sessions.system_prompt, ''), excluded.system_prompt),
+            is_subagent = 1,
+            parent_session_id = COALESCE(sessions.parent_session_id, excluded.parent_session_id)
+        `).run({
+          id: sessionId,
+          parent_session_id: parentSessionId,
+          now,
+          system_prompt: systemPrompt,
+        })
+        return true
+      }
       this.getStatement(`
         INSERT INTO sessions (
           id, title, pinned, unread, created_at, updated_at, system_prompt

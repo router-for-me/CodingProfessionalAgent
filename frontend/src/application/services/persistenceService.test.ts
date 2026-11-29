@@ -5172,6 +5172,7 @@ describe('persist pure helpers', () => {
       applyPersistedState(loaded!)
       expect(useSettingsStore.getState().settings.systemPromptEnhancement).toEqual({
         enabled: true,
+        alwaysEnhance: false,
         multilingualEnabled: true,
         allowedLanguages: ['en'],
         modelId: 'gpt-6-astra',
@@ -5180,6 +5181,7 @@ describe('persist pure helpers', () => {
 
       useSettingsStore.getState().setSystemPromptEnhancement({
         enabled: true,
+        alwaysEnhance: true,
         multilingualEnabled: true,
         allowedLanguages: ['zh-CN', 'ja', 'zh-CN'],
         modelId: 'gpt-6-astra',
@@ -5191,6 +5193,7 @@ describe('persist pure helpers', () => {
 
       expect(writtenState?.settings?.systemPromptEnhancement).toEqual({
         enabled: true,
+        alwaysEnhance: true,
         multilingualEnabled: true,
         allowedLanguages: ['zh-CN', 'ja'],
         modelId: 'gpt-6-astra',

@@ -92,6 +92,7 @@ export interface SessionDelegateRunRequest {
     editMessageId?: string
     userEntryId?: string
     userEntryCreatedAt?: number
+    isNewSession?: boolean
     skillReferences?: { start: number; name: string }[]
     followUpMode?: 'steer' | 'queue'
     /** 'compact' compacts the session context; 'resume' resumes an interrupted session instead of sending a message. */
@@ -166,11 +167,20 @@ export interface NativeBridge {
     SessionGetActiveRuns(): Promise<ActiveRunInfo[]>
     SessionDelegateRun(req: SessionDelegateRunRequest): Promise<string>
     SessionGetSystemPrompt?(sessionId: string): Promise<string | null>
-    SessionSetSystemPrompt?(sessionId: string, systemPrompt: string): Promise<boolean>
+    SessionSetSystemPrompt?(
+        sessionId: string,
+        systemPrompt: string,
+        options?: SessionSetSystemPromptOptions,
+    ): Promise<boolean>
     saveFile?(options: SaveFileInput): Promise<SaveFileResult>
     startProfiling?(options?: { durationMs?: number; target?: string }): Promise<{ ok: boolean; session?: any; error?: string }>
     stopProfiling?(): Promise<{ ok: boolean; report?: any; rawProfile?: any; error?: string }>
     getProfilingReport?(): Promise<{ ok: boolean; report?: any; error?: string }>
+}
+
+export interface SessionSetSystemPromptOptions {
+    isSubagent?: boolean
+    parentSessionId?: string
 }
 
 /** Low-level Electron bridge surface used by the adapter. */
@@ -218,7 +228,11 @@ export interface NativeBridgeBindings {
     SessionGetActiveRuns(): Promise<ActiveRunInfo[]>
     SessionDelegateRun(req: SessionDelegateRunRequest): Promise<string>
     SessionGetSystemPrompt?(sessionId: string): Promise<string | null>
-    SessionSetSystemPrompt?(sessionId: string, systemPrompt: string): Promise<boolean>
+    SessionSetSystemPrompt?(
+        sessionId: string,
+        systemPrompt: string,
+        options?: SessionSetSystemPromptOptions,
+    ): Promise<boolean>
     SaveFile?(options: SaveFileInput): Promise<SaveFileResult>
     saveFile?(options: SaveFileInput): Promise<SaveFileResult>
     startProfiling?(options?: { durationMs?: number; target?: string }): Promise<{ ok: boolean; session?: any; error?: string }>

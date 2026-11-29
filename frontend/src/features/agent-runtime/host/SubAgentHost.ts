@@ -154,22 +154,32 @@ export interface SubAgentExtraPromptPart {
     order?: number
 }
 
-export function buildSubAgentSystemPrompt(
+export interface SubAgentSystemPromptParts {
+    systemPrompt: string
+    mutableCoreSystemPrompt: string
+    verbatimContextPrompt: string
+}
+
+export interface BuildSubAgentSystemPromptOptions {
+    extensionRegistry?: any
+    nestedTools?: readonly AgentTool[]
+    promptGuidelines?: readonly string[]
+    extraGuidelines?: readonly string[]
+    extraPromptContents?: readonly SubAgentExtraPromptPart[]
+    allowSubagents?: boolean
+    roles?: readonly SubagentRole[]
+    rolePrompt?: string
+    roleName?: string
+    currentRoleId?: string
+    currentRoleName?: string
+}
+
+export function buildSubAgentSystemPromptParts(
     prepared: any,
     codingTools: readonly AgentTool[],
     agentName: string,
-    options?: {
-        extensionRegistry?: any
-        nestedTools?: readonly AgentTool[]
-        promptGuidelines?: readonly string[]
-        extraGuidelines?: readonly string[]
-        extraPromptContents?: readonly SubAgentExtraPromptPart[]
-        allowSubagents?: boolean
-        roles?: readonly SubagentRole[]
-        rolePrompt?: string
-        roleName?: string
-    },
-): string {
+    options?: BuildSubAgentSystemPromptOptions,
+): SubAgentSystemPromptParts {
     const registry = options?.extensionRegistry
     const pluginPrompts = registry?.getSystemPrompts ? registry.getSystemPrompts('subagent') : []
     const pluginGuidelines = (pluginPrompts || [])
@@ -222,28 +232,25 @@ export function buildSubAgentSystemPrompt(
         ...(options?.extraGuidelines ?? []),
         ...pluginGuidelines,
     ]
-
-    const systemPrompt = buildSystemPrompt({
+    const toolDescriptors = toSystemPromptToolDescriptors(codingTools)
+    const nestedToolDescriptors = options?.nestedTools
+        ? toSystemPromptToolDescriptors(options.nestedTools)
+        : undefined
+    const contextFiles = (prepared?.snapshot?.contextFiles ?? []).map((file: any) => ({
+        path: file.path,
+        content: file.content,
+    }))
+    const sharedBuildOptions = {
         cwd: prepared?.projectCwd,
-        tools: toSystemPromptToolDescriptors(codingTools),
-        nestedTools: options?.nestedTools
-            ? toSystemPromptToolDescriptors(options.nestedTools)
-            : undefined,
-        contextFiles: (prepared?.snapshot?.contextFiles ?? []).map((file: any) => ({
-            path: file.path,
-            content: file.content,
-        })),
+        tools: toolDescriptors,
+        nestedTools: nestedToolDescriptors,
         customPrompt: prepared?.snapshot?.system?.content,
         appendSystemPrompt: appendParts.join('\n\n'),
         promptGuidelines: effectiveGuidelines,
         language: prepared?.language,
         personality: prepared?.personality,
         gitSettings: prepared?.gitSettings,
-    })
-
-    const withWorktree = prepared?.worktreePolicy
-        ? `${systemPrompt}\n${formatWorktreeModePrompt(prepared.worktreePolicy)}`
-        : systemPrompt
+    }
 
     const hasSpawnAgent = codingTools.some((tool) => tool.name === 'spawn_agent')
     const canDelegate = Boolean(options?.allowSubagents) && hasSpawnAgent
@@ -252,20 +259,79 @@ export function buildSubAgentSystemPrompt(
         canDelegate && roles && roles.length > 0
             ? formatSubagentRolesForPrompt(roles)
             : ''
+    const normalizedCurrentRoleId = options?.currentRoleId?.trim().toLowerCase() || ''
+    const normalizedCurrentRoleName = options?.currentRoleName?.trim().toLowerCase() || ''
+    const coreRoles =
+        canDelegate && roles && roles.length > 0
+            ? roles.map((role: SubagentRole) => {
+                  const rid = role.id?.trim().toLowerCase() || ''
+                  const rname = role.name?.trim().toLowerCase() || ''
+                  const matchesCurrent =
+                      (normalizedCurrentRoleId.length > 0 && rid === normalizedCurrentRoleId) ||
+                      (normalizedCurrentRoleName.length > 0 && rname === normalizedCurrentRoleName)
+                  return matchesCurrent ? { ...role, description: '' } : role
+              })
+            : undefined
+    const coreRolesSection =
+        coreRoles && coreRoles.length > 0 ? formatSubagentRolesForPrompt(coreRoles) : ''
+    const appendTrailingSections = (base: string, section: string): string => {
+        const withWorktree = prepared?.worktreePolicy
+            ? `${base}\n${formatWorktreeModePrompt(prepared.worktreePolicy)}`
+            : base
+        return section ? `${withWorktree}${section}` : withWorktree
+    }
 
-    const withRoles = rolesSection ? `${withWorktree}${rolesSection}` : withWorktree
+    const mutableCoreSystemPrompt = appendTrailingSections(
+        buildSystemPrompt({
+            ...sharedBuildOptions,
+            contextFiles: [],
+        }),
+        coreRolesSection,
+    )
 
+    const verbatimContextPrompt =
+        typeof prepared?.snapshot?.verbatimContextPrompt === 'string'
+            ? prepared.snapshot.verbatimContextPrompt
+            : contextFiles
+                  .map((file: { content?: unknown }) =>
+                      typeof file.content === 'string' ? file.content : '',
+                  )
+                  .filter((content: string) => content.length > 0)
+                  .join('\n\n')
+
+    const withRoles = appendTrailingSections(
+        buildSystemPrompt({
+            ...sharedBuildOptions,
+            contextFiles,
+        }),
+        rolesSection,
+    )
+
+    let systemPrompt = withRoles
     if (options?.rolePrompt && options.rolePrompt.trim().length > 0) {
         const developerBlock = buildSubAgentDeveloperPrompt(
             options.roleName,
             options.rolePrompt,
         )
         if (developerBlock) {
-            return `<developer_instructions>\n${developerBlock}\n</developer_instructions>\n\n${withRoles}`
+            systemPrompt = `<developer_instructions>\n${developerBlock}\n</developer_instructions>\n\n${withRoles}`
         }
     }
 
-    return withRoles
+    return {
+        systemPrompt,
+        mutableCoreSystemPrompt,
+        verbatimContextPrompt,
+    }
+}
+
+export function buildSubAgentSystemPrompt(
+    prepared: any,
+    codingTools: readonly AgentTool[],
+    agentName: string,
+    options?: BuildSubAgentSystemPromptOptions,
+): string {
+    return buildSubAgentSystemPromptParts(prepared, codingTools, agentName, options).systemPrompt
 }
 
 export function isSubAgentToolName(name?: string): boolean {
@@ -278,13 +344,21 @@ export function isSubAgentToolName(name?: string): boolean {
     )
 }
 
+export function isMainOnlyTool(tool: AgentTool): boolean {
+    return (
+        tool.name === 'title' ||
+        tool.name === 'set_session_title' ||
+        tool.targetAgent === 'main'
+    )
+}
+
+export function subAgentToolsOnly(tools: readonly AgentTool[]): AgentTool[] {
+    return tools.filter((tool) => !isMainOnlyTool(tool))
+}
+
 export function codingToolsOnly(tools: readonly AgentTool[]): AgentTool[] {
     return tools.filter(
-        (tool) =>
-            !isSubAgentToolName(tool.name) &&
-            tool.name !== 'title' &&
-            tool.name !== 'set_session_title' &&
-            tool.targetAgent !== 'main',
+        (tool) => !isSubAgentToolName(tool.name) && !isMainOnlyTool(tool),
     )
 }
 
@@ -316,6 +390,23 @@ export interface SubAgentRunRequest {
     } | undefined
 }
 
+export interface SubAgentEnhancedPromptContext {
+    mutableCoreSystemPrompt: string
+    verbatimContextPrompt: string
+    effectiveTools: readonly AgentTool[]
+    requiredToolNames: readonly string[]
+    entries: readonly ConversationEntry[]
+}
+
+export interface SubAgentEnhancedPromptRequest {
+    parentSessionId: string
+    childSessionId: string
+    model: ModelCatalogEntry
+    reasoningEffort?: string
+    isNewSession: boolean
+    buildPromptContext: () => Promise<SubAgentEnhancedPromptContext>
+}
+
 export interface SubAgentHostConfig {
     prepared: PreparedAgentRun
     codingTools: readonly AgentTool[]
@@ -329,6 +420,10 @@ export interface SubAgentHostConfig {
     getEnhancedSystemPrompt?: (parentSessionId: string) => string | undefined
     resolveEnhancedSystemPrompt?: (
         parentSessionId: string,
+        signal?: AbortSignal,
+    ) => Promise<string | undefined>
+    resolveSubAgentEnhancedPrompt?: (
+        request: SubAgentEnhancedPromptRequest,
         signal?: AbortSignal,
     ) => Promise<string | undefined>
 }
@@ -355,6 +450,8 @@ interface ChildRuntime {
     entries: ConversationEntry[]
     running: boolean
     runChain: Promise<void>
+    hydratingInitialEntries?: boolean
+    deferredInboxIds?: Set<string>
 }
 
 export interface SubAgentContextMetrics {
@@ -737,6 +834,18 @@ export class SubAgentHost {
 
     private readonly agents = new Map<string, SubAgentRecord>()
     private readonly runtimes = new Map<string, ChildRuntime>()
+    private readonly pendingStarts = new Map<
+        string,
+        {
+            inbox: (UserEntry | string)[]
+            runtimeAttached: boolean
+            cancelled: boolean
+            abortStart: () => void
+            completion: Promise<ReturnType<typeof textResult>>
+            resolveCompletion: (result: ReturnType<typeof textResult>) => void
+            settled: boolean
+        }
+    >()
     private readonly resolvedContextWindows = new Map<string, number>()
     private readonly listeners = new Set<SubAgentHostListener>()
     private readonly slotWaiters: Array<{
@@ -1070,6 +1179,10 @@ export class SubAgentHost {
         if (existingAgent) {
             const existingId = existingAgent.id
             const existingName = existingAgent.name
+            const pendingStart = this.pendingStarts.get(existingId)
+            if (pendingStart) {
+                return pendingStart.completion
+            }
             const runtime = this.runtimes.get(existingId)
             if (runtime?.running) {
                 try {
@@ -1199,110 +1312,269 @@ export class SubAgentHost {
         if (knownWindow !== null) {
             this.resolvedContextWindows.set(id, knownWindow)
         }
+        const startAbortController = new AbortController()
+        const unlinkStartAbort = linkAbortSignals(options.signal, startAbortController)
+        let resolveCompletion!: (result: ReturnType<typeof textResult>) => void
+        const completion = new Promise<ReturnType<typeof textResult>>((resolve) => {
+            resolveCompletion = resolve
+        })
+        const pendingStart = {
+            inbox: [] as (UserEntry | string)[],
+            runtimeAttached: false,
+            cancelled: false,
+            abortStart: () => {
+                pendingStart.cancelled = true
+                if (!startAbortController.signal.aborted) {
+                    startAbortController.abort()
+                }
+            },
+            completion,
+            resolveCompletion,
+            settled: false,
+        }
+        const userEntry = this.makeUserEntry(id, trimmed)
+        this.pendingStarts.set(id, pendingStart)
         this.agents.set(id, record)
         this.emitState()
+        this.emitUserEntry(userEntry)
 
-        if (isOverLimit) {
+        const finishSpawn = (
+            result: ReturnType<typeof textResult>,
+        ): ReturnType<typeof textResult> => {
+            this.settlePendingStart(id, result, pendingStart)
+            return result
+        }
+
+        try {
+            if (isOverLimit) {
+                options.onUpdate?.({
+                    content: [{ type: 'text', text: `${name} queued` }],
+                    details: {
+                        agentId: id,
+                        name,
+                        color: appearance.color,
+                        icon: appearance.icon,
+                        status: 'queued',
+                    },
+                })
+                try {
+                    await this.waitForSlot(id, parentSessionId, startAbortController.signal)
+                } catch (waitError) {
+                    if (this.pendingStarts.get(id) === pendingStart) {
+                        const current = this.agents.get(id)
+                        if (current && (current.status === 'running' || current.status === 'queued')) {
+                            this.patch(id, {
+                                status: 'aborted',
+                                completedAt: current.completedAt ?? this.now(),
+                            })
+                        }
+                    }
+                    this.drainQueue()
+                    return finishSpawn(
+                        textResult(
+                            formatAgentResult(
+                                name,
+                                id,
+                                errorMessageOf(waitError),
+                                this.resolveContextMetrics(id),
+                            ),
+                            true,
+                        ),
+                    )
+                }
+            }
+
+            if (pendingStart.cancelled || startAbortController.signal.aborted) {
+                if (this.pendingStarts.get(id) === pendingStart) {
+                    const current = this.agents.get(id)
+                    if (current && (current.status === 'running' || current.status === 'queued')) {
+                        this.patch(id, {
+                            status: 'aborted',
+                            completedAt: current.completedAt ?? this.now(),
+                        })
+                    }
+                }
+                this.drainQueue()
+                return finishSpawn(
+                    textResult(
+                        formatAgentResult(
+                            name,
+                            id,
+                            `${name} was stopped`,
+                            this.resolveContextMetrics(id),
+                        ),
+                        true,
+                    ),
+                )
+            }
+
             options.onUpdate?.({
-                content: [{ type: 'text', text: `${name} queued` }],
+                content: [{ type: 'text', text: `${name} started` }],
                 details: {
                     agentId: id,
                     name,
                     color: appearance.color,
                     icon: appearance.icon,
-                    status: 'queued',
+                    status: 'running',
                 },
             })
-            try {
-                await this.waitForSlot(id, parentSessionId, options.signal)
-            } catch (waitError) {
+
+            const hookPromise = HookProvider.execute(
+                'SubagentStart',
+                {
+                    event: 'SubagentStart',
+                    sessionId: parentSessionId,
+                    payload: {
+                        hook_event_name: 'SubagentStart',
+                        session_id: parentSessionId,
+                        cwd: prepared.projectCwd ?? '',
+                        model: model.id,
+                        permission_mode: 'default',
+                        agent_id: id,
+                        agent_type: name,
+                        subagent_id: id,
+                        name,
+                    },
+                    signal: startAbortController.signal,
+                },
+                {
+                    hooks: prepared?.generationSnapshot?.hooks,
+                    extensionRegistry: config.extensionRegistry,
+                    abortOnSignal: true,
+                },
+            )
+            // Detach late rejections if abort wins the race so Node/Vitest never sees an unhandled rejection.
+            hookPromise.catch(() => {})
+
+            const startRace = await new Promise<
+                | { aborted: true }
+                | { aborted: false; outcome: Awaited<typeof hookPromise> }
+            >((resolve, reject) => {
+                if (pendingStart.cancelled || startAbortController.signal.aborted) {
+                    resolve({ aborted: true })
+                    return
+                }
+                const onAbort = () => resolve({ aborted: true })
+                startAbortController.signal.addEventListener('abort', onAbort, { once: true })
+                hookPromise.then(
+                    (outcome) => {
+                        startAbortController.signal.removeEventListener('abort', onAbort)
+                        resolve({ aborted: false, outcome })
+                    },
+                    (err) => {
+                        startAbortController.signal.removeEventListener('abort', onAbort)
+                        reject(err)
+                    },
+                )
+            })
+
+            if (
+                startRace.aborted ||
+                pendingStart.cancelled ||
+                startAbortController.signal.aborted ||
+                this.pendingStarts.get(id) !== pendingStart
+            ) {
+                if (this.pendingStarts.get(id) === pendingStart) {
+                    const current = this.agents.get(id)
+                    if (current && (current.status === 'running' || current.status === 'queued')) {
+                        this.patch(id, {
+                            status: 'aborted',
+                            completedAt: current.completedAt ?? this.now(),
+                        })
+                    }
+                }
                 this.drainQueue()
-                return textResult(
+                return finishSpawn(
+                    textResult(
+                        formatAgentResult(
+                            name,
+                            id,
+                            `${name} was stopped`,
+                            this.resolveContextMetrics(id),
+                        ),
+                        true,
+                    ),
+                )
+            }
+
+            const startOutcome = startRace.outcome
+            if (!startOutcome.continue) {
+                const stopMsg = startOutcome.stopReason ?? 'Subagent blocked by hook'
+                this.patch(id, {
+                    status: 'error',
+                    errorMessage: stopMsg,
+                    completedAt: this.now(),
+                })
+                this.drainQueue()
+                return finishSpawn(
+                    textResult(
+                        formatAgentResult(
+                            name,
+                            id,
+                            stopMsg,
+                            this.resolveContextMetrics(id),
+                        ),
+                        true,
+                    ),
+                )
+            }
+
+            try {
+                await this.runUntilIdle(id, userEntry, options.signal, { isNewSession: true })
+            } catch (error) {
+                const current = this.agents.get(id)
+                const errorMsg = errorMessageOf(error)
+                this.patch(id, {
+                    status: 'error',
+                    errorMessage: errorMsg,
+                    completedAt: current?.completedAt ?? this.now(),
+                })
+                const errorResult = textResult(
                     formatAgentResult(
                         name,
                         id,
-                        errorMessageOf(waitError),
+                        errorMsg,
                         this.resolveContextMetrics(id),
                     ),
                     true,
                 )
+                this.settlePendingStart(id, errorResult, pendingStart)
+                await HookProvider.execute(
+                    'SubagentStop',
+                    {
+                        event: 'SubagentStop',
+                        sessionId: parentSessionId,
+                        payload: {
+                            hook_event_name: 'SubagentStop',
+                            session_id: parentSessionId,
+                            cwd: prepared.projectCwd ?? '',
+                            model: model.id,
+                            permission_mode: 'default',
+                            agent_id: id,
+                            agent_type: name,
+                            subagent_id: id,
+                            name,
+                            reason: 'error',
+                        },
+                        signal: options.signal,
+                    },
+                    {
+                        hooks: prepared?.generationSnapshot?.hooks,
+                        extensionRegistry: config.extensionRegistry,
+                    },
+                )
+                return errorResult
+            } finally {
+                this.drainQueue()
             }
-        }
 
-        options.onUpdate?.({
-            content: [{ type: 'text', text: `${name} started` }],
-            details: {
-                agentId: id,
+            const final = this.agents.get(id)
+            const terminalResult = this.formatTerminalAgentResult(
                 name,
-                color: appearance.color,
-                icon: appearance.icon,
-                status: 'running',
-            },
-        })
-
-        const userEntry = this.makeUserEntry(id, trimmed)
-        this.emitUserEntry(userEntry)
-
-        const startOutcome = await HookProvider.execute(
-            'SubagentStart',
-            {
-                event: 'SubagentStart',
-                sessionId: parentSessionId,
-                payload: {
-                    hook_event_name: 'SubagentStart',
-                    session_id: parentSessionId,
-                    cwd: prepared.projectCwd ?? '',
-                    model: model.id,
-                    permission_mode: 'default',
-                    agent_id: id,
-                    agent_type: name,
-                    subagent_id: id,
-                    name,
-                },
-                signal: options.signal,
-            },
-            {
-                hooks: prepared?.generationSnapshot?.hooks,
-                extensionRegistry: config.extensionRegistry,
-            },
-        )
-        if (!startOutcome.continue) {
-            const stopMsg = startOutcome.stopReason ?? 'Subagent blocked by hook'
-            this.patch(id, {
-                status: 'error',
-                errorMessage: stopMsg,
-                completedAt: this.now(),
-            })
-            return textResult(
-                formatAgentResult(
-                    name,
-                    id,
-                    stopMsg,
-                    this.resolveContextMetrics(id),
-                ),
-                true,
+                id,
+                `${name} finished without a text reply`,
             )
-        }
-
-        try {
-            await this.runUntilIdle(id, userEntry, options.signal)
-        } catch (error) {
-            const current = this.agents.get(id)
-            const errorMsg = errorMessageOf(error)
-            this.patch(id, {
-                status: 'error',
-                errorMessage: errorMsg,
-                completedAt: current?.completedAt ?? this.now(),
-            })
-            const errorResult = textResult(
-                formatAgentResult(
-                    name,
-                    id,
-                    errorMsg,
-                    this.resolveContextMetrics(id),
-                ),
-                true,
-            )
+            this.settlePendingStart(id, terminalResult, pendingStart)
             await HookProvider.execute(
                 'SubagentStop',
                 {
@@ -1318,7 +1590,7 @@ export class SubAgentHost {
                         agent_type: name,
                         subagent_id: id,
                         name,
-                        reason: 'error',
+                        reason: final?.status ?? 'completed',
                     },
                     signal: options.signal,
                 },
@@ -1327,42 +1599,37 @@ export class SubAgentHost {
                     extensionRegistry: config.extensionRegistry,
                 },
             )
-            return errorResult
-        } finally {
+            return terminalResult
+        } catch (unexpectedError) {
+            const errorMsg = errorMessageOf(unexpectedError)
+            if (this.pendingStarts.get(id) === pendingStart) {
+                const current = this.agents.get(id)
+                if (current && (current.status === 'running' || current.status === 'queued')) {
+                    this.patch(id, {
+                        status:
+                            pendingStart.cancelled || startAbortController.signal.aborted
+                                ? 'aborted'
+                                : 'error',
+                        errorMessage: errorMsg,
+                        completedAt: current.completedAt ?? this.now(),
+                    })
+                }
+            }
             this.drainQueue()
+            return finishSpawn(
+                textResult(
+                    formatAgentResult(
+                        name,
+                        id,
+                        errorMsg,
+                        this.resolveContextMetrics(id),
+                    ),
+                    true,
+                ),
+            )
+        } finally {
+            unlinkStartAbort()
         }
-
-        const final = this.agents.get(id)
-        const terminalResult = this.formatTerminalAgentResult(
-            name,
-            id,
-            `${name} finished without a text reply`,
-        )
-        await HookProvider.execute(
-            'SubagentStop',
-            {
-                event: 'SubagentStop',
-                sessionId: parentSessionId,
-                payload: {
-                    hook_event_name: 'SubagentStop',
-                    session_id: parentSessionId,
-                    cwd: prepared.projectCwd ?? '',
-                    model: model.id,
-                    permission_mode: 'default',
-                    agent_id: id,
-                    agent_type: name,
-                    subagent_id: id,
-                    name,
-                    reason: final?.status ?? 'completed',
-                },
-                signal: options.signal,
-            },
-            {
-                hooks: prepared?.generationSnapshot?.hooks,
-                extensionRegistry: config.extensionRegistry,
-            },
-        )
-        return terminalResult
     }
 
     resolveAgent(identifier: string): SubAgentRecord | undefined {
@@ -1427,26 +1694,14 @@ export class SubAgentHost {
         const resolvedId = record.id
 
         const runtime = this.runtimes.get(resolvedId)
-        if (!runtime?.running) {
-            const config = this.getConfig(record.parentSessionId)
-            if (config?.getEntries && (!runtime || runtime.entries.length === 0)) {
-                try {
-                    const loaded = await config.getEntries(record.sessionId)
-                    if (Array.isArray(loaded) && loaded.length > 0 && runtime) {
-                        runtime.entries = [...loaded]
-                    }
-                } catch {
-                    // ignore
-                }
-            }
-        }
-
-        // Always create user entry and emit to UI immediately so the follow-up message
-        // appears in the sub-agent conversation view just like the initial prompt.
-        const userEntry = this.makeUserEntry(record.sessionId, trimmed)
-        this.emitUserEntry(userEntry)
-
         if (runtime?.running) {
+            const userEntry = this.makeUserEntry(record.sessionId, trimmed)
+            if (runtime.hydratingInitialEntries) {
+                runtime.deferredInboxIds = runtime.deferredInboxIds ?? new Set()
+                runtime.deferredInboxIds.add(userEntry.id)
+            } else {
+                this.emitUserEntry(userEntry)
+            }
             runtime.inbox.push(userEntry)
             return textResult(
                 formatAgentResult(
@@ -1460,8 +1715,79 @@ export class SubAgentHost {
             )
         }
 
+        const pendingStart = this.pendingStarts.get(resolvedId)
+        if (pendingStart && !pendingStart.runtimeAttached) {
+            const userEntry = this.makeUserEntry(record.sessionId, trimmed)
+            // Defer emitting queued follow-ups until actually dequeued for execution so
+            // stopping a queued/starting spawn never leaves unexecuted messages in replay history.
+            pendingStart.inbox.push(userEntry)
+            return textResult(
+                formatAgentResult(
+                    record.name,
+                    resolvedId,
+                    `Message sent to ${record.name}`,
+                    this.resolveContextMetrics(resolvedId, runtime?.entries, {
+                        inProgress: true,
+                    }),
+                ),
+            )
+        }
+
+        const config = this.getConfig(record.parentSessionId)
+        if (config?.getEntries && (!runtime || runtime.entries.length === 0)) {
+            try {
+                const loaded = await config.getEntries(record.sessionId)
+                if (Array.isArray(loaded) && loaded.length > 0 && runtime) {
+                    runtime.entries = [...loaded]
+                }
+            } catch {
+                // ignore
+            }
+        }
+
+        const userEntry = this.makeUserEntry(record.sessionId, trimmed)
+
+        const liveRuntime = this.runtimes.get(resolvedId)
+        if (liveRuntime?.running) {
+            if (liveRuntime.hydratingInitialEntries) {
+                liveRuntime.deferredInboxIds = liveRuntime.deferredInboxIds ?? new Set()
+                liveRuntime.deferredInboxIds.add(userEntry.id)
+            } else {
+                this.emitUserEntry(userEntry)
+            }
+            liveRuntime.inbox.push(userEntry)
+            return textResult(
+                formatAgentResult(
+                    record.name,
+                    resolvedId,
+                    `Message sent to ${record.name}`,
+                    this.resolveContextMetrics(resolvedId, liveRuntime.entries, {
+                        inProgress: true,
+                    }),
+                ),
+            )
+        }
+
+        const livePendingStart = this.pendingStarts.get(resolvedId)
+        if (livePendingStart && !livePendingStart.runtimeAttached) {
+            livePendingStart.inbox.push(userEntry)
+            return textResult(
+                formatAgentResult(
+                    record.name,
+                    resolvedId,
+                    `Message sent to ${record.name}`,
+                    this.resolveContextMetrics(resolvedId, liveRuntime?.entries, {
+                        inProgress: true,
+                    }),
+                ),
+            )
+        }
+
+        // Emit to UI immediately before starting a fresh idle follow-up turn.
+        this.emitUserEntry(userEntry)
+
         try {
-            await this.runUntilIdle(resolvedId, userEntry, signal)
+            await this.runUntilIdle(resolvedId, userEntry, signal, { isNewSession: false })
         } catch (error) {
             const current = this.agents.get(resolvedId)
             this.patch(resolvedId, {
@@ -1492,6 +1818,23 @@ export class SubAgentHost {
             return textResult(`Unknown sub-agent: ${agentId}`, true)
         }
         const resolvedId = record.id
+        const pendingBeforeStop = this.pendingStarts.get(resolvedId)
+        if (pendingBeforeStop && !pendingBeforeStop.runtimeAttached) {
+            pendingBeforeStop.abortStart()
+            this.settlePendingStart(
+                resolvedId,
+                textResult(
+                    formatAgentResult(
+                        record.name,
+                        resolvedId,
+                        `${record.name} was stopped`,
+                        this.resolveContextMetrics(resolvedId),
+                    ),
+                    true,
+                ),
+                pendingBeforeStop,
+            )
+        }
         const waiterIdx = this.slotWaiters.findIndex((w) => w.agentId === resolvedId)
         if (waiterIdx !== -1) {
             const waiter = this.slotWaiters.splice(waiterIdx, 1)[0]!
@@ -1543,6 +1886,23 @@ export class SubAgentHost {
         }
         for (const record of this.agents.values()) {
             if (record.parentSessionId !== parentSessionId) continue
+            const pending = this.pendingStarts.get(record.id)
+            if (pending && !pending.runtimeAttached) {
+                pending.abortStart()
+                this.settlePendingStart(
+                    record.id,
+                    textResult(
+                        formatAgentResult(
+                            record.name,
+                            record.id,
+                            `${record.name} was stopped`,
+                            this.resolveContextMetrics(record.id),
+                        ),
+                        true,
+                    ),
+                    pending,
+                )
+            }
             const runtime = this.runtimes.get(record.id)
             const droppedNotice = runtime?.running
                 ? formatDroppedInboxNotice(runtime.inbox.length)
@@ -1562,6 +1922,26 @@ export class SubAgentHost {
     }
 
     abortAll(): void {
+        for (const [pendingId, pending] of [...this.pendingStarts.entries()]) {
+            if (!pending.runtimeAttached) {
+                pending.abortStart()
+                const pendingRecord = this.agents.get(pendingId)
+                const pendingName = pendingRecord?.name ?? pendingId
+                this.settlePendingStart(
+                    pendingId,
+                    textResult(
+                        formatAgentResult(
+                            pendingName,
+                            pendingId,
+                            `${pendingName} was stopped`,
+                            this.resolveContextMetrics(pendingId),
+                        ),
+                        true,
+                    ),
+                    pending,
+                )
+            }
+        }
         for (let i = this.slotWaiters.length - 1; i >= 0; i--) {
             const waiter = this.slotWaiters[i]!
             this.slotWaiters.splice(i, 1)
@@ -1603,6 +1983,10 @@ export class SubAgentHost {
         const record = this.agents.get(agentId)
         if (!record) {
             return textResult(`Unknown sub-agent: ${agentId}`, true)
+        }
+        const pendingStart = this.pendingStarts.get(agentId)
+        if (pendingStart) {
+            return pendingStart.completion
         }
         const existing = this.runtimes.get(agentId)
         if (existing?.running) {
@@ -1664,7 +2048,7 @@ export class SubAgentHost {
             let nextUser: UserEntry | undefined = userEntry
             try {
                 while (nextUser && !controller.signal.aborted) {
-                    await this.runOneTurn(agentId, runtime, nextUser)
+                    await this.runOneTurn(agentId, runtime, nextUser, false)
                     if (controller.signal.aborted) break
                     const queued = runtime.inbox.shift()
                     nextUser = queued
@@ -1784,7 +2168,44 @@ export class SubAgentHost {
         )
     }
 
+    private settlePendingStart(
+        agentId: string,
+        result: ReturnType<typeof textResult>,
+        expectedPending?: {
+            settled: boolean
+            resolveCompletion: (result: ReturnType<typeof textResult>) => void
+        },
+    ): void {
+        const current = this.pendingStarts.get(agentId)
+        const target = expectedPending ?? current
+        if (!target) return
+        if (current === target) {
+            this.pendingStarts.delete(agentId)
+        }
+        if (!target.settled) {
+            target.settled = true
+            target.resolveCompletion(result)
+        }
+    }
+
     private teardownRuntime(agentId: string): void {
+        const record = this.agents.get(agentId)
+        const name = record?.name ?? agentId
+        const pending = this.pendingStarts.get(agentId)
+        pending?.abortStart()
+        this.settlePendingStart(
+            agentId,
+            textResult(
+                formatAgentResult(
+                    name,
+                    agentId,
+                    `${name} was stopped`,
+                    this.resolveContextMetrics(agentId),
+                ),
+                true,
+            ),
+            pending,
+        )
         const runtime = this.runtimes.get(agentId)
         if (runtime?.running) {
             runtime.inbox.length = 0
@@ -1806,6 +2227,7 @@ export class SubAgentHost {
         agentId: string,
         firstUser: UserEntry,
         outerSignal?: AbortSignal,
+        options?: { isNewSession?: boolean },
     ): Promise<void> {
         const existing = this.runtimes.get(agentId)
         if (existing?.running) {
@@ -1814,37 +2236,81 @@ export class SubAgentHost {
             return
         }
 
-        let existingEntries = this.runtimes.get(agentId)?.entries.slice() ?? []
+        const pendingStart = this.pendingStarts.get(agentId)
+        const preQueuedInbox =
+            pendingStart && !pendingStart.runtimeAttached
+                ? pendingStart.inbox.splice(0, pendingStart.inbox.length)
+                : []
+        if (pendingStart) {
+            pendingStart.runtimeAttached = true
+        }
+        const deferredPreQueuedIds = new Set(
+            preQueuedInbox
+                .filter((entry): entry is UserEntry => typeof entry !== 'string')
+                .map((entry) => entry.id),
+        )
+
+        const existingEntries = this.runtimes.get(agentId)?.entries.slice() ?? []
         const record = this.agents.get(agentId)
         const config = record ? this.getConfig(record.parentSessionId) : null
-        if (existingEntries.length === 0 && record && config?.getEntries) {
-            try {
-                const loaded = await config.getEntries(record.sessionId)
-                if (Array.isArray(loaded) && loaded.length > 0) {
-                    existingEntries = [...loaded]
-                }
-            } catch {
-                // ignore
-            }
-        }
 
+        const shouldHydrateInitialEntries = Boolean(
+            existingEntries.length === 0 && record && config?.getEntries,
+        )
         const controller = new AbortController()
         const unlink = linkAbortSignals(outerSignal, controller)
         const runtime: ChildRuntime = {
             controller,
-            inbox: [],
+            inbox: preQueuedInbox,
             entries: existingEntries,
             running: true,
             runChain: Promise.resolve(),
+            hydratingInitialEntries: shouldHydrateInitialEntries,
+            deferredInboxIds: deferredPreQueuedIds,
         }
         this.runtimes.set(agentId, runtime)
         this.transitionToRunning(agentId)
 
         const work = (async () => {
             let nextUser: UserEntry | undefined = firstUser
+            let turnIsNewSession = options?.isNewSession === true
             try {
+                if (
+                    shouldHydrateInitialEntries &&
+                    runtime.entries.length === 0 &&
+                    record &&
+                    config?.getEntries &&
+                    !controller.signal.aborted
+                ) {
+                    try {
+                        const loaded = await config.getEntries(record.sessionId)
+                        if (
+                            !controller.signal.aborted &&
+                            Array.isArray(loaded) &&
+                            loaded.length > 0 &&
+                            runtime.entries.length === 0
+                        ) {
+                            const inboxIds = new Set(
+                                runtime.inbox
+                                    .filter((item): item is UserEntry => typeof item !== 'string')
+                                    .map((item) => item.id),
+                            )
+                            const filtered = loaded.filter((entry) => !inboxIds.has(entry.id))
+                            if (filtered.length > 0) {
+                                runtime.entries = filtered
+                            }
+                        }
+                    } catch {
+                        // ignore
+                    } finally {
+                        runtime.hydratingInitialEntries = false
+                    }
+                } else {
+                    runtime.hydratingInitialEntries = false
+                }
                 while (nextUser && !controller.signal.aborted) {
-                    await this.runOneTurn(agentId, runtime, nextUser)
+                    await this.runOneTurn(agentId, runtime, nextUser, turnIsNewSession)
+                    turnIsNewSession = false
                     if (controller.signal.aborted) break
                     const queued = runtime.inbox.shift()
                     nextUser = queued
@@ -1852,7 +2318,10 @@ export class SubAgentHost {
                               ? this.makeUserEntry(this.agents.get(agentId)?.sessionId ?? agentId, queued)
                               : queued)
                         : undefined
-                    if (nextUser && typeof queued === 'string') {
+                    if (
+                        nextUser &&
+                        (typeof queued === 'string' || runtime.deferredInboxIds?.delete(nextUser.id))
+                    ) {
                         this.emitUserEntry(nextUser)
                     }
                 }
@@ -1910,6 +2379,7 @@ export class SubAgentHost {
         agentId: string,
         runtime: ChildRuntime,
         userEntry: UserEntry,
+        isNewSession = false,
     ): Promise<void> {
         const record = this.agents.get(agentId)
         const config = record ? this.getConfig(record.parentSessionId) : null
@@ -1931,8 +2401,23 @@ export class SubAgentHost {
         const currentDepth = record.depth ?? 1
         const canSpawnChildren = enabled && currentDepth < maxDepth
 
+        const enhancement = config.prepared.systemPromptEnhancement
+        const appliesToModel = isEnhancementAppliedToModel(enhancement, model.id)
+        const isFreshSubAgentSession =
+            isNewSession && !runtime.entries.some((entry) => entry.kind !== 'user')
+        const useIndependentSubAgentEnhancement =
+            appliesToModel &&
+            enhancement?.alwaysEnhance === true &&
+            typeof config.resolveSubAgentEnhancedPrompt === 'function'
+
+        const rawDelegationTools =
+            config.allTools && config.allTools.length > 0
+                ? config.allTools
+                : config.codingTools
         const effectiveTools = canSpawnChildren
-            ? (config.allTools && config.allTools.length > 0 ? config.allTools : config.codingTools)
+            ? (useIndependentSubAgentEnhancement
+                  ? subAgentToolsOnly(rawDelegationTools)
+                  : rawDelegationTools)
             : codingToolsOnly(config.codingTools)
 
         const effectiveRolePrompt =
@@ -1942,39 +2427,14 @@ export class SubAgentHost {
             record.roleName ||
             this.findMatchingRole(record.roleId || record.name, config)?.name
 
-        const enhancement = config.prepared.systemPromptEnhancement
-        const appliesToModel = isEnhancementAppliedToModel(enhancement, model.id)
-        const parentEnhancedPrompt = !appliesToModel
-            ? undefined
-            : config.resolveEnhancedSystemPrompt
-              ? await config.resolveEnhancedSystemPrompt(
-                    record.parentSessionId,
-                    runtime.controller.signal,
-                )
-              : config.getEnhancedSystemPrompt?.(record.parentSessionId)
-        if (runtime.controller.signal.aborted) {
-            const abortErr = new Error('Sub-agent aborted')
-            abortErr.name = 'AbortError'
-            throw abortErr
-        }
-        const hasParentEnhancedPrompt =
-            typeof parentEnhancedPrompt === 'string' && parentEnhancedPrompt.trim().length > 0
-        if (appliesToModel && enhancement?.enabled && !hasParentEnhancedPrompt) {
-            throw new Error('Enhanced system prompt is unavailable for sub-agent execution')
-        }
-        const trimmedRolePrompt = (effectiveRolePrompt || '').trim()
-        const developerPrompt = hasParentEnhancedPrompt
-            ? trimmedRolePrompt
-                ? effectiveRoleName
-                    ? `[${effectiveRoleName}]\n${trimmedRolePrompt}`
-                    : trimmedRolePrompt
-                : ''
-            : buildSubAgentDeveloperPrompt(
-                  effectiveRoleName,
-                  effectiveRolePrompt,
-              )
-        let fallbackSystemPrompt: string | undefined
-        if (!hasParentEnhancedPrompt) {
+        let cachedPromptBuild:
+            | {
+                  toolPreview: Awaited<ReturnType<typeof previewToolSetForPrompt>>
+                  parts: SubAgentSystemPromptParts
+              }
+            | undefined
+        const loadSubAgentPromptParts = async () => {
+            if (cachedPromptBuild) return cachedPromptBuild
             const toolPreview = await previewToolSetForPrompt(effectiveTools, {
                 sessionId: record.sessionId,
             })
@@ -2044,7 +2504,7 @@ export class SubAgentHost {
                 abortErr.name = 'AbortError'
                 throw abortErr
             }
-            fallbackSystemPrompt = buildSubAgentSystemPrompt(
+            const parts = buildSubAgentSystemPromptParts(
                 config.prepared,
                 toolPreview.tools,
                 record.name,
@@ -2055,8 +2515,75 @@ export class SubAgentHost {
                     extraPromptContents,
                     allowSubagents: canSpawnChildren,
                     roles: canSpawnChildren ? config.subagentsSettings?.roles : undefined,
+                    currentRoleId: record.roleId,
+                    currentRoleName: effectiveRoleName,
                 },
             )
+            cachedPromptBuild = { toolPreview, parts }
+            return cachedPromptBuild
+        }
+        const resolvedEnhancedPrompt = !appliesToModel
+            ? undefined
+            : useIndependentSubAgentEnhancement
+              ? await config.resolveSubAgentEnhancedPrompt!(
+                    {
+                        parentSessionId: record.parentSessionId,
+                        childSessionId: record.sessionId,
+                        model,
+                        reasoningEffort: record.reasoningEffort,
+                        isNewSession: isFreshSubAgentSession,
+                        buildPromptContext: async () => {
+                            const built = await loadSubAgentPromptParts()
+                            const probeEntries = runtime.entries.some(
+                                (entry) => entry.id === userEntry.id,
+                            )
+                                ? runtime.entries.slice()
+                                : [...runtime.entries, userEntry]
+                            return {
+                                mutableCoreSystemPrompt: built.parts.mutableCoreSystemPrompt,
+                                verbatimContextPrompt: built.parts.verbatimContextPrompt,
+                                effectiveTools,
+                                requiredToolNames: built.toolPreview.tools.map((t) => t.name),
+                                entries: probeEntries,
+                            }
+                        },
+                    },
+                    runtime.controller.signal,
+                )
+              : config.resolveEnhancedSystemPrompt
+                ? await config.resolveEnhancedSystemPrompt(
+                      record.parentSessionId,
+                      runtime.controller.signal,
+                  )
+                : config.getEnhancedSystemPrompt?.(record.parentSessionId)
+        if (runtime.controller.signal.aborted) {
+            const abortErr = new Error('Sub-agent aborted')
+            abortErr.name = 'AbortError'
+            throw abortErr
+        }
+        const hasEnhancedPrompt =
+            typeof resolvedEnhancedPrompt === 'string' && resolvedEnhancedPrompt.trim().length > 0
+        const mustRequireEnhancedPrompt =
+            appliesToModel &&
+            Boolean(enhancement?.enabled) &&
+            (!useIndependentSubAgentEnhancement || isFreshSubAgentSession)
+        if (mustRequireEnhancedPrompt && !hasEnhancedPrompt) {
+            throw new Error('Enhanced system prompt is unavailable for sub-agent execution')
+        }
+        const trimmedRolePrompt = (effectiveRolePrompt || '').trim()
+        const developerPrompt = hasEnhancedPrompt
+            ? trimmedRolePrompt
+                ? effectiveRoleName
+                    ? `[${effectiveRoleName}]\n${trimmedRolePrompt}`
+                    : trimmedRolePrompt
+                : ''
+            : buildSubAgentDeveloperPrompt(
+                  effectiveRoleName,
+                  effectiveRolePrompt,
+              )
+        let fallbackSystemPrompt: string | undefined
+        if (!hasEnhancedPrompt) {
+            fallbackSystemPrompt = (await loadSubAgentPromptParts()).parts.systemPrompt
         }
 
         const request: SubAgentRunRequest = {
@@ -2069,10 +2596,10 @@ export class SubAgentHost {
             model,
             reasoningEffort: record.reasoningEffort,
             speed: config.prepared.speed,
-            systemPrompt: hasParentEnhancedPrompt
-                ? parentEnhancedPrompt!
+            systemPrompt: hasEnhancedPrompt
+                ? resolvedEnhancedPrompt!
                 : fallbackSystemPrompt!,
-            enhancedSystemPrompt: hasParentEnhancedPrompt ? parentEnhancedPrompt! : undefined,
+            enhancedSystemPrompt: hasEnhancedPrompt ? resolvedEnhancedPrompt! : undefined,
             developerPrompt: developerPrompt || undefined,
             tools: effectiveTools,
             signal: runtime.controller.signal,

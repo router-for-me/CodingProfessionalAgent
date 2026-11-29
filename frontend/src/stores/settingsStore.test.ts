@@ -277,25 +277,28 @@ describe('settingsStore', () => {
   })
 
   describe('systemPromptEnhancement settings', () => {
-    it('initializes with disabled enhancement and English-only default', () => {
+    it('initializes with disabled enhancement, alwaysEnhance false, and English-only default', () => {
       const enh = useSettingsStore.getState().settings.systemPromptEnhancement
       expect(enh).toEqual({
         enabled: false,
+        alwaysEnhance: false,
         multilingualEnabled: false,
         allowedLanguages: ['en'],
         modelId: '',
       })
     })
 
-    it('normalizes invalid or empty allowedLanguages back to ["en"] on update and hydrate', () => {
+    it('normalizes invalid or empty allowedLanguages back to ["en"] and normalizes alwaysEnhance on update and hydrate', () => {
       useSettingsStore.getState().setSystemPromptEnhancement({
         enabled: true,
+        alwaysEnhance: true,
         multilingualEnabled: true,
         allowedLanguages: ['ja', 'invalid-lang' as any, 'ja', 'de'],
         modelId: '  gpt-6-astra  ',
       })
       expect(useSettingsStore.getState().settings.systemPromptEnhancement).toEqual({
         enabled: true,
+        alwaysEnhance: true,
         multilingualEnabled: true,
         allowedLanguages: ['ja', 'de'],
         modelId: 'gpt-6-astra',
@@ -309,6 +312,7 @@ describe('settingsStore', () => {
       useSettingsStore.getState().hydrate({
         systemPromptEnhancement: {
           enabled: 'yes' as any,
+          alwaysEnhance: 'truthy' as any,
           multilingualEnabled: true,
           allowedLanguages: ['unknown' as any],
           modelId: 123 as any,
@@ -316,6 +320,7 @@ describe('settingsStore', () => {
       })
       expect(useSettingsStore.getState().settings.systemPromptEnhancement).toEqual({
         enabled: false,
+        alwaysEnhance: false,
         multilingualEnabled: true,
         allowedLanguages: ['en'],
         modelId: '',

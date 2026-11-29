@@ -495,6 +495,7 @@ export interface SessionDelegateRunRequest {
   editMessageId?: string
   userEntryId?: string
   userEntryCreatedAt?: number
+  isNewSession?: boolean
   skillReferences?: { start: number; name: string }[]
   followUpMode?: 'steer' | 'queue'
   /** 'compact' compacts the session context; 'resume' resumes an interrupted session instead of sending a message. */
@@ -635,6 +636,11 @@ export interface HostTransportApi {
   subscribe?(handle: string, eventName: string, listener: (payload: unknown) => void): () => void
 }
 
+export interface SessionSetSystemPromptOptions {
+  isSubagent?: boolean
+  parentSessionId?: string
+}
+
 export interface ElectronBridgeApi {
   // File & OS
   RuntimeInfo(): Promise<RuntimeInfo>
@@ -718,7 +724,11 @@ export interface ElectronBridgeApi {
   SessionGet(sessionId: string): Promise<unknown>
   SessionSet(sessionId: string, data: unknown): Promise<string>
   SessionGetSystemPrompt(sessionId: string): Promise<string | null>
-  SessionSetSystemPrompt(sessionId: string, systemPrompt: string): Promise<boolean>
+  SessionSetSystemPrompt(
+    sessionId: string,
+    systemPrompt: string,
+    options?: SessionSetSystemPromptOptions,
+  ): Promise<boolean>
   SessionDelete(sessionId: string): Promise<void>
   SessionList(): Promise<string[]>
   SessionListSessions(): Promise<SessionItem[]>

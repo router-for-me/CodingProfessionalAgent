@@ -31,6 +31,10 @@ describe('settingsRendererEntry', () => {
             const result = searchSettingsSections(sections, query).find(({ section }) => section.id === 'personalization')
             expect(result?.matchedItems.map(({ id }) => id) ?? [], query).toContain('systemPromptEnhancementAppliedModels')
         }
+        for (const query of ['Always enhance system prompt', '总是系统提示增强', 'always enhance']) {
+            const result = searchSettingsSections(sections, query).find(({ section }) => section.id === 'personalization')
+            expect(result?.matchedItems.map(({ id }) => id) ?? [], query).toContain('systemPromptEnhancementAlways')
+        }
         await harness.deactivate()
     })
 

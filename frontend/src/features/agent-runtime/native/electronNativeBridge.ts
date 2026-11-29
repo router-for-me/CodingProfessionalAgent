@@ -411,10 +411,12 @@ export function createDefaultBindings(): NativeBridgeBindings {
             }
             return Promise.resolve(null)
         },
-        SessionSetSystemPrompt: (sessionId, systemPrompt) => {
+        SessionSetSystemPrompt: (sessionId, systemPrompt, options) => {
             const bridge = ensureHostCapabilityFacade()
             if (bridge?.SessionSetSystemPrompt) {
-                return bridge.SessionSetSystemPrompt(sessionId, systemPrompt)
+                return options !== undefined
+                    ? bridge.SessionSetSystemPrompt(sessionId, systemPrompt, options)
+                    : bridge.SessionSetSystemPrompt(sessionId, systemPrompt)
             }
             return Promise.resolve(false)
         },
@@ -737,13 +739,21 @@ export class ElectronNativeBridge implements NativeBridge {
         return null
     }
 
-    async SessionSetSystemPrompt(sessionId: string, systemPrompt: string): Promise<boolean> {
+    async SessionSetSystemPrompt(
+        sessionId: string,
+        systemPrompt: string,
+        options?: { isSubagent?: boolean; parentSessionId?: string },
+    ): Promise<boolean> {
         if (typeof this.bindings.SessionSetSystemPrompt === 'function') {
-            return this.bindings.SessionSetSystemPrompt(sessionId, systemPrompt)
+            return options !== undefined
+                ? this.bindings.SessionSetSystemPrompt(sessionId, systemPrompt, options)
+                : this.bindings.SessionSetSystemPrompt(sessionId, systemPrompt)
         }
         const bridge = getHostBridge()
         if (typeof bridge?.SessionSetSystemPrompt === 'function') {
-            return bridge.SessionSetSystemPrompt(sessionId, systemPrompt)
+            return options !== undefined
+                ? bridge.SessionSetSystemPrompt(sessionId, systemPrompt, options)
+                : bridge.SessionSetSystemPrompt(sessionId, systemPrompt)
         }
         return false
     }

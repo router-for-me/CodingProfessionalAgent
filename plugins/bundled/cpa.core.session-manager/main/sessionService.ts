@@ -3,7 +3,7 @@ import {
   SessionDatabaseService,
   type SessionDatabaseOptions,
 } from './sessionDatabaseService.js'
-import type { QueryMetricsOptions, QueryMetricsResult, SessionItem, SessionSearchResultItem, SubAgentItem, UnfinishedSessionScanResult, WorktreeSessionSetup } from '../../../../src/shared/types.js'
+import type { QueryMetricsOptions, QueryMetricsResult, SessionItem, SessionSearchResultItem, SessionSetSystemPromptOptions, SubAgentItem, UnfinishedSessionScanResult, WorktreeSessionSetup } from '../../../../src/shared/types.js'
 
 export interface SessionServiceOptions extends SessionDatabaseOptions {}
 
@@ -47,8 +47,12 @@ export class SessionService {
     return this.dbService.getSystemPrompt(sessionId)
   }
 
-  async setSystemPrompt(sessionId: string, systemPrompt: string): Promise<boolean> {
-    return this.dbService.setSystemPrompt(sessionId, systemPrompt)
+  async setSystemPrompt(
+    sessionId: string,
+    systemPrompt: string,
+    options?: SessionSetSystemPromptOptions,
+  ): Promise<boolean> {
+    return this.dbService.setSystemPrompt(sessionId, systemPrompt, options)
   }
 
   async delete(sessionId: string): Promise<void> {

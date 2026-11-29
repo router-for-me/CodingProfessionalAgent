@@ -3483,4 +3483,76 @@ describe('useAgentStream', () => {
             { start: 0, name: 'brainstorming' },
         ])
     })
+
+    it('passes isNewSession=false to prepare and streamChat when editing the first message or sending in a turn-1 forked session', async () => {
+        const prepareFlags: Array<boolean | undefined> = []
+        const streamFlags: Array<boolean | undefined> = []
+        const service = new FakeService()
+        const origPrepare = service.prepare.bind(service)
+        service.prepare = async (input) => {
+            prepareFlags.push(input.isNewSession)
+            return origPrepare(input)
+        }
+        service.streamImpl = async function* (input) {
+            streamFlags.push(input.isNewSession)
+            yield { type: 'agent-start', runId: input.runId, sessionId: input.sessionId }
+            yield {
+                type: 'assistant-end',
+                runId: input.runId,
+                sessionId: input.sessionId,
+                entry: {
+                    id: `a-${streamFlags.length}`,
+                    sessionId: input.sessionId,
+                    createdAt: Date.now(),
+                    kind: 'assistant',
+                    content: [{ type: 'text', text: 'ok' }],
+                    status: 'done',
+                    stopReason: 'stop',
+                    model: model.id,
+                },
+            }
+            yield { type: 'agent-end', runId: input.runId, sessionId: input.sessionId }
+        }
+
+        const { result } = renderHook(() => useAgentStream(), {
+            wrapper: wrapperFor(service),
+        })
+
+        // 1. Brand-new session from 0 -> isNewSession=true
+        let newSid: string | null = null
+        await act(async () => {
+            newSid = await result.current.send({ text: 'brand new prompt', sessionId: '' })
+        })
+        await waitFor(() => expect(result.current.isStreaming).toBe(false))
+        expect(newSid).toBeTruthy()
+        expect(prepareFlags[0]).toBe(true)
+        expect(streamFlags[0]).toBe(true)
+
+        // 2. Edit the first message -> must pass isNewSession=false to BOTH prepare and streamChat
+        const firstUser = useMessageStore
+            .getState()
+            .getEntries(newSid!)
+            .find((e) => e.kind === 'user')!
+        await act(async () => {
+            await result.current.send({
+                text: 'edited first prompt',
+                sessionId: newSid!,
+                editMessageId: firstUser.id,
+            })
+        })
+        await waitFor(() => expect(result.current.isStreaming).toBe(false))
+        expect(prepareFlags[1]).toBe(false)
+        expect(streamFlags[1]).toBe(false)
+
+        // 3. Fork at turn 1 user message -> sending in forked session must pass isNewSession=false
+        const { forkSession } = await import('@/features/agent-runtime/session/forkSession')
+        const forkedSid = forkSession({ sessionId: newSid!, messageId: firstUser.id })!
+        expect(forkedSid).toBeTruthy()
+        await act(async () => {
+            await result.current.send({ text: 'follow-up on fork', sessionId: forkedSid })
+        })
+        await waitFor(() => expect(result.current.isStreaming).toBe(false))
+        expect(prepareFlags[2]).toBe(false)
+        expect(streamFlags[2]).toBe(false)
+    })
 })

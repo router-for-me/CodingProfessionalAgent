@@ -8509,5 +8509,1395 @@ function createWorktreePrepareInput(
             )
             await service.dispose()
         })
+
+        it('alwaysEnhance=true synthesizes on brand-new main session first turn for both entries=[] and entries=[userEntry], and reuses across turn 2 and compact', async () => {
+            const bridge = new FakeNativeBridge()
+            const fakeClient = new FakeCPAClient()
+            const builder = { ...modelBase, id: 'prompt-builder' }
+            const target = { ...modelBase, id: 'target-model' }
+            const built1 = 'Fresh rewritten core instructions for session one; call title when present in declared tools and assist with complete operational guidance.'
+            const built2 = 'Fresh rewritten core instructions for session two; call title when present in declared tools and assist with complete operational guidance.'
+            for (const text of [built1, 'reply 1', 'reply 2', built2, 'reply 3']) {
+                fakeClient.queue({
+                    kind: 'stream',
+                    final: (seed) => doneAssistant(seed, { content: [{ type: 'text', text }], stopReason: 'stop' }),
+                })
+            }
+            const compactMock = vi.fn(async (_entries: any, _options?: any) => ({
+                entry: { id: 'c1', kind: 'compaction', summary: 'sum', firstKeptEntryId: 'u1', tokensBefore: 100, createdAt: 10 },
+                entries: [],
+            }))
+            const service = new CLIProxyAPIAgentService({
+                bridge,
+                createClient: () => fakeClient as unknown as CPAClient,
+                compact: compactMock as any,
+                createTools: async () => [],
+                loadResources: async () => ({
+                    contextFiles: [], skills: [], prompts: [], diagnostics: [],
+                    systemPrompt: 'RAW_MAIN', mutableCoreSystemPrompt: 'Base instructions.',
+                    verbatimContextPrompt: '',
+                }),
+            })
+            const enhancement = {
+                enabled: true,
+                alwaysEnhance: true,
+                multilingualEnabled: false,
+                allowedLanguages: ['en' as const],
+                modelId: builder.id,
+                appliedModelIds: [target.id],
+            }
+
+            // Session A: entries = [u1] (matches useAgentStream.send() first turn)
+            const sA = 's-always-main-a'
+            const uA1 = userEntry('u-a1', 'hello A', sA)
+            const prepA = await service.prepare({
+                baseUrl: 'http://127.0.0.1:8317', apiKey: 'sk-test',
+                modelId: target.id, models: [target, builder],
+                reasoningLevel: 'medium', speed: 'standard', sessionId: sA,
+                systemPromptEnhancement: enhancement,
+            })
+            await collect(service.streamChat({ prepared: prepA, sessionId: sA, runId: 'r-a1', entries: [uA1], userEntry: uA1 }))
+            expect(fakeClient.calls.map((c) => c.model.id)).toEqual([builder.id, target.id])
+            expect(fakeClient.calls[1]?.systemPrompt).toBe(built1)
+            expect(await bridge.SessionGetSystemPrompt(sA)).toBe(built1)
+
+            // Turn 2 and compact on Session A reuse built1 without extra synthesis
+            const aA1 = doneAssistant({
+                id: 'a-a1', sessionId: sA, createdAt: 2, kind: 'assistant', model: target.id,
+                content: [], status: 'streaming', stopReason: 'pending',
+            }, { content: [{ type: 'text', text: 'reply 1' }], stopReason: 'stop' })
+            const uA2 = userEntry('u-a2', 'follow up A', sA)
+            await collect(service.streamChat({ prepared: prepA, sessionId: sA, runId: 'r-a2', entries: [uA1, aA1, uA2], userEntry: uA2 }))
+            expect(fakeClient.calls.map((c) => c.model.id)).toEqual([builder.id, target.id, target.id])
+            expect(fakeClient.calls[2]?.systemPrompt).toBe(built1)
+
+            const compactRes = await service.compact({
+                prepared: prepA, sessionId: sA, runId: 'c-a1', entries: [uA1, aA1, uA2],
+            })
+            expect(compactRes.ok).toBe(true)
+            expect(compactMock).toHaveBeenCalledTimes(1)
+            expect(compactMock.mock.calls[0]?.[1]?.sessionSystemPrompt).toBe(built1)
+            expect(fakeClient.calls).toHaveLength(3)
+
+            // Session B: entries = [] with userEntry
+            const sB = 's-always-main-b'
+            const uB1 = userEntry('u-b1', 'hello B', sB)
+            const prepB = await service.prepare({
+                baseUrl: 'http://127.0.0.1:8317', apiKey: 'sk-test',
+                modelId: target.id, models: [target, builder],
+                reasoningLevel: 'medium', speed: 'standard', sessionId: sB,
+                systemPromptEnhancement: enhancement,
+            })
+            await collect(service.streamChat({ prepared: prepB, sessionId: sB, runId: 'r-b1', entries: [], userEntry: uB1 }))
+            expect(fakeClient.calls.map((c) => c.model.id)).toEqual([builder.id, target.id, target.id, builder.id, target.id])
+            expect(fakeClient.calls[4]?.systemPrompt).toBe(built2)
+            await service.dispose()
+        })
+
+        it('alwaysEnhance=true does not build a new enhanced prompt for pre-existing non-empty main sessions switching to an eligible model or during manual compact, and skips builder preflight', async () => {
+            const bridge = new FakeNativeBridge()
+            const fakeClient = new FakeCPAClient()
+            const target = { ...modelBase, id: 'eligible-model' }
+            const builder = { ...modelBase, id: 'builder-model' }
+            fakeClient.queue({
+                kind: 'stream',
+                final: (seed) => doneAssistant(seed, { content: [{ type: 'text', text: 'raw continuation reply' }], stopReason: 'stop' }),
+            })
+            const compactMock = vi.fn(async (_entries: any, _options?: any) => ({
+                entry: { id: 'c-existing', kind: 'compaction', summary: 'sum', firstKeptEntryId: 'u-ex-1', tokensBefore: 200, createdAt: 20 },
+                entries: [],
+            }))
+            const service = new CLIProxyAPIAgentService({
+                bridge,
+                createClient: () => fakeClient as unknown as CPAClient,
+                compact: compactMock as any,
+                createTools: async () => [],
+                loadResources: async () => ({
+                    contextFiles: [], skills: [], prompts: [], diagnostics: [],
+                    systemPrompt: 'RAW_MAIN_EXISTING', mutableCoreSystemPrompt: 'Base instructions.',
+                    verbatimContextPrompt: '',
+                }),
+            })
+            const sessionId = 's-always-existing-no-prompt'
+            const u1 = userEntry('u-ex-1', 'turn 1 on unselected model', sessionId)
+            const a1 = doneAssistant({
+                id: 'a-ex-1', sessionId, createdAt: 2, kind: 'assistant', model: 'other-model',
+                content: [], status: 'streaming', stopReason: 'pending',
+            }, { content: [{ type: 'text', text: 'turn 1 reply' }], stopReason: 'stop' })
+            const existingHistory = [u1, a1]
+
+            // Even with all builders disabled, prepare() must not fail preflight for an existing non-empty session under alwaysEnhance=true
+            const preparedNoBuilder = await service.prepare({
+                baseUrl: 'http://127.0.0.1:8317', apiKey: 'sk-test',
+                modelId: target.id, models: [target, builder],
+                reasoningLevel: 'medium', speed: 'standard', sessionId,
+                modelSettings: {
+                    enableAll: false,
+                    models: {
+                        [target.id]: { enabled: false },
+                        [builder.id]: { enabled: false },
+                    },
+                },
+                systemPromptEnhancement: {
+                    enabled: true,
+                    alwaysEnhance: true,
+                    multilingualEnabled: false,
+                    allowedLanguages: ['en'],
+                    modelId: builder.id,
+                    appliedModelIds: [target.id],
+                },
+                getEntries: async () => existingHistory,
+            })
+            expect(preparedNoBuilder.model.id).toBe(target.id)
+
+            // With builder available, turn 2 on existing non-empty session must NOT synthesize
+            const prepared = await service.prepare({
+                baseUrl: 'http://127.0.0.1:8317', apiKey: 'sk-test',
+                modelId: target.id, models: [target, builder],
+                reasoningLevel: 'medium', speed: 'standard', sessionId,
+                systemPromptEnhancement: {
+                    enabled: true,
+                    alwaysEnhance: true,
+                    multilingualEnabled: false,
+                    allowedLanguages: ['en'],
+                    modelId: builder.id,
+                    appliedModelIds: [target.id],
+                },
+                getEntries: async () => existingHistory,
+            })
+            const u2 = userEntry('u-ex-2', 'turn 2 switched to eligible model', sessionId)
+            await collect(service.streamChat({
+                prepared,
+                sessionId,
+                runId: 'r-ex-2',
+                entries: [...existingHistory, u2],
+                userEntry: u2,
+            }))
+            expect(fakeClient.calls.map((c) => c.model.id)).toEqual([target.id])
+            expect(fakeClient.calls[0]?.systemPrompt).toContain('RAW_MAIN_EXISTING')
+            expect(await bridge.SessionGetSystemPrompt(sessionId)).toBeNull()
+
+            // Manual compact on existing session without persisted prompt must NOT synthesize under alwaysEnhance=true
+            const compactRes = await service.compact({
+                prepared,
+                sessionId,
+                runId: 'c-ex-1',
+                entries: [...existingHistory, u2],
+            })
+            expect(compactRes.ok).toBe(true)
+            expect(fakeClient.calls).toHaveLength(1)
+            expect(compactMock).toHaveBeenCalledTimes(1)
+            expect(compactMock.mock.calls[0]?.[1]?.sessionSystemPrompt).toBeUndefined()
+            expect(await bridge.SessionGetSystemPrompt(sessionId)).toBeNull()
+            await service.dispose()
+        })
+
+        it('alwaysEnhance=true synthesizes distinct enhanced prompts for main session and each spawned sub-agent (including nested), persists with isSubagent metadata, and reuses on send_message, overflow compaction, and resumeSubAgent', async () => {
+            const bridge = new FakeNativeBridge()
+            bridge.setFile('/repo/.cpa/keep', '')
+            const sessionId = 's-always-subagents'
+            const target = { ...modelBase, id: 'target-model' }
+            const builder = { ...modelBase, id: 'builder-model' }
+            const readTool = makeTool('read')
+            const spawnTool = { ...makeTool('spawn_agent'), exposure: 'direct' as const }
+            const sendTool = { ...makeTool('send_message'), exposure: 'direct' as const }
+            const titleTool = { ...makeTool('title'), targetAgent: 'main' as const }
+
+            let synthCount = 0
+            const capturedSynthUserPrompts: string[] = []
+            const capturedRuntimeRequests: Array<{ modelId: string; systemPrompt: string }> = []
+
+            const customClient = {
+                stream(input: any) {
+                    if (input.model.id === builder.id) {
+                        synthCount += 1
+                        const firstEntry = input.entries?.[0]
+                        const textBlock = firstEntry?.content?.find((b: any) => b.type === 'text')
+                        capturedSynthUserPrompts.push(textBlock?.text ?? '')
+                        const id = synthCount
+                        const requiredTools =
+                            id === 1
+                                ? 'read, spawn_agent, send_message, title (keep 150K / 150,000, 30%, 200K / 200,000, 75%)'
+                                : id === 2 || id === 4
+                                  ? 'read, spawn_agent, send_message (keep 150K / 150,000, 30%, 200K / 200,000, 75%)'
+                                  : 'read'
+                        const elaboration =
+                            'Maintain disciplined repository inspection, accurate path references, structured task execution, deterministic verification, and strict adherence to declared tool contracts across every reasoning and editing step. '.repeat(
+                                6,
+                            )
+                        const builtText = `Unique enhanced operational specification #${id} for /repo covering exact tool identifiers ${requiredTools} with complete semantic preservation. ${elaboration}`
+                        return (async function* () {
+                            const final = doneAssistant(input.seed, {
+                                content: [{ type: 'text', text: builtText }],
+                                stopReason: 'stop',
+                            })
+                            yield { type: 'text-delta', contentIndex: 0, delta: builtText }
+                            yield { type: 'text-end', contentIndex: 0, content: builtText }
+                            yield { type: 'done', reason: 'stop', message: final }
+                            return final
+                        })()
+                    }
+                    capturedRuntimeRequests.push({
+                        modelId: input.model.id,
+                        systemPrompt: input.systemPrompt,
+                    })
+                    return (async function* () {
+                        const final = doneAssistant(input.seed, {
+                            content: [{ type: 'text', text: `ok-${capturedRuntimeRequests.length}` }],
+                            stopReason: 'stop',
+                        })
+                        yield { type: 'done', reason: 'stop', message: final }
+                        return final
+                    })()
+                },
+            }
+
+            const subCompactMock = vi.fn(async (entries: any, _options?: any) => ({
+                entry: {
+                    id: 'cmp-child-overflow',
+                    sessionId: entries[0]?.sessionId ?? 'child',
+                    kind: 'compaction' as const,
+                    summary: 'child compacted',
+                    firstKeptEntryId: entries[0]?.id ?? 'u-child',
+                    createdAt: 100,
+                },
+                entries,
+            }))
+            const service = new CLIProxyAPIAgentService({
+                bridge,
+                createClient: () => customClient as unknown as CPAClient,
+                compact: subCompactMock as any,
+                createTools: async () => [readTool, spawnTool, sendTool, titleTool],
+                loadResources: async () => ({
+                    contextFiles: [{ path: '/repo/AGENTS.md', content: 'AGENTS_VERBATIM_BLOCK' }],
+                    skills: [],
+                    prompts: [],
+                    diagnostics: [],
+                    systemPrompt: 'RAW_MAIN',
+                    mutableCoreSystemPrompt:
+                        'Base instructions for /repo with read, spawn_agent, send_message, title; reuse below 150,000 (150K) and 30%, respawn above 200,000 (200K) or 75%.',
+                    verbatimContextPrompt: 'AGENTS_VERBATIM_BLOCK',
+                }),
+            })
+            const prepareInput = {
+                baseUrl: 'http://127.0.0.1:8317',
+                apiKey: 'sk-test-secret',
+                modelId: target.id,
+                models: [target, builder],
+                reasoningLevel: 'medium' as const,
+                speed: 'standard' as const,
+                projectPath: '/repo',
+                sessionId,
+                subagentsSettings: { enabled: true, concurrency: 5, maxPerSession: 5, maxDepth: 2 },
+                systemPromptEnhancement: {
+                    enabled: true,
+                    alwaysEnhance: true,
+                    multilingualEnabled: false,
+                    allowedLanguages: ['en' as const],
+                    modelId: builder.id,
+                    appliedModelIds: [target.id],
+                },
+            }
+
+            const prepared = await service.prepare(prepareInput)
+            const u1 = userEntry('u-m1', 'start', sessionId)
+            const parentStream = service.streamChat({
+                prepared,
+                sessionId,
+                runId: 'r-m1',
+                entries: [u1],
+                userEntry: u1,
+            })
+            await collect(parentStream)
+            expect(synthCount).toBe(1)
+            const mainPrompt = await bridge.SessionGetSystemPrompt(sessionId)
+            expect(mainPrompt).toContain('#1')
+            expect(mainPrompt).toContain('AGENTS_VERBATIM_BLOCK')
+
+            // Spawn child 1 (depth 1 -> canSpawnChildren=true because maxDepth=2)
+            const spawn1 = await service.subAgents.spawn('work 1', {
+                name: 'ChildOne',
+                modelId: target.id,
+                parentSessionId: sessionId,
+            })
+            expect(spawn1.isError).toBeFalsy()
+            expect(synthCount).toBe(2)
+
+            // Spawn nested grandchild from child 1 (depth 2 -> codingToolsOnly, no spawn_agent/title)
+            const child1Record = service.subAgents.list(sessionId).find((a) => a.name === 'ChildOne')!
+            const spawnGrand = await service.subAgents.spawn('grand work', {
+                name: 'GrandChild',
+                modelId: target.id,
+                parentSessionId: sessionId,
+                callerAgentId: child1Record.id,
+            })
+            expect(spawnGrand.isError).toBeFalsy()
+            expect(synthCount).toBe(3)
+
+            // Spawn sibling child 2
+            const spawn2 = await service.subAgents.spawn('work 2', {
+                name: 'ChildTwo',
+                modelId: target.id,
+                parentSessionId: sessionId,
+            })
+            expect(spawn2.isError).toBeFalsy()
+            expect(synthCount).toBe(4)
+
+            const child2Record = service.subAgents.list(sessionId).find((a) => a.name === 'ChildTwo')!
+            const grandRecord = service.subAgents.list(sessionId).find((a) => a.name === 'GrandChild')!
+            const child1Prompt = await bridge.SessionGetSystemPrompt(child1Record.sessionId)
+            const grandPrompt = await bridge.SessionGetSystemPrompt(grandRecord.sessionId)
+            const child2Prompt = await bridge.SessionGetSystemPrompt(child2Record.sessionId)
+
+            // Main + all 3 sub-agents have distinct persisted prompts, each preserving AGENTS.md verbatim without XML tags
+            expect(new Set([mainPrompt, child1Prompt, grandPrompt, child2Prompt]).size).toBe(4)
+            expect(child1Prompt).toContain('AGENTS_VERBATIM_BLOCK')
+            expect(child1Prompt).not.toContain('<project_instructions')
+            // Depth-1 delegating sub-agent must ALSO exclude main-only title tool from its source prompt and required tools
+            const child1SourceStart = capturedSynthUserPrompts[1]?.indexOf('<<<SOURCE_PROMPT_START>>>') ?? -1
+            expect(child1SourceStart).toBeGreaterThan(-1)
+            const child1SourceSection = capturedSynthUserPrompts[1]!.slice(child1SourceStart)
+            expect(child1SourceSection).not.toContain('- title:')
+            expect(capturedSynthUserPrompts[1]).not.toMatch(/Exact tool names that MUST appear verbatim in your output:.*\btitle\b/)
+
+            // Grandchild synthesis source prompt must not include main-only title or spawn_agent tools
+            const grandSourceStart = capturedSynthUserPrompts[2]?.indexOf('<<<SOURCE_PROMPT_START>>>') ?? -1
+            expect(grandSourceStart).toBeGreaterThan(-1)
+            const grandSourceSection = capturedSynthUserPrompts[2]!.slice(grandSourceStart)
+            expect(grandSourceSection).not.toContain('title')
+            expect(grandSourceSection).not.toContain('spawn_agent')
+            expect(grandSourceSection).not.toContain('AGENTS_VERBATIM_BLOCK')
+            expect(grandSourceSection).toContain('GrandChild')
+            expect(capturedSynthUserPrompts[2]).toContain('Exact tool names that MUST appear verbatim in your output: read\n')
+
+            // Bridge writes for sub-agents must include { isSubagent: true, parentSessionId }
+            const setPromptCalls = bridge.calls.filter((c) => c.method === 'SessionSetSystemPrompt')
+            expect(setPromptCalls.find((c) => c.args[0] === child1Record.sessionId)?.args[2]).toEqual({
+                isSubagent: true,
+                parentSessionId: sessionId,
+            })
+            expect(setPromptCalls.find((c) => c.args[0] === grandRecord.sessionId)?.args[2]).toEqual({
+                isSubagent: true,
+                parentSessionId: sessionId,
+            })
+            expect(await bridge.SessionGetSystemPrompt(sessionId)).toBe(mainPrompt)
+
+            // send_message to child 1 must reuse child1Prompt with 0 new synthesis calls
+            const reqCountBeforeSend = capturedRuntimeRequests.length
+            const sendRes = await service.subAgents.sendMessage(child1Record.id, 'follow up task')
+            expect(sendRes.isError).toBeFalsy()
+            expect(synthCount).toBe(4)
+            expect(capturedRuntimeRequests[reqCountBeforeSend]?.systemPrompt).toBe(child1Prompt)
+
+            // Trigger overflow compaction inside child 1 via send_message: compaction and retry must reuse child1Prompt with 0 new synthesis calls
+            let triggerChildOverflowOnce = true
+            const prevStream = customClient.stream.bind(customClient)
+            customClient.stream = (input: any) => {
+                if (input.model.id === target.id && triggerChildOverflowOnce) {
+                    triggerChildOverflowOnce = false
+                    capturedRuntimeRequests.push({
+                        modelId: input.model.id,
+                        systemPrompt: input.systemPrompt,
+                    })
+                    return (async function* () {
+                        const failed = doneAssistant(input.seed, {
+                            content: [],
+                            status: 'error',
+                            stopReason: 'error',
+                            errorMessage: 'context_length_exceeded',
+                        })
+                        yield { type: 'done', reason: 'error', message: failed }
+                        return failed
+                    })()
+                }
+                return prevStream(input)
+            }
+            const reqCountBeforeOverflow = capturedRuntimeRequests.length
+            const overflowRes = await service.subAgents.sendMessage(
+                child1Record.id,
+                'trigger overflow compaction',
+            )
+            expect(overflowRes.isError).toBeFalsy()
+            expect(synthCount).toBe(4)
+            expect(subCompactMock).toHaveBeenCalledTimes(1)
+            expect(subCompactMock.mock.calls[0]?.[1]?.sessionSystemPrompt).toBe(child1Prompt)
+            const overflowReqs = capturedRuntimeRequests.slice(reqCountBeforeOverflow)
+            expect(overflowReqs.length).toBeGreaterThanOrEqual(2)
+            for (const req of overflowReqs) {
+                expect(req.systemPrompt).toBe(child1Prompt)
+            }
+
+            // Direct resumeSubAgent after cache eviction (simulating restart) must read child1Prompt from SQLite with 0 new synthesis calls
+            service.evictSessionCache(sessionId)
+            const getCallsBeforeResume = bridge.calls.filter(
+                (c) => c.method === 'SessionGetSystemPrompt' && c.args[0] === child1Record.sessionId,
+            ).length
+            const resumeRes = await service.subAgents.resumeSubAgent(child1Record.id, {
+                entries: [userEntry('u-c1', 'work 1', child1Record.sessionId)],
+            })
+            expect(resumeRes.isError).toBeFalsy()
+            expect(synthCount).toBe(4)
+            expect(capturedRuntimeRequests[capturedRuntimeRequests.length - 1]?.systemPrompt).toBe(child1Prompt)
+            const getCallsAfterResume = bridge.calls.filter(
+                (c) => c.method === 'SessionGetSystemPrompt' && c.args[0] === child1Record.sessionId,
+            ).length
+            // Proves evictSessionCache(parentSessionId) evicted child1's in-memory cache so it re-read from SQLite
+            expect(getCallsAfterResume).toBeGreaterThan(getCallsBeforeResume)
+
+            await service.dispose()
+        })
+
+        it('alwaysEnhance=true reuses existing parent prompt read-only for legacy sub-agents without own prompt on send_message/resume, and fails closed with redacted apiKey when fresh sub-agent synthesis fails', async () => {
+            const bridge = new FakeNativeBridge()
+            const sessionId = 's-always-legacy-and-fail'
+            await bridge.SessionSetSystemPrompt(sessionId, 'LEGACY_PARENT_ENHANCED')
+            const target = { ...modelBase, id: 'target-model' }
+            const builder = { ...modelBase, id: 'builder-model' }
+            const apiKey = 'sk-super-secret-subagent-key'
+            const runtimeRequests: Array<{ modelId: string; systemPrompt: string }> = []
+            let builderCalls = 0
+
+            const customClient = {
+                stream(input: any) {
+                    if (input.model.id === builder.id) {
+                        builderCalls += 1
+                        return (async function* () {
+                            throw new Error(`Upstream failure with ${apiKey}`)
+                        })()
+                    }
+                    runtimeRequests.push({ modelId: input.model.id, systemPrompt: input.systemPrompt })
+                    return (async function* () {
+                        const final = doneAssistant(input.seed, {
+                            content: [{ type: 'text', text: 'legacy ok' }],
+                            stopReason: 'stop',
+                        })
+                        yield { type: 'done', reason: 'stop', message: final }
+                        return final
+                    })()
+                },
+            }
+
+            const service = new CLIProxyAPIAgentService({
+                bridge,
+                createClient: () => customClient as unknown as CPAClient,
+                createTools: async () => [makeTool('read')],
+                loadResources: async () => ({
+                    contextFiles: [],
+                    skills: [],
+                    prompts: [],
+                    diagnostics: [],
+                    systemPrompt: 'RAW_MAIN',
+                    mutableCoreSystemPrompt: 'Base instructions.',
+                    verbatimContextPrompt: '',
+                }),
+            })
+
+            await service.prepare({
+                baseUrl: 'http://127.0.0.1:8317',
+                apiKey,
+                modelId: target.id,
+                models: [target, builder],
+                reasoningLevel: 'medium',
+                speed: 'standard',
+                sessionId,
+                systemPromptEnhancement: {
+                    enabled: true,
+                    alwaysEnhance: true,
+                    multilingualEnabled: false,
+                    allowedLanguages: ['en'],
+                    modelId: builder.id,
+                    appliedModelIds: [target.id],
+                },
+            })
+
+            // Legacy sub-agent (no own persisted prompt) resumed / continued under alwaysEnhance=true reuses parent prompt with 0 builder calls
+            service.subAgents.hydrate([
+                {
+                    id: 'legacy-child-1',
+                    sessionId: 'legacy-child-1',
+                    parentSessionId: sessionId,
+                    name: 'LegacyChild',
+                    color: '#3dd68c',
+                    icon: 'atom',
+                    status: 'completed',
+                    modelId: target.id,
+                    createdAt: 100,
+                    updatedAt: 200,
+                },
+            ])
+            const sendLegacy = await service.subAgents.sendMessage('legacy-child-1', 'continue legacy')
+            expect(sendLegacy.isError).toBeFalsy()
+            expect(builderCalls).toBe(0)
+            expect(runtimeRequests).toHaveLength(1)
+            expect(runtimeRequests[0]?.systemPrompt).toBe('LEGACY_PARENT_ENHANCED')
+
+            // Fresh sub-agent spawn whose synthesis fails MUST fail closed, never invoke target model, and redact apiKey
+            const failSpawn = await service.subAgents.spawn('new failing subagent', {
+                name: 'FreshFail',
+                modelId: target.id,
+                parentSessionId: sessionId,
+            })
+            expect(failSpawn.isError).toBe(true)
+            expect(builderCalls).toBeGreaterThanOrEqual(1)
+            expect(runtimeRequests).toHaveLength(1)
+            expect(failSpawn.content[0]?.text).not.toContain(apiKey)
+
+            await service.dispose()
+        })
+
+        it('alwaysEnhance=true does not build or throw preflight for forked sessions at turn 1 or edited first messages (isNewSession=false)', async () => {
+            const bridge = new FakeNativeBridge()
+            const target = { ...modelBase, id: 'target-model' }
+            const builder = { ...modelBase, id: 'builder-model' }
+            const fakeClient = new FakeCPAClient()
+            fakeClient.queue(
+                {
+                    kind: 'stream',
+                    final: (seed) =>
+                        doneAssistant(seed, {
+                            content: [{ type: 'text', text: 'edited reply' }],
+                            stopReason: 'stop',
+                        }),
+                },
+                {
+                    kind: 'stream',
+                    final: (seed) =>
+                        doneAssistant(seed, {
+                            content: [{ type: 'text', text: 'forked reply' }],
+                            stopReason: 'stop',
+                        }),
+                },
+            )
+            const service = new CLIProxyAPIAgentService({
+                bridge,
+                createClient: () => fakeClient as unknown as CPAClient,
+                createTools: async () => [makeTool('read')],
+                loadResources: async () => ({
+                    contextFiles: [],
+                    skills: [],
+                    prompts: [],
+                    diagnostics: [],
+                    systemPrompt: 'RAW_MAIN',
+                    mutableCoreSystemPrompt: 'Base instructions.',
+                    verbatimContextPrompt: '',
+                }),
+            })
+
+            // Case 1: Explicit isNewSession=false (e.g. edited first message after truncation to [editedUser])
+            const editedSid = 's-edited-first-msg'
+            const editedUser = userEntry('u-edit-1', 'edited first prompt', editedSid)
+            const prepEdited = await service.prepare({
+                baseUrl: 'http://127.0.0.1:8317',
+                apiKey: 'sk-test',
+                modelId: target.id,
+                models: [target, builder],
+                reasoningLevel: 'medium',
+                speed: 'standard',
+                sessionId: editedSid,
+                isNewSession: false,
+                modelSettings: {
+                    enableAll: false,
+                    models: {
+                        [target.id]: { enabled: false },
+                        [builder.id]: { enabled: false },
+                    },
+                },
+                systemPromptEnhancement: {
+                    enabled: true,
+                    alwaysEnhance: true,
+                    multilingualEnabled: false,
+                    allowedLanguages: ['en'],
+                    modelId: builder.id,
+                    appliedModelIds: [target.id],
+                },
+            })
+            await collect(
+                service.streamChat({
+                    prepared: prepEdited,
+                    sessionId: editedSid,
+                    runId: 'r-edit-1',
+                    entries: [editedUser],
+                    userEntry: editedUser,
+                    isNewSession: false,
+                }),
+            )
+            expect(fakeClient.calls).toHaveLength(1)
+            expect(fakeClient.calls[0]?.model.id).toBe(target.id)
+            expect(await bridge.SessionGetSystemPrompt(editedSid)).toBeNull()
+
+            // Case 2: Forked session at first user message (no enhanced prompt on source, entries only contains user entry)
+            const { useSessionStore } = await import('@/stores/sessionStore')
+            const { useMessageStore } = await import('@/stores/messageStore')
+            const { forkSession } = await import('./session/forkSession')
+            const srcSid = useSessionStore.getState().createSession({ title: 'Plain Source' })
+            const srcU1 = userEntry('u-src-1', 'first prompt', srcSid)
+            const srcA1 = doneAssistant(
+                {
+                    id: 'a-src-1',
+                    sessionId: srcSid,
+                    createdAt: 2,
+                    kind: 'assistant',
+                    model: 'other-model',
+                    content: [],
+                    status: 'streaming',
+                    stopReason: 'pending',
+                },
+                { content: [{ type: 'text', text: 'reply' }], stopReason: 'stop' },
+            )
+            useMessageStore.getState().replaceSessionEntries(srcSid, [srcU1, srcA1])
+            const forkedSid = forkSession({ sessionId: srcSid, messageId: srcU1.id })!
+            expect(forkedSid).toBeTruthy()
+            const forkedEntries = useMessageStore.getState().getEntries(forkedSid)
+            expect(forkedEntries).toHaveLength(1)
+            expect(forkedEntries[0]?.kind).toBe('user')
+
+            const prepForked = await service.prepare({
+                baseUrl: 'http://127.0.0.1:8317',
+                apiKey: 'sk-test',
+                modelId: target.id,
+                models: [target, builder],
+                reasoningLevel: 'medium',
+                speed: 'standard',
+                sessionId: forkedSid,
+                modelSettings: {
+                    enableAll: false,
+                    models: {
+                        [target.id]: { enabled: false },
+                        [builder.id]: { enabled: false },
+                    },
+                },
+                systemPromptEnhancement: {
+                    enabled: true,
+                    alwaysEnhance: true,
+                    multilingualEnabled: false,
+                    allowedLanguages: ['en'],
+                    modelId: builder.id,
+                    appliedModelIds: [target.id],
+                },
+            })
+            const forkU2 = userEntry('u-fork-2', 'continue on fork', forkedSid)
+            await collect(
+                service.streamChat({
+                    prepared: prepForked,
+                    sessionId: forkedSid,
+                    runId: 'r-fork-1',
+                    entries: [...forkedEntries, forkU2],
+                    userEntry: forkU2,
+                }),
+            )
+            expect(fakeClient.calls).toHaveLength(2)
+            expect(fakeClient.calls[1]?.model.id).toBe(target.id)
+            expect(await bridge.SessionGetSystemPrompt(forkedSid)).toBeNull()
+
+            // Case 3: Delegated brand-new session (isNewSession: true) whose optimistic userEntry already exists
+            // in getEntries MUST still enforce builder preflight when no builder model is available.
+            const webSid = 's-web-delegated-first-turn'
+            const webUser = userEntry('u-web-1', 'first web prompt', webSid)
+            await expect(
+                service.prepare({
+                    baseUrl: 'http://127.0.0.1:8317',
+                    apiKey: 'sk-test',
+                    modelId: target.id,
+                    models: [target, builder],
+                    reasoningLevel: 'medium',
+                    speed: 'standard',
+                    sessionId: webSid,
+                    isNewSession: true,
+                    getEntries: async () => [webUser],
+                    modelSettings: {
+                        enableAll: false,
+                        models: {
+                            [target.id]: { enabled: false },
+                            [builder.id]: { enabled: false },
+                        },
+                    },
+                    systemPromptEnhancement: {
+                        enabled: true,
+                        alwaysEnhance: true,
+                        multilingualEnabled: false,
+                        allowedLanguages: ['en'],
+                        modelId: builder.id,
+                        appliedModelIds: [target.id],
+                    },
+                }),
+            ).rejects.toMatchObject({ code: 'system_prompt_enhancement_no_model' })
+
+            await service.dispose()
+        })
+
+        it('evictSessionCache(parentSessionId) invalidates an in-flight child SessionGetSystemPrompt read without repopulating cache or starting synthesis', async () => {
+            const bridge = new FakeNativeBridge()
+            const parentSid = 's-evict-race-parent'
+            const target = { ...modelBase, id: 'target-model' }
+            const builder = { ...modelBase, id: 'builder-model' }
+            let synthCalls = 0
+
+            const customClient = {
+                stream(input: any) {
+                    if (input.model.id === builder.id) {
+                        synthCalls += 1
+                    }
+                    return (async function* () {
+                        const final = doneAssistant(input.seed, {
+                            content: [{ type: 'text', text: 'ok' }],
+                            stopReason: 'stop',
+                        })
+                        yield { type: 'done', reason: 'stop', message: final }
+                        return final
+                    })()
+                },
+            }
+
+            // Defer the first SessionGetSystemPrompt call for a child session so we can evict parent mid-read
+            let releaseRead1!: (value: string | null) => void
+            let notifyRead1Started!: () => void
+            const read1Started = new Promise<void>((resolve) => {
+                notifyRead1Started = resolve
+            })
+            let releaseRead2!: (value: string | null) => void
+            let notifyRead2Started!: () => void
+            const read2Started = new Promise<void>((resolve) => {
+                notifyRead2Started = resolve
+            })
+            let childReadCount = 0
+            const origGet = bridge.SessionGetSystemPrompt.bind(bridge)
+            bridge.SessionGetSystemPrompt = async (sid: string) => {
+                if (sid !== parentSid) {
+                    childReadCount += 1
+                    if (childReadCount === 1) {
+                        notifyRead1Started()
+                        return await new Promise<string | null>((resolve) => {
+                            releaseRead1 = resolve
+                        })
+                    }
+                    if (childReadCount === 2) {
+                        notifyRead2Started()
+                        return await new Promise<string | null>((resolve) => {
+                            releaseRead2 = resolve
+                        })
+                    }
+                }
+                return origGet(sid)
+            }
+
+            const service = new CLIProxyAPIAgentService({
+                bridge,
+                createClient: () => customClient as unknown as CPAClient,
+                createTools: async () => [makeTool('read')],
+                loadResources: async () => ({
+                    contextFiles: [],
+                    skills: [],
+                    prompts: [],
+                    diagnostics: [],
+                    systemPrompt: 'RAW',
+                    mutableCoreSystemPrompt: 'Base.',
+                    verbatimContextPrompt: '',
+                }),
+            })
+            await service.prepare({
+                baseUrl: 'http://127.0.0.1:8317',
+                apiKey: 'sk-test',
+                modelId: target.id,
+                models: [target, builder],
+                reasoningLevel: 'medium',
+                speed: 'standard',
+                sessionId: parentSid,
+                systemPromptEnhancement: {
+                    enabled: true,
+                    alwaysEnhance: true,
+                    multilingualEnabled: false,
+                    allowedLanguages: ['en'],
+                    modelId: builder.id,
+                    appliedModelIds: [target.id],
+                },
+            })
+
+            // Case A: read resolves with stale prompt after parent eviction -> must reject & NOT cache stale prompt
+            const spawnA = service.subAgents.spawn('task A', {
+                name: 'RaceA',
+                modelId: target.id,
+                parentSessionId: parentSid,
+            })
+            await read1Started
+            service.evictSessionCache(parentSid)
+            releaseRead1('STALE_CHILD_PROMPT')
+            const resA = await spawnA
+            expect(resA.isError).toBe(true)
+            const childARecord = service.subAgents.list(parentSid).find((a) => a.name === 'RaceA')!
+            expect((service as any).sessionSystemPrompts.has(childARecord.sessionId)).toBe(false)
+
+            // Case B: read resolves with null after parent eviction -> must reject & NOT start synthesis
+            const spawnB = service.subAgents.spawn('task B', {
+                name: 'RaceB',
+                modelId: target.id,
+                parentSessionId: parentSid,
+            })
+            await read2Started
+            service.evictSessionCache(parentSid)
+            releaseRead2(null)
+            const resB = await spawnB
+            expect(resB.isError).toBe(true)
+            expect(synthCalls).toBe(0)
+
+            await service.dispose()
+        })
+
+        it('preserves explicit undefined reasoningEffort during sub-agent synthesis middleware probing when parent uses high reasoning', async () => {
+            const bridge = new FakeNativeBridge()
+            const parentSid = 's-subagent-mw-reasoning'
+            const parentModel = { ...modelBase, id: 'parent-high-model' }
+            const noReasoningChildModel: ModelCatalogEntry = {
+                ...modelBase,
+                id: 'child-no-reasoning-model',
+                reasoningLevels: [],
+            }
+            const builder = { ...modelBase, id: 'builder-model' }
+            const probedEfforts: Array<{ modelId: string; reasoningEffort: string | undefined }> = []
+
+            const extensionRegistry = new ExtensionRegistry()
+            extensionRegistry.registerProtocolMiddleware({
+                id: 'probe-reasoning-mw',
+                order: 10,
+                onRequest: (req) => {
+                    probedEfforts.push({
+                        modelId: req.model.id,
+                        reasoningEffort: req.reasoningEffort,
+                    })
+                    return req
+                },
+            })
+
+            const customClient = {
+                stream(input: any) {
+                    if (input.model.id === builder.id) {
+                        const elaboration =
+                            'Maintain disciplined repository inspection, accurate path references, structured task execution, and strict adherence to declared tool contracts across every step. '.repeat(
+                                6,
+                            )
+                        const builtText = `Unique operational spec for /repo covering exact tool identifier read. ${elaboration}`
+                        return (async function* () {
+                            const final = doneAssistant(input.seed, {
+                                content: [{ type: 'text', text: builtText }],
+                                stopReason: 'stop',
+                            })
+                            yield { type: 'text-delta', contentIndex: 0, delta: builtText }
+                            yield { type: 'text-end', contentIndex: 0, content: builtText }
+                            yield { type: 'done', reason: 'stop', message: final }
+                            return final
+                        })()
+                    }
+                    return (async function* () {
+                        const final = doneAssistant(input.seed, {
+                            content: [{ type: 'text', text: 'child ok' }],
+                            stopReason: 'stop',
+                        })
+                        yield { type: 'done', reason: 'stop', message: final }
+                        return final
+                    })()
+                },
+            }
+
+            bridge.setFile('/repo/.cpa/keep', '')
+            const service = new CLIProxyAPIAgentService({
+                bridge,
+                extensionRegistry,
+                createClient: () => customClient as unknown as CPAClient,
+                createTools: async () => [makeTool('read')],
+                loadResources: async () => ({
+                    contextFiles: [],
+                    skills: [],
+                    prompts: [],
+                    diagnostics: [],
+                    systemPrompt: 'RAW',
+                    mutableCoreSystemPrompt: 'Base instructions for /repo with read.',
+                    verbatimContextPrompt: '',
+                }),
+            })
+
+            await service.prepare({
+                baseUrl: 'http://127.0.0.1:8317',
+                apiKey: 'sk-test',
+                modelId: parentModel.id,
+                models: [parentModel, noReasoningChildModel, builder],
+                reasoningLevel: 'high',
+                speed: 'standard',
+                projectPath: '/repo',
+                sessionId: parentSid,
+                systemPromptEnhancement: {
+                    enabled: true,
+                    alwaysEnhance: true,
+                    multilingualEnabled: false,
+                    allowedLanguages: ['en'],
+                    modelId: builder.id,
+                    appliedModelIds: [noReasoningChildModel.id],
+                },
+            })
+
+            const spawnRes = await service.subAgents.spawn('inspect repo', {
+                name: 'NoReasoningChild',
+                modelId: noReasoningChildModel.id,
+                parentSessionId: parentSid,
+            })
+            expect(spawnRes.isError).toBeFalsy()
+            const childProbes = probedEfforts.filter(
+                (p) => p.modelId === noReasoningChildModel.id,
+            )
+            expect(childProbes.length).toBeGreaterThanOrEqual(1)
+            for (const probe of childProbes) {
+                expect(probe.reasoningEffort).toBeUndefined()
+            }
+
+            await service.dispose()
+        })
+
+        it('preserves baseline UserPromptSubmit deduplication for sub-agent turn 1 when alwaysEnhance is omitted or false', async () => {
+            const runCase = async (alwaysEnhance: boolean | undefined) => {
+                const bridge = new FakeNativeBridge()
+                const parentSid = `s-ups-${String(alwaysEnhance)}`
+                const target = { ...modelBase, id: 'target-model' }
+                const storedEntries = new Map<string, any[]>()
+                let userPromptSubmitCalls = 0
+                const capturedUserTexts: string[] = []
+
+                const extensionRegistry = new ExtensionRegistry()
+                extensionRegistry.registerHook({
+                    id: `ups-hook-${String(alwaysEnhance)}`,
+                    event: 'UserPromptSubmit',
+                    order: 10,
+                    failureMode: 'open',
+                    execute: async () => {
+                        userPromptSubmitCalls += 1
+                        return { continue: true, additionalContext: 'INJECTED_UPS_CONTEXT' }
+                    },
+                })
+
+                const customClient = {
+                    stream(input: any) {
+                        for (const entry of input.entries ?? []) {
+                            if (entry.kind === 'user') {
+                                for (const b of entry.content ?? []) {
+                                    if (b.type === 'text') capturedUserTexts.push(b.text)
+                                }
+                            }
+                        }
+                        return (async function* () {
+                            const final = doneAssistant(input.seed, {
+                                content: [{ type: 'text', text: 'ok' }],
+                                stopReason: 'stop',
+                            })
+                            yield { type: 'done', reason: 'stop', message: final }
+                            return final
+                        })()
+                    },
+                }
+
+                bridge.setFile('/repo/.cpa/keep', '')
+                const service = new CLIProxyAPIAgentService({
+                    bridge,
+                    extensionRegistry,
+                    createClient: () => customClient as unknown as CPAClient,
+                    createTools: async () => [makeTool('read')],
+                })
+                service.subAgents.subscribe({
+                    onStateChange: () => {},
+                    onEvent: () => {},
+                    onUserEntry: (entry) => {
+                        const list = storedEntries.get(entry.sessionId) ?? []
+                        if (!list.some((item) => item.id === entry.id)) {
+                            list.push(entry)
+                            storedEntries.set(entry.sessionId, list)
+                        }
+                    },
+                })
+
+                await service.prepare({
+                    baseUrl: 'http://127.0.0.1:8317',
+                    apiKey: 'sk-test',
+                    modelId: target.id,
+                    models: [target],
+                    reasoningLevel: 'medium',
+                    speed: 'standard',
+                    projectPath: '/repo',
+                    sessionId: parentSid,
+                    getEntries: async (sid) => storedEntries.get(sid) ?? [],
+                    ...(alwaysEnhance !== undefined
+                        ? {
+                              systemPromptEnhancement: {
+                                  enabled: false,
+                                  alwaysEnhance,
+                                  multilingualEnabled: false,
+                                  allowedLanguages: ['en'],
+                                  modelId: '',
+                                  appliedModelIds: [],
+                              },
+                          }
+                        : {}),
+                })
+
+                const res = await service.subAgents.spawn('inspect files', {
+                    name: 'UpsParityWorker',
+                    modelId: target.id,
+                    parentSessionId: parentSid,
+                })
+                await service.dispose()
+                expect(res.isError).toBeFalsy()
+                return { userPromptSubmitCalls, capturedUserTexts }
+            }
+
+            const omitted = await runCase(undefined)
+            expect(omitted.userPromptSubmitCalls).toBe(0)
+            expect(omitted.capturedUserTexts.join('\n')).not.toContain('INJECTED_UPS_CONTEXT')
+
+            const disabled = await runCase(false)
+            expect(disabled.userPromptSubmitCalls).toBe(0)
+            expect(disabled.capturedUserTexts.join('\n')).not.toContain('INJECTED_UPS_CONTEXT')
+        })
+
+        it('passes sub-agent first userEntry into independent enhancement middleware probe so idempotent prompt-dependent middleware passes locked-prompt verification', async () => {
+            const bridge = new FakeNativeBridge()
+            const parentSid = 's-mw-subagent-user-entry'
+            const parentModel = { ...modelBase, id: 'parent-model' }
+            const childModel = { ...modelBase, id: 'child-model' }
+            const builder = { ...modelBase, id: 'builder-model' }
+            const MIDDLEWARE_TAG = '[[MW_TRIGGER_APPLIED]]'
+
+            const extensionRegistry = new ExtensionRegistry()
+            extensionRegistry.registerProtocolMiddleware({
+                id: 'mw-user-prompt-tag',
+                order: 10,
+                onRequest: (req) => {
+                    const hasTrigger = (req.entries ?? []).some(
+                        (e: any) =>
+                            e.kind === 'user' &&
+                            (e.content ?? []).some(
+                                (b: any) => b.type === 'text' && String(b.text).includes('TRIGGER_TAG'),
+                            ),
+                    )
+                    if (hasTrigger && !req.systemPrompt.includes(MIDDLEWARE_TAG)) {
+                        return {
+                            ...req,
+                            systemPrompt: `${req.systemPrompt}\n${MIDDLEWARE_TAG}`,
+                        }
+                    }
+                    return req
+                },
+            })
+
+            const customClient = {
+                stream(input: any) {
+                    if (input.model.id === builder.id) {
+                        const hasTagInSource = String(input.entries?.[0]?.content?.[0]?.text ?? '').includes(
+                            MIDDLEWARE_TAG,
+                        )
+                        const elaboration =
+                            'Maintain disciplined repository inspection, accurate path references, structured task execution, and strict adherence to declared tool contracts across every step. '.repeat(
+                                6,
+                            )
+                        const builtText = `Unique operational spec for /repo covering exact tool identifier read. ${elaboration}${hasTagInSource ? `\n${MIDDLEWARE_TAG}` : ''}`
+                        return (async function* () {
+                            const final = doneAssistant(input.seed, {
+                                content: [{ type: 'text', text: builtText }],
+                                stopReason: 'stop',
+                            })
+                            yield { type: 'text-delta', contentIndex: 0, delta: builtText }
+                            yield { type: 'text-end', contentIndex: 0, content: builtText }
+                            yield { type: 'done', reason: 'stop', message: final }
+                            return final
+                        })()
+                    }
+                    return (async function* () {
+                        const final = doneAssistant(input.seed, {
+                            content: [{ type: 'text', text: 'child mw ok' }],
+                            stopReason: 'stop',
+                        })
+                        yield { type: 'done', reason: 'stop', message: final }
+                        return final
+                    })()
+                },
+            }
+
+            bridge.setFile('/repo/.cpa/keep', '')
+            const service = new CLIProxyAPIAgentService({
+                bridge,
+                extensionRegistry,
+                createClient: () => customClient as unknown as CPAClient,
+                createTools: async () => [makeTool('read')],
+                loadResources: async () => ({
+                    contextFiles: [],
+                    skills: [],
+                    prompts: [],
+                    diagnostics: [],
+                    systemPrompt: 'RAW',
+                    mutableCoreSystemPrompt: 'Base instructions for /repo with read.',
+                    verbatimContextPrompt: '',
+                }),
+            })
+
+            await service.prepare({
+                baseUrl: 'http://127.0.0.1:8317',
+                apiKey: 'sk-test',
+                modelId: parentModel.id,
+                models: [parentModel, childModel, builder],
+                reasoningLevel: 'medium',
+                speed: 'standard',
+                projectPath: '/repo',
+                sessionId: parentSid,
+                systemPromptEnhancement: {
+                    enabled: true,
+                    alwaysEnhance: true,
+                    multilingualEnabled: false,
+                    allowedLanguages: ['en'],
+                    modelId: builder.id,
+                    appliedModelIds: [childModel.id],
+                },
+            })
+
+            const spawnRes = await service.subAgents.spawn('Please execute TRIGGER_TAG workflow', {
+                name: 'MwChild',
+                modelId: childModel.id,
+                parentSessionId: parentSid,
+            })
+            expect(spawnRes.isError).toBeFalsy()
+            expect(spawnRes.content[0]?.text).toContain('child mw ok')
+
+            await service.dispose()
+        })
+
+        it('does not leak aborted queued send_message follow-up into protocol client messages on same-toolCallId replay', async () => {
+            const bridge = new FakeNativeBridge()
+            const parentSid = 's-queued-replay-e2e'
+            const targetModel = { ...modelBase, id: 'target-model' }
+            const storedEntries = new Map<string, any[]>()
+
+            let notifyAInModel!: () => void
+            const aInModel = new Promise<void>((resolve) => {
+                notifyAInModel = resolve
+            })
+            let releaseA!: () => void
+            const holdA = new Promise<void>((resolve) => {
+                releaseA = resolve
+            })
+
+            const protocolUserMessagesBySession = new Map<string, string[][]>()
+            const customClient = {
+                stream(input: any) {
+                    const userTexts = (input.entries ?? [])
+                        .filter((e: any) => e.kind === 'user')
+                        .map((e: any) =>
+                            (e.content ?? [])
+                                .filter((b: any) => b.type === 'text')
+                                .map((b: any) => String(b.text))
+                                .join(''),
+                        )
+                    const sid = String(input.seed?.sessionId ?? input.sessionId ?? '')
+                    const list = protocolUserMessagesBySession.get(sid) ?? []
+                    list.push(userTexts)
+                    protocolUserMessagesBySession.set(sid, list)
+
+                    const isTaskA = userTexts.some((t: string) => t.includes('task A'))
+                    return (async function* () {
+                        if (isTaskA) {
+                            notifyAInModel()
+                            await holdA
+                        }
+                        const final = doneAssistant(input.seed, {
+                            content: [{ type: 'text', text: `reply:${userTexts[userTexts.length - 1] ?? ''}` }],
+                            stopReason: 'stop',
+                        })
+                        yield { type: 'done', reason: 'stop', message: final }
+                        return final
+                    })()
+                },
+            }
+
+            bridge.setFile('/repo/.cpa/keep', '')
+            const service = new CLIProxyAPIAgentService({
+                bridge,
+                createClient: () => customClient as unknown as CPAClient,
+                createTools: async () => [makeTool('read')],
+            })
+            service.subAgents.subscribe({
+                onStateChange: () => {},
+                onEvent: () => {},
+                onUserEntry: (entry) => {
+                    const list = storedEntries.get(entry.sessionId) ?? []
+                    if (!list.some((item) => item.id === entry.id)) {
+                        list.push(entry)
+                        storedEntries.set(entry.sessionId, list)
+                    }
+                },
+            })
+
+            await service.prepare({
+                baseUrl: 'http://127.0.0.1:8317',
+                apiKey: 'sk-test',
+                modelId: targetModel.id,
+                models: [targetModel],
+                reasoningLevel: 'medium',
+                speed: 'standard',
+                projectPath: '/repo',
+                sessionId: parentSid,
+                getEntries: async (sid: string) => storedEntries.get(sid) ?? [],
+                subagentsSettings: { enabled: true, concurrency: 1, maxPerSession: 1, maxDepth: 1 },
+            })
+
+            // 1. Occupy the single concurrency slot with A
+            const spawnA = service.subAgents.spawn('task A', {
+                name: 'SlotHolderA',
+                modelId: targetModel.id,
+                parentSessionId: parentSid,
+            })
+            await aInModel
+
+            // 2. Spawn B while slot is full -> queued
+            const spawnB = service.subAgents.spawn('original task B', {
+                name: 'QueuedWorkerB',
+                modelId: targetModel.id,
+                parentSessionId: parentSid,
+                toolCallId: 'tc-e2e-queued-B',
+            })
+            const bRecord = service.subAgents.resolveAgent('QueuedWorkerB')!
+            expect(bRecord.status).toBe('queued')
+
+            // 3. Send a follow-up to queued B, then stop B
+            await service.subAgents.sendMessage(bRecord.id, 'do something else instead')
+            service.subAgents.stop(bRecord.id)
+            const stoppedB = await spawnB
+            expect(stoppedB.isError).toBe(true)
+
+            // 4. Release slot A and replay B with the same toolCallId
+            releaseA()
+            await spawnA
+
+            const replayedB = await service.subAgents.spawn('original task B', {
+                name: 'QueuedWorkerB',
+                modelId: targetModel.id,
+                parentSessionId: parentSid,
+                toolCallId: 'tc-e2e-queued-B',
+            })
+            expect(replayedB.isError).toBeFalsy()
+
+            const bModelCalls = protocolUserMessagesBySession.get(bRecord.sessionId) ?? []
+            expect(bModelCalls).toHaveLength(1)
+            expect(bModelCalls[0]).toEqual(['original task B'])
+
+            await service.dispose()
+        })
+
+        it('does not leak aborted send_message follow-up sent during initial getEntries hydration into protocol client messages on replay', async () => {
+            const bridge = new FakeNativeBridge()
+            const parentSid = 's-hydrating-replay-e2e'
+            const targetModel = { ...modelBase, id: 'target-model' }
+            const storedEntries = new Map<string, any[]>()
+
+            let notifyFirstGetEntriesEntered!: () => void
+            const firstGetEntriesEntered = new Promise<void>((resolve) => {
+                notifyFirstGetEntriesEntered = resolve
+            })
+            let releaseFirstGetEntries!: () => void
+            const holdFirstGetEntries = new Promise<void>((resolve) => {
+                releaseFirstGetEntries = resolve
+            })
+            let bGetEntriesCount = 0
+
+            const protocolUserMessagesBySession = new Map<string, string[][]>()
+            const customClient = {
+                stream(input: any) {
+                    const sid = String(input.seed?.sessionId ?? input.sessionId ?? '')
+                    const userTexts = (input.entries ?? [])
+                        .filter((e: any) => e.kind === 'user')
+                        .map((e: any) =>
+                            (e.content ?? [])
+                                .filter((b: any) => b.type === 'text')
+                                .map((b: any) => String(b.text))
+                                .join(''),
+                        )
+                    const list = protocolUserMessagesBySession.get(sid) ?? []
+                    list.push(userTexts)
+                    protocolUserMessagesBySession.set(sid, list)
+
+                    return (async function* () {
+                        const final = doneAssistant(input.seed, {
+                            content: [{ type: 'text', text: `reply:${userTexts[userTexts.length - 1] ?? ''}` }],
+                            stopReason: 'stop',
+                        })
+                        yield { type: 'done', reason: 'stop', message: final }
+                        return final
+                    })()
+                },
+            }
+
+            bridge.setFile('/repo/.cpa/keep', '')
+            const service = new CLIProxyAPIAgentService({
+                bridge,
+                createClient: () => customClient as unknown as CPAClient,
+                createTools: async () => [makeTool('read')],
+            })
+            service.subAgents.subscribe({
+                onStateChange: () => {},
+                onEvent: () => {},
+                onUserEntry: (entry) => {
+                    const list = storedEntries.get(entry.sessionId) ?? []
+                    if (!list.some((item) => item.id === entry.id)) {
+                        list.push(entry)
+                        storedEntries.set(entry.sessionId, list)
+                    }
+                },
+            })
+
+            await service.prepare({
+                baseUrl: 'http://127.0.0.1:8317',
+                apiKey: 'sk-test',
+                modelId: targetModel.id,
+                models: [targetModel],
+                reasoningLevel: 'medium',
+                speed: 'standard',
+                projectPath: '/repo',
+                sessionId: parentSid,
+                getEntries: async (sid: string) => {
+                    bGetEntriesCount += 1
+                    if (bGetEntriesCount === 1) {
+                        notifyFirstGetEntriesEntered()
+                        await holdFirstGetEntries
+                    }
+                    return storedEntries.get(sid) ?? []
+                },
+                subagentsSettings: { enabled: true, concurrency: 2, maxPerSession: 2, maxDepth: 1 },
+            })
+
+            // 1. Spawn B (acquires slot immediately) and pause inside its initial getEntries() hydration
+            const spawnB = service.subAgents.spawn('original task B', {
+                name: 'HydratingWorkerB',
+                modelId: targetModel.id,
+                parentSessionId: parentSid,
+                toolCallId: 'tc-e2e-hydrating-B',
+            })
+            await firstGetEntriesEntered
+            const bRecord = service.subAgents.resolveAgent('HydratingWorkerB')!
+
+            // 2. Send a follow-up while initial getEntries() is in flight, then stop B
+            await service.subAgents.sendMessage(bRecord.id, 'aborted follow-up during getEntries')
+            service.subAgents.stop(bRecord.id)
+
+            // 3. Release getEntries() and wait for aborted spawn to finish
+            releaseFirstGetEntries()
+            const stoppedB = await spawnB
+            expect(stoppedB.isError).toBe(true)
+
+            // 4. Replay B with the same toolCallId — protocol client must ONLY receive ['original task B']
+            const replayedB = await service.subAgents.spawn('original task B', {
+                name: 'HydratingWorkerB',
+                modelId: targetModel.id,
+                parentSessionId: parentSid,
+                toolCallId: 'tc-e2e-hydrating-B',
+            })
+            expect(replayedB.isError).toBeFalsy()
+
+            const bModelCalls = protocolUserMessagesBySession.get(bRecord.sessionId) ?? []
+            expect(bModelCalls).toHaveLength(1)
+            expect(bModelCalls[0]).toEqual(['original task B'])
+
+            await service.dispose()
+        })
     })
 })
