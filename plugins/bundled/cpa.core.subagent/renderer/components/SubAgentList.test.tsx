@@ -290,7 +290,7 @@ describe('SubAgentList elapsed status', () => {
     expect(onSelect).toHaveBeenCalledTimes(2)
   })
 
-  it('renders slow-step and consecutive-tool-error anomaly badges when detected', () => {
+  it('does not render anomaly badges in compact list rows even when anomalies exist', () => {
     const now = 500_000
     mockServices.chatMessages.getEntries = () => [
       {
@@ -351,94 +351,8 @@ describe('SubAgentList elapsed status', () => {
       </HostServicesProvider>,
     )
 
-    expect(screen.getByTestId('subagent-anomaly-badges')).toBeInTheDocument()
-    const slowBadge = screen.getByTestId('subagent-anomaly-slow-step')
-    expect(slowBadge).toHaveTextContent('3m 15s')
-    expect(slowBadge).toHaveAttribute('title', 'Slow step detected (3m 15s)')
-
-    const errBadge = screen.getByTestId('subagent-anomaly-tool-errors')
-    expect(errBadge).toHaveTextContent('3 err')
-    expect(errBadge).toHaveAttribute('title', '3 consecutive tool errors')
-  })
-
-  it('shows live slow-step badge once a running step crosses 3 minutes', () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
-    const startedAt = Date.now()
-
-    mockServices.chatMessages.getEntries = () => [
-      {
-        id: 'a-live',
-        sessionId: 'ag-1',
-        createdAt: startedAt,
-        kind: 'assistant',
-        content: [{ type: 'text', text: 'working...' }],
-        status: 'streaming',
-        stopReason: 'pending',
-      },
-    ]
-
-    render(
-      <HostServicesProvider services={mockServices}>
-        <SubAgentList
-          agents={[agent({ status: 'running', createdAt: startedAt, updatedAt: startedAt })]}
-          onSelect={() => undefined}
-        />
-      </HostServicesProvider>,
-    )
-
+    expect(screen.queryByTestId('subagent-anomaly-badges')).not.toBeInTheDocument()
     expect(screen.queryByTestId('subagent-anomaly-slow-step')).not.toBeInTheDocument()
-
-    act(() => {
-      vi.advanceTimersByTime(181_000)
-    })
-
-    const liveBadge = screen.getByTestId('subagent-anomaly-slow-step')
-    expect(liveBadge).toHaveAttribute('data-live', 'true')
-    expect(liveBadge).toHaveTextContent('3m 1s')
-    expect(liveBadge).toHaveAttribute('title', 'Slow step in progress (3m 1s)')
-  })
-
-  it('displays the current live slow step duration instead of a larger historical slow step in the live badge', () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-01-01T00:15:00Z'))
-    const now = Date.now()
-
-    mockServices.chatMessages.getEntries = () => [
-      {
-        id: 'a-hist-10m',
-        sessionId: 'ag-1',
-        createdAt: now - 900_000,
-        completedAt: now - 300_000, // 10m historical slow step
-        kind: 'assistant',
-        content: [{ type: 'text', text: 'Prior slow step' }],
-        status: 'done',
-        stopReason: 'stop',
-      },
-      {
-        id: 'a-live-3m30s',
-        sessionId: 'ag-1',
-        createdAt: now - 210_000, // 3m 30s live slow step
-        kind: 'assistant',
-        content: [{ type: 'text', text: 'Current step...' }],
-        status: 'streaming',
-        stopReason: 'pending',
-      },
-    ]
-
-    render(
-      <HostServicesProvider services={mockServices}>
-        <SubAgentList
-          agents={[agent({ status: 'running', createdAt: now - 900_000, updatedAt: now })]}
-          onSelect={() => undefined}
-        />
-      </HostServicesProvider>,
-    )
-
-    const liveBadge = screen.getByTestId('subagent-anomaly-slow-step')
-    expect(liveBadge).toHaveAttribute('data-live', 'true')
-    expect(liveBadge).toHaveTextContent('3m 30s')
-    expect(liveBadge).not.toHaveTextContent('10m')
-    expect(liveBadge).toHaveAttribute('title', 'Slow step in progress (3m 30s)')
+    expect(screen.queryByTestId('subagent-anomaly-tool-errors')).not.toBeInTheDocument()
   })
 })

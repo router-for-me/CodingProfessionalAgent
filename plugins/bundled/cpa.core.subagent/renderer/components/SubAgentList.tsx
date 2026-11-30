@@ -2,7 +2,6 @@ import { useEffect } from 'react'
 import { useTranslation, useHostServices, cn } from '@cpa/plugin-ui'
 import type { SubAgentRecord } from '@cpa/plugin-api'
 import { useElapsedMs, formatElapsed } from '../utils/elapsed.js'
-import { SubAgentAnomalyBadges } from './SubAgentAnomalyBadges.js'
 import { SubAgentAvatar } from './SubAgentAvatar.js'
 import { SubAgentMetaText } from './SubAgentMetaText.js'
 import { ContextUsageRing } from './ContextUsageRingAdapter.js'
@@ -55,7 +54,6 @@ export function SubAgentList({
           <span className="min-w-0 flex-1 truncate text-[13px] text-[var(--text-primary)]">
             {agent.name}
           </span>
-          <SubAgentAnomalyBadges agent={agent} />
           <ContextUsageRing agent={agent} size={14} />
           <SubAgentMetaText agent={agent} className="max-w-[42%] shrink" />
           <SubAgentStatusLabel agent={agent} />
