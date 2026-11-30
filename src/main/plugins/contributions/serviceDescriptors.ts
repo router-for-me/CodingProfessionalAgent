@@ -128,7 +128,7 @@ export function createPlatformServiceDescriptors(
             dependencies: [],
             create: () => new WebSocketService(emitEvent),
             dispose: (service: WebSocketService) => {
-                service.disposeAll()
+                service.dispose()
             },
         },
         {

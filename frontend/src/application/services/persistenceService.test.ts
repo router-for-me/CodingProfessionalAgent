@@ -164,6 +164,66 @@ describe('persist pure helpers', () => {
     })
   })
 
+  it('preserves finite non-negative durationMs on toolResult entries and drops invalid values', () => {
+    const entries = [
+      {
+        id: 'tr-positive',
+        sessionId: 's1',
+        kind: 'toolResult',
+        version: 1,
+        createdAt: 100,
+        toolCallId: 'call_1',
+        toolName: 'bash',
+        content: [{ type: 'text', text: 'ok' }],
+        isError: false,
+        durationMs: 12_345,
+      },
+      {
+        id: 'tr-zero',
+        sessionId: 's1',
+        kind: 'toolResult',
+        version: 1,
+        createdAt: 101,
+        toolCallId: 'call_2',
+        toolName: 'read',
+        content: [{ type: 'text', text: 'ok' }],
+        isError: false,
+        durationMs: 0,
+      },
+      {
+        id: 'tr-negative',
+        sessionId: 's1',
+        kind: 'toolResult',
+        version: 1,
+        createdAt: 102,
+        toolCallId: 'call_3',
+        toolName: 'bash',
+        content: [{ type: 'text', text: 'err' }],
+        isError: true,
+        durationMs: -50,
+      },
+      {
+        id: 'tr-nan',
+        sessionId: 's1',
+        kind: 'toolResult',
+        version: 1,
+        createdAt: 103,
+        toolCallId: 'call_4',
+        toolName: 'bash',
+        content: [{ type: 'text', text: 'err' }],
+        isError: true,
+        durationMs: Number.NaN,
+      },
+    ] as unknown as ConversationEntry[]
+
+    const sanitized = sanitizeConversationEntries({ s1: entries }).s1
+    expect(sanitized).toHaveLength(4)
+    expect((sanitized[0] as any).durationMs).toBe(12_345)
+    expect((sanitized[1] as any).durationMs).toBe(0)
+    expect('durationMs' in sanitized[2]!).toBe(false)
+    expect('durationMs' in sanitized[3]!).toBe(false)
+  })
+
   it('sanitizes per-turn reasoning effort on user and assistant entries', () => {
     const entries = [
       { id: 'u1', sessionId: 's1', createdAt: 1, kind: 'user', content: [], reasoningEffort: 'off' },

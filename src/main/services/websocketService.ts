@@ -1,196 +1,332 @@
+import * as electron from 'electron'
 import { WebSocket } from 'ws'
-import type { NativeEvent, WebSocketOpenRequest } from '../../shared/types.js'
+import type { WebSocketOpenRequest } from '../../shared/types.js'
 import type { EventEmitter } from './processService.js'
 import { getUserAgent } from '../utils/version.js'
 
+export const DEFAULT_RESUME_PING_TIMEOUT_MS = 5_000
+export const RESUME_STALLED_ERROR = 'websocket error: connection stalled after system resume'
+
+export interface PowerMonitorLike {
+    on(event: 'resume', listener: () => void): void
+    removeListener?(event: 'resume', listener: () => void): void
+    off?(event: 'resume', listener: () => void): void
+}
+
+export interface WebSocketServiceOptions {
+    powerMonitor?: PowerMonitorLike | null
+    resumePingTimeoutMs?: number
+}
+
 interface WebSocketOperation {
-  operationId: string
-  sequence: number
-  ws: WebSocket
-  terminated: boolean
-  connectTimer?: NodeJS.Timeout
+    operationId: string
+    sequence: number
+    ws: WebSocket
+    terminated: boolean
+    connectTimer?: NodeJS.Timeout
+    resumeProbeTimer?: NodeJS.Timeout
+}
+
+function resolveDefaultPowerMonitor(): PowerMonitorLike | undefined {
+    try {
+        const pm = Reflect.get(electron, 'powerMonitor')
+        if (pm && typeof pm.on === 'function') {
+            return pm as PowerMonitorLike
+        }
+    } catch {
+        // Fallback when Electron or powerMonitor is unavailable
+    }
+    return undefined
 }
 
 export class WebSocketService {
-  private readonly operations = new Map<string, WebSocketOperation>()
-
-  constructor(private readonly emitEvent: EventEmitter) {}
-
-  async openWebSocket(req: WebSocketOpenRequest): Promise<void> {
-    const { operationId, url, headers, connectTimeoutMs } = req
-    if (!url) {
-      throw new Error('websocket url is required')
+    private readonly operations = new Map<string, WebSocketOperation>()
+    private readonly powerMonitor: PowerMonitorLike | undefined
+    private readonly resumePingTimeoutMs: number
+    private resumeListenerAttached = false
+    private readonly onSystemResume = (): void => {
+        this.probeActiveOperationsAfterResume()
     }
 
-    if (this.operations.has(operationId)) {
-      throw new Error(`operation ${operationId} already exists`)
+    constructor(
+        private readonly emitEvent: EventEmitter,
+        options?: WebSocketServiceOptions,
+    ) {
+        this.resumePingTimeoutMs = Math.max(
+            0,
+            options?.resumePingTimeoutMs ?? DEFAULT_RESUME_PING_TIMEOUT_MS,
+        )
+        this.powerMonitor =
+            options && 'powerMonitor' in options
+                ? (options.powerMonitor ?? undefined)
+                : resolveDefaultPowerMonitor()
+
+        if (this.powerMonitor) {
+            try {
+                this.powerMonitor.on('resume', this.onSystemResume)
+                this.resumeListenerAttached = true
+            } catch {
+                // Gracefully no-op if powerMonitor cannot accept listeners in this runtime
+            }
+        }
     }
 
-    const ws = new WebSocket(url, {
-      headers: {
-        'User-Agent': getUserAgent(),
-        ...(headers || {}),
-      },
-    })
-
-    const op: WebSocketOperation = {
-      operationId,
-      sequence: 1,
-      ws,
-      terminated: false,
+    private clearResumeProbeTimer(op: WebSocketOperation): void {
+        if (op.resumeProbeTimer) {
+            clearTimeout(op.resumeProbeTimer)
+            op.resumeProbeTimer = undefined
+        }
     }
-    this.operations.set(operationId, op)
 
-    if (connectTimeoutMs > 0) {
-      op.connectTimer = setTimeout(() => {
-        if (!op.terminated && ws.readyState === WebSocket.CONNECTING) {
-          op.terminated = true
-          try {
-            ws.terminate()
-          } catch {
-            // Ignore
-          }
-          const seq = op.sequence++
-          this.emitEvent({
+    private clearOperationTimers(op: WebSocketOperation): void {
+        if (op.connectTimer) {
+            clearTimeout(op.connectTimer)
+            op.connectTimer = undefined
+        }
+        this.clearResumeProbeTimer(op)
+    }
+
+    private failStalledAfterResume(operationId: string, op: WebSocketOperation): void {
+        if (op.terminated) return
+        op.terminated = true
+        this.clearOperationTimers(op)
+
+        try {
+            op.ws.terminate()
+        } catch {
+            // Ignore errors when terminating an already broken socket
+        }
+
+        const seq = op.sequence++
+        this.emitEvent({
             operationId,
             sequence: seq,
             kind: 'error',
-            error: `websocket dial: connect timeout after ${connectTimeoutMs}ms`,
-          })
-          this.operations.delete(operationId)
-        }
-      }, connectTimeoutMs)
-    }
-
-    ws.on('open', () => {
-      if (op.connectTimer) {
-        clearTimeout(op.connectTimer)
-        op.connectTimer = undefined
-      }
-      if (op.terminated) return
-      const seq = op.sequence++
-      this.emitEvent({
-        operationId,
-        sequence: seq,
-        kind: 'websocket-open',
-      })
-    })
-
-    ws.on('message', (data: WebSocket.RawData, isBinary: boolean) => {
-      if (op.terminated) return
-      const seq = op.sequence++
-      if (isBinary) {
-        const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer)
-        this.emitEvent({
-          operationId,
-          sequence: seq,
-          kind: 'websocket-binary',
-          data: buffer.toString('base64'),
-          encoding: 'base64',
+            error: RESUME_STALLED_ERROR,
         })
-      } else {
-        const text = data.toString('utf8')
-        this.emitEvent({
-          operationId,
-          sequence: seq,
-          kind: 'websocket-text',
-          data: text,
-          encoding: 'utf8',
-        })
-      }
-    })
-
-    ws.on('error', (err: Error) => {
-      if (op.connectTimer) {
-        clearTimeout(op.connectTimer)
-        op.connectTimer = undefined
-      }
-      if (op.terminated) return
-      op.terminated = true
-      const seq = op.sequence++
-      this.emitEvent({
-        operationId,
-        sequence: seq,
-        kind: 'error',
-        error: `websocket error: ${err.message}`,
-      })
-      this.operations.delete(operationId)
-    })
-
-    ws.on('close', (code: number, reason: Buffer) => {
-      if (op.connectTimer) {
-        clearTimeout(op.connectTimer)
-        op.connectTimer = undefined
-      }
-      if (op.terminated) return
-      op.terminated = true
-      const seq = op.sequence++
-      this.emitEvent({
-        operationId,
-        sequence: seq,
-        kind: 'done',
-        closeCode: code,
-        reason: reason.toString('utf8'),
-      })
-      this.operations.delete(operationId)
-    })
-  }
-
-  async sendWebSocket(operationId: string, payload: string): Promise<void> {
-    const op = this.operations.get(operationId)
-    if (!op || op.terminated || op.ws.readyState !== WebSocket.OPEN) {
-      throw new Error(`websocket operation ${operationId} is not connected`)
+        this.operations.delete(operationId)
     }
 
-    return new Promise<void>((resolve, reject) => {
-      op.ws.send(payload, (err) => {
-        if (err) {
-          reject(err)
-        } else {
-          resolve()
+    private probeActiveOperationsAfterResume(): void {
+        for (const [operationId, op] of [...this.operations.entries()]) {
+            if (op.terminated) continue
+
+            if (op.ws.readyState === WebSocket.CONNECTING) {
+                // Connecting sockets are already bounded by connectTimer
+                continue
+            }
+
+            if (op.ws.readyState !== WebSocket.OPEN) {
+                this.failStalledAfterResume(operationId, op)
+                continue
+            }
+
+            this.clearResumeProbeTimer(op)
+            op.resumeProbeTimer = setTimeout(() => {
+                op.resumeProbeTimer = undefined
+                if (op.terminated) return
+                this.failStalledAfterResume(operationId, op)
+            }, this.resumePingTimeoutMs)
+
+            try {
+                op.ws.ping(undefined, undefined, (err) => {
+                    if (err && !op.terminated) {
+                        this.failStalledAfterResume(operationId, op)
+                    }
+                })
+            } catch {
+                this.failStalledAfterResume(operationId, op)
+            }
         }
-      })
-    })
-  }
-
-  cancelOperation(operationId: string): void {
-    const op = this.operations.get(operationId)
-    if (!op || op.terminated) return
-    op.terminated = true
-    if (op.connectTimer) {
-      clearTimeout(op.connectTimer)
-      op.connectTimer = undefined
     }
 
-    try {
-      op.ws.terminate()
-    } catch {
-      // Ignore
+    async openWebSocket(req: WebSocketOpenRequest): Promise<void> {
+        const { operationId, url, headers, connectTimeoutMs } = req
+        if (!url) {
+            throw new Error('websocket url is required')
+        }
+
+        if (this.operations.has(operationId)) {
+            throw new Error(`operation ${operationId} already exists`)
+        }
+
+        const ws = new WebSocket(url, {
+            headers: {
+                'User-Agent': getUserAgent(),
+                ...(headers || {}),
+            },
+        })
+
+        const op: WebSocketOperation = {
+            operationId,
+            sequence: 1,
+            ws,
+            terminated: false,
+        }
+        this.operations.set(operationId, op)
+
+        if (connectTimeoutMs > 0) {
+            op.connectTimer = setTimeout(() => {
+                if (!op.terminated && ws.readyState === WebSocket.CONNECTING) {
+                    op.terminated = true
+                    this.clearOperationTimers(op)
+                    try {
+                        ws.terminate()
+                    } catch {
+                        // Ignore
+                    }
+                    const seq = op.sequence++
+                    this.emitEvent({
+                        operationId,
+                        sequence: seq,
+                        kind: 'error',
+                        error: `websocket dial: connect timeout after ${connectTimeoutMs}ms`,
+                    })
+                    this.operations.delete(operationId)
+                }
+            }, connectTimeoutMs)
+        }
+
+        ws.on('open', () => {
+            if (op.connectTimer) {
+                clearTimeout(op.connectTimer)
+                op.connectTimer = undefined
+            }
+            if (op.terminated) return
+            const seq = op.sequence++
+            this.emitEvent({
+                operationId,
+                sequence: seq,
+                kind: 'websocket-open',
+            })
+        })
+
+        ws.on('pong', () => {
+            if (op.terminated) return
+            this.clearResumeProbeTimer(op)
+        })
+
+        ws.on('message', (data: WebSocket.RawData, isBinary: boolean) => {
+            if (op.terminated) return
+            this.clearResumeProbeTimer(op)
+            const seq = op.sequence++
+            if (isBinary) {
+                const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer)
+                this.emitEvent({
+                    operationId,
+                    sequence: seq,
+                    kind: 'websocket-binary',
+                    data: buffer.toString('base64'),
+                    encoding: 'base64',
+                })
+            } else {
+                const text = data.toString('utf8')
+                this.emitEvent({
+                    operationId,
+                    sequence: seq,
+                    kind: 'websocket-text',
+                    data: text,
+                    encoding: 'utf8',
+                })
+            }
+        })
+
+        ws.on('error', (err: Error) => {
+            this.clearOperationTimers(op)
+            if (op.terminated) return
+            op.terminated = true
+            const seq = op.sequence++
+            this.emitEvent({
+                operationId,
+                sequence: seq,
+                kind: 'error',
+                error: `websocket error: ${err.message}`,
+            })
+            this.operations.delete(operationId)
+        })
+
+        ws.on('close', (code: number, reason: Buffer) => {
+            this.clearOperationTimers(op)
+            if (op.terminated) return
+            op.terminated = true
+            const seq = op.sequence++
+            this.emitEvent({
+                operationId,
+                sequence: seq,
+                kind: 'done',
+                closeCode: code,
+                reason: reason.toString('utf8'),
+            })
+            this.operations.delete(operationId)
+        })
     }
 
-    const seq = op.sequence++
-    this.emitEvent({
-      operationId,
-      sequence: seq,
-      kind: 'cancelled',
-    })
-    this.operations.delete(operationId)
-  }
+    async sendWebSocket(operationId: string, payload: string): Promise<void> {
+        const op = this.operations.get(operationId)
+        if (!op || op.terminated || op.ws.readyState !== WebSocket.OPEN) {
+            throw new Error(`websocket operation ${operationId} is not connected`)
+        }
 
-  disposeAll(): void {
-    for (const [id, op] of this.operations) {
-      if (!op.terminated) {
+        return new Promise<void>((resolve, reject) => {
+            op.ws.send(payload, (err) => {
+                if (err) {
+                    reject(err)
+                } else {
+                    resolve()
+                }
+            })
+        })
+    }
+
+    cancelOperation(operationId: string): void {
+        const op = this.operations.get(operationId)
+        if (!op || op.terminated) return
         op.terminated = true
-        if (op.connectTimer) {
-          clearTimeout(op.connectTimer)
-        }
+        this.clearOperationTimers(op)
+
         try {
-          op.ws.terminate()
+            op.ws.terminate()
         } catch {
-          // Ignore
+            // Ignore
         }
-      }
+
+        const seq = op.sequence++
+        this.emitEvent({
+            operationId,
+            sequence: seq,
+            kind: 'cancelled',
+        })
+        this.operations.delete(operationId)
     }
-    this.operations.clear()
-  }
+
+    disposeAll(): void {
+        for (const [, op] of this.operations) {
+            this.clearOperationTimers(op)
+            if (!op.terminated) {
+                op.terminated = true
+                try {
+                    op.ws.terminate()
+                } catch {
+                    // Ignore
+                }
+            }
+        }
+        this.operations.clear()
+    }
+
+    dispose(): void {
+        if (this.powerMonitor && this.resumeListenerAttached) {
+            this.resumeListenerAttached = false
+            try {
+                if (typeof this.powerMonitor.removeListener === 'function') {
+                    this.powerMonitor.removeListener('resume', this.onSystemResume)
+                } else if (typeof this.powerMonitor.off === 'function') {
+                    this.powerMonitor.off('resume', this.onSystemResume)
+                }
+            } catch {
+                // Ignore listener cleanup errors during shutdown
+            }
+        }
+        this.disposeAll()
+    }
 }

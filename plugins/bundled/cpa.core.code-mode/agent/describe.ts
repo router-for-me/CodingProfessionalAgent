@@ -183,6 +183,7 @@ function buildExecRules(
         DIRECT_TOOL_GUIDANCE,
         batchingRule,
         'Start independent calls together with Promise.all. If a later call needs an earlier result, await them in order inside that same exec.',
+        'When batching independent calls that may fail individually (for example, bash running rg which exits 1 on no matches, or probing optional file paths with read that may throw ENOENT), use Promise.allSettled or per-call .catch(...) so one failure does not discard the rest of the batch.',
         'Start another exec only after you must read the combined result and decide the next step yourself.',
         'Example: const [a, b] = await Promise.all([tools.tool_a({ path: "a" }), tools.tool_b({ path: "b" })]); text({ a, b });',
         'Use text(value) or image(value) for output; the return value and raw nested tool output are not shown automatically.',

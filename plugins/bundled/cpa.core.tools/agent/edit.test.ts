@@ -113,9 +113,40 @@ describe('edit tool validate', () => {
 
         const items = arrayAlt.items as Record<string, unknown>
         expect(items.additionalProperties).toBe(false)
-        expect(items.required).toEqual(expect.arrayContaining(['oldText', 'newText']))
+        expect(items.required).toEqual(['oldText', 'newText'])
         const itemProps = items.properties as Record<string, Record<string, unknown>>
         expect(itemProps.oldText.minLength).toBe(1)
+        expect(itemProps.lineHint).toMatchObject({ type: 'integer', minimum: 1 })
+        expect(tool.description).toContain('lineHint')
+    })
+
+    it('accepts optional positive integer lineHint and rejects invalid lineHint values', () => {
+        const input = {
+            path: 'a.txt',
+            edits: [{ oldText: 'a', newText: 'b', lineHint: 12 }],
+        }
+        const snapshot = structuredClone(input)
+        expect(validateEditArgs(input)).toEqual(input)
+        expect(input).toEqual(snapshot)
+
+        expect(
+            validateEditArgs({
+                path: 'a.txt',
+                edits: JSON.stringify([{ oldText: 'a', newText: 'b', lineHint: 5 }]),
+            }),
+        ).toEqual({
+            path: 'a.txt',
+            edits: [{ oldText: 'a', newText: 'b', lineHint: 5 }],
+        })
+
+        for (const badHint of [0, -2, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '5', null]) {
+            expect(() =>
+                validateEditArgs({
+                    path: 'a.txt',
+                    edits: [{ oldText: 'a', newText: 'b', lineHint: badHint }],
+                }),
+            ).toThrow(/edits\[0\]\.lineHint must be a positive integer/)
+        }
     })
 
     it('rejects empty oldText at validation time (schema minLength 1)', () => {
@@ -351,6 +382,33 @@ describe('edit tool execute', () => {
         const result = await tool.execute('e13', args, toolContext())
         expect(textOf(result)).toBe('Successfully replaced 1 block(s) in json.txt.')
         expect(decode(await bridge.readFile('/repo/json.txt'))).toBe('new')
+    })
+
+    it('uses lineHint to disambiguate repeated text during execute and preserves CRLF', async () => {
+        const bridge = new FakeNativeBridge()
+        bridge.setFile(
+            '/repo/dup.ts',
+            'function a() {\r\n    return x\r\n}\r\nfunction b() {\r\n    return x\r\n}\r\n',
+        )
+        const tool = createEditTool('/repo', bridge)
+
+        await expect(
+            tool.execute(
+                'e-dup-fail',
+                { path: 'dup.ts', edits: [{ oldText: '    return x', newText: '    return y' }] },
+                toolContext(),
+            ),
+        ).rejects.toThrow(/Match 1 \(line 2\)[\s\S]*Match 2 \(line 5\)/)
+
+        const args = validateEditArgs({
+            path: 'dup.ts',
+            edits: [{ oldText: '    return x', newText: '    return y', lineHint: 5 }],
+        })
+        const result = await tool.execute('e-dup-ok', args, toolContext())
+        expect(textOf(result)).toBe('Successfully replaced 1 block(s) in dup.ts.')
+        expect(decode(await bridge.readFile('/repo/dup.ts'))).toBe(
+            'function a() {\r\n    return x\r\n}\r\nfunction b() {\r\n    return y\r\n}\r\n',
+        )
     })
 
     it('computes additions/deletions stats and invokes recordChange callback', async () => {

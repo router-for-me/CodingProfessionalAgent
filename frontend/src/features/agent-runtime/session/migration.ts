@@ -554,6 +554,11 @@ function normalizeCanonicalEntry(
     if (kind === 'toolResult') {
         const toolCallId = asNonEmptyString(item.toolCallId)
         if (!toolCallId) return null
+        const rawDurationMs = asFiniteNumber(item.durationMs)
+        const durationMs =
+            rawDurationMs !== undefined && rawDurationMs >= 0
+                ? rawDurationMs
+                : undefined
         return {
             // Normalize id to deterministic form; keep content and raw toolCallId.
             id: deterministicToolResultId(resolvedSessionId, toolCallId),
@@ -568,6 +573,7 @@ function normalizeCanonicalEntry(
                 ? { displayMetadata: deepCloneJson(item.displayMetadata) }
                 : {}),
             isError: item.isError === true,
+            ...(durationMs !== undefined ? { durationMs } : {}),
             ...(Array.isArray(item.isolatedModelInvocations)
                 ? {
                       isolatedModelInvocations: deepCloneJson(

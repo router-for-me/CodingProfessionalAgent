@@ -11,6 +11,7 @@ import {
   cn,
 } from '@cpa/plugin-ui'
 import type { SubAgentRecord } from '@cpa/plugin-api'
+import { SubAgentAnomalyBadges } from './SubAgentAnomalyBadges.js'
 import { SubAgentAvatar } from './SubAgentAvatar.js'
 import { SubAgentMetaText } from './SubAgentMetaText.js'
 import { ContextUsageRing } from './ContextUsageRingAdapter.js'
@@ -348,6 +349,7 @@ export function SubAgentConversation({
                 <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
                     {agent.name}
                 </span>
+                <SubAgentAnomalyBadges agent={agent} fallbackMessages={messages} />
                 <SubAgentMetaText agent={agent} />
                 <ContextUsageRing agent={agent} size={16} />
             </div>

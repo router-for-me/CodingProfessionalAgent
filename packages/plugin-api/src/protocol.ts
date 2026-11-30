@@ -155,6 +155,8 @@ export interface ToolResultEntry extends EntryBase {
     content: ToolResultContentBlock[]
     displayMetadata?: Record<string, unknown>
     isError: boolean
+    /** Wall-clock execution duration in milliseconds for this tool call. */
+    durationMs?: number
     isolatedModelInvocations?: readonly IsolatedModelInvocationRecord[]
 }
 

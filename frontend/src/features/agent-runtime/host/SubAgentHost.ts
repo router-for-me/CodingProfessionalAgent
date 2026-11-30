@@ -7,6 +7,7 @@ import {
     normalizeToolCallId,
     type AgentTool,
     type AssistantEntry,
+    type ContentBlock,
     type ConversationEntry,
     type ModelCatalogEntry,
     type SubAgentAppearance,
@@ -26,7 +27,10 @@ import {
 } from '../context/tokenEstimate'
 import { formatWorktreeModePrompt } from '../context/worktreeMode'
 import { HookProvider } from '../providers/HookProvider'
-import { resolveDynamicReasoningEffort } from '../agent/agentLoop'
+import {
+    isUserPromptHookContextBlock,
+    resolveDynamicReasoningEffort,
+} from '../agent/agentLoop'
 import {
     previewToolSetForPrompt,
     toSystemPromptToolDescriptors,
@@ -512,6 +516,120 @@ function isCompletedAssistantEntry(entry: ConversationEntry): entry is Assistant
         return false
     }
     return !entry.errorMessage
+}
+
+function extractUserEntryText(entry: UserEntry): string {
+    if (!Array.isArray(entry.content)) return ''
+    return entry.content
+        .filter(
+            (block, index): block is Extract<ContentBlock, { type: 'text' }> =>
+                block?.type === 'text' &&
+                typeof block.text === 'string' &&
+                !isUserPromptHookContextBlock(block, index),
+        )
+        .map((block) => block.text)
+        .join('')
+        .trim()
+}
+
+function isCleanTerminalAssistant(entry: AssistantEntry): boolean {
+    if (entry.status !== 'done') return false
+    if (entry.stopReason !== 'stop' && entry.stopReason !== 'length') return false
+    if (entry.errorMessage) return false
+    const content = Array.isArray(entry.content) ? entry.content : []
+    // Unfulfilled tool calls on a trailing assistant mean the turn did not cleanly terminate.
+    if (content.some((block) => block?.type === 'toolCall')) return false
+    // A finalized empty streaming shell with neither content nor usage is not a completed reply.
+    if (content.length === 0 && entry.usage === undefined) return false
+    return true
+}
+
+function isContinuableToolUseAssistant(entry: AssistantEntry): boolean {
+    if (entry.status !== 'done' || entry.stopReason !== 'toolUse') return false
+    if (entry.errorMessage) return false
+    const content = Array.isArray(entry.content) ? entry.content : []
+    return content.some((block) => block?.type === 'toolCall')
+}
+
+/**
+ * Detect whether an idle send_message is replaying the exact prompt of a trailing
+ * interrupted/unfinished turn. When matched, returns the existing trailing user entry
+ * and a cleaned entry list (stripping dangling unfinished assistant entries that cannot
+ * be safely continued) so no duplicate user entry is appended.
+ */
+export function resolveInterruptedUserReplay(
+    entries: readonly ConversationEntry[],
+    incomingMessage: string,
+): { userEntry: UserEntry; cleanedEntries: ConversationEntry[] } | null {
+    if (!entries || entries.length === 0) return null
+
+    let lastUserIndex = -1
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+        if (entries[i]?.kind === 'user') {
+            lastUserIndex = i
+            break
+        }
+    }
+    if (lastUserIndex < 0) return null
+
+    const lastUser = entries[lastUserIndex] as UserEntry
+    if (
+        !Array.isArray(lastUser.content) ||
+        lastUser.content.some((block) => block?.type !== 'text')
+    ) {
+        return null
+    }
+    const normalizedIncoming = incomingMessage.trim()
+    if (!normalizedIncoming || extractUserEntryText(lastUser) !== normalizedIncoming) {
+        return null
+    }
+
+    let tailIndex = -1
+    for (let i = entries.length - 1; i > lastUserIndex; i -= 1) {
+        if (entries[i]?.kind !== 'compaction') {
+            tailIndex = i
+            break
+        }
+    }
+
+    // No assistant/toolResult after the matching trailing user entry -> interrupted.
+    if (tailIndex < 0) {
+        return {
+            userEntry: lastUser,
+            cleanedEntries: entries.slice(),
+        }
+    }
+
+    const tailEntry = entries[tailIndex]!
+    // Tool result without a follow-up final assistant reply -> interrupted mid-turn.
+    if (tailEntry.kind === 'toolResult') {
+        return {
+            userEntry: lastUser,
+            cleanedEntries: entries.slice(),
+        }
+    }
+
+    if (tailEntry.kind === 'assistant') {
+        if (isCleanTerminalAssistant(tailEntry)) {
+            return null
+        }
+
+        const cleanedEntries = entries.slice()
+        // Drop trailing unfinished assistant entries that cannot be continued as valid toolUse.
+        for (let i = cleanedEntries.length - 1; i > lastUserIndex; i -= 1) {
+            const candidate = cleanedEntries[i]
+            if (!candidate || candidate.kind === 'compaction') continue
+            if (candidate.kind !== 'assistant') break
+            if (isContinuableToolUseAssistant(candidate)) break
+            cleanedEntries.splice(i, 1)
+        }
+        return {
+            userEntry: lastUser,
+            cleanedEntries,
+        }
+    }
+
+    return null
 }
 
 function extractExactUsageTokens(usage: AssistantEntry['usage']): number | null {
@@ -1734,21 +1852,24 @@ export class SubAgentHost {
         }
 
         const config = this.getConfig(record.parentSessionId)
+        let hydratedEntries: ConversationEntry[] | undefined
         if (config?.getEntries && (!runtime || runtime.entries.length === 0)) {
             try {
                 const loaded = await config.getEntries(record.sessionId)
-                if (Array.isArray(loaded) && loaded.length > 0 && runtime) {
-                    runtime.entries = [...loaded]
+                if (Array.isArray(loaded) && loaded.length > 0) {
+                    hydratedEntries = [...loaded]
+                    if (runtime) {
+                        runtime.entries = [...loaded]
+                    }
                 }
             } catch {
                 // ignore
             }
         }
 
-        const userEntry = this.makeUserEntry(record.sessionId, trimmed)
-
         const liveRuntime = this.runtimes.get(resolvedId)
         if (liveRuntime?.running) {
+            const userEntry = this.makeUserEntry(record.sessionId, trimmed)
             if (liveRuntime.hydratingInitialEntries) {
                 liveRuntime.deferredInboxIds = liveRuntime.deferredInboxIds ?? new Set()
                 liveRuntime.deferredInboxIds.add(userEntry.id)
@@ -1770,6 +1891,7 @@ export class SubAgentHost {
 
         const livePendingStart = this.pendingStarts.get(resolvedId)
         if (livePendingStart && !livePendingStart.runtimeAttached) {
+            const userEntry = this.makeUserEntry(record.sessionId, trimmed)
             livePendingStart.inbox.push(userEntry)
             return textResult(
                 formatAgentResult(
@@ -1783,11 +1905,31 @@ export class SubAgentHost {
             )
         }
 
-        // Emit to UI immediately before starting a fresh idle follow-up turn.
-        this.emitUserEntry(userEntry)
+        const candidateEntries =
+            liveRuntime && liveRuntime.entries.length > 0
+                ? liveRuntime.entries
+                : (hydratedEntries ?? [])
+        const replay = resolveInterruptedUserReplay(candidateEntries, trimmed)
+
+        let userEntry: UserEntry
+        let initialEntries: ConversationEntry[] | undefined = hydratedEntries
+        if (replay) {
+            userEntry = replay.userEntry
+            initialEntries = replay.cleanedEntries
+            if (liveRuntime) {
+                liveRuntime.entries = replay.cleanedEntries
+            }
+        } else {
+            userEntry = this.makeUserEntry(record.sessionId, trimmed)
+            // Emit to UI immediately before starting a fresh idle follow-up turn.
+            this.emitUserEntry(userEntry)
+        }
 
         try {
-            await this.runUntilIdle(resolvedId, userEntry, signal, { isNewSession: false })
+            await this.runUntilIdle(resolvedId, userEntry, signal, {
+                isNewSession: false,
+                ...(initialEntries !== undefined ? { initialEntries } : {}),
+            })
         } catch (error) {
             const current = this.agents.get(resolvedId)
             this.patch(resolvedId, {
@@ -2227,7 +2369,10 @@ export class SubAgentHost {
         agentId: string,
         firstUser: UserEntry,
         outerSignal?: AbortSignal,
-        options?: { isNewSession?: boolean },
+        options?: {
+            isNewSession?: boolean
+            initialEntries?: readonly ConversationEntry[]
+        },
     ): Promise<void> {
         const existing = this.runtimes.get(agentId)
         if (existing?.running) {
@@ -2250,12 +2395,18 @@ export class SubAgentHost {
                 .map((entry) => entry.id),
         )
 
-        const existingEntries = this.runtimes.get(agentId)?.entries.slice() ?? []
+        const existingEntries =
+            options?.initialEntries !== undefined
+                ? options.initialEntries.slice()
+                : (this.runtimes.get(agentId)?.entries.slice() ?? [])
         const record = this.agents.get(agentId)
         const config = record ? this.getConfig(record.parentSessionId) : null
 
         const shouldHydrateInitialEntries = Boolean(
-            existingEntries.length === 0 && record && config?.getEntries,
+            options?.initialEntries === undefined &&
+                existingEntries.length === 0 &&
+                record &&
+                config?.getEntries,
         )
         const controller = new AbortController()
         const unlink = linkAbortSignals(outerSignal, controller)
@@ -2612,6 +2763,44 @@ export class SubAgentHost {
         let streamErrorMessage: string | undefined
         let streamAborted = false
         for await (const event of this.runChild(request)) {
+            if (event.type === 'assistant-end') {
+                const endedEntry =
+                    event.entry?.kind === 'assistant' &&
+                    event.entry.status !== 'streaming' &&
+                    event.entry.stopReason !== 'pending' &&
+                    !(
+                        typeof event.entry.completedAt === 'number' &&
+                        Number.isFinite(event.entry.completedAt)
+                    )
+                        ? { ...event.entry, completedAt: this.now() }
+                        : event.entry
+                const outboundEvent =
+                    endedEntry === event.entry ? event : { ...event, entry: endedEntry }
+                this.emitEvent(outboundEvent)
+                runtime.entries = upsertEntry(runtime.entries, endedEntry)
+                if (
+                    endedEntry?.kind === 'assistant' &&
+                    (endedEntry.status === 'error' || endedEntry.stopReason === 'error')
+                ) {
+                    streamErrorMessage =
+                        endedEntry.errorMessage?.trim() ||
+                        streamErrorMessage ||
+                        'Sub-agent turn failed'
+                    streamAborted = false
+                } else if (
+                    endedEntry?.kind === 'assistant' &&
+                    (endedEntry.status === 'aborted' || endedEntry.stopReason === 'aborted')
+                ) {
+                    streamAborted = true
+                } else if (
+                    endedEntry?.kind === 'assistant' &&
+                    endedEntry.status === 'done'
+                ) {
+                    streamErrorMessage = undefined
+                    streamAborted = false
+                }
+                continue
+            }
             this.emitEvent(event)
             if (event.type === 'error') {
                 streamErrorMessage =
@@ -2623,32 +2812,32 @@ export class SubAgentHost {
             if (event.type === 'aborted') {
                 streamAborted = true
             }
-            if (event.type === 'assistant-end') {
-                runtime.entries = upsertEntry(runtime.entries, event.entry)
-                if (
-                    event.entry?.kind === 'assistant' &&
-                    (event.entry.status === 'error' || event.entry.stopReason === 'error')
-                ) {
-                    streamErrorMessage =
-                        event.entry.errorMessage?.trim() ||
-                        streamErrorMessage ||
-                        'Sub-agent turn failed'
-                    streamAborted = false
-                } else if (
-                    event.entry?.kind === 'assistant' &&
-                    (event.entry.status === 'aborted' || event.entry.stopReason === 'aborted')
-                ) {
-                    streamAborted = true
-                } else if (
-                    event.entry?.kind === 'assistant' &&
-                    event.entry.status === 'done'
-                ) {
-                    streamErrorMessage = undefined
-                    streamAborted = false
-                }
-            }
             if (event.type === 'agent-end' && event.entries) {
-                runtime.entries = event.entries.map((entry: any) => ({ ...entry }))
+                const stampedById = new Map<string, number>()
+                for (const existing of runtime.entries) {
+                    if (
+                        existing.kind === 'assistant' &&
+                        typeof existing.completedAt === 'number' &&
+                        Number.isFinite(existing.completedAt)
+                    ) {
+                        stampedById.set(existing.id, existing.completedAt)
+                    }
+                }
+                runtime.entries = event.entries.map((entry: any) => {
+                    if (
+                        entry?.kind === 'assistant' &&
+                        !(
+                            typeof entry.completedAt === 'number' &&
+                            Number.isFinite(entry.completedAt)
+                        )
+                    ) {
+                        const preserved = stampedById.get(entry.id)
+                        if (preserved !== undefined) {
+                            return { ...entry, completedAt: preserved }
+                        }
+                    }
+                    return { ...entry }
+                })
             }
         }
 
@@ -2727,9 +2916,7 @@ export class SubAgentHost {
         runtime.entries = runtime.entries.map((entry) => {
             if (
                 entry.kind === 'assistant' &&
-                (entry.status === 'streaming' ||
-                    entry.stopReason === 'pending' ||
-                    entry.completedAt === undefined)
+                (entry.status === 'streaming' || entry.stopReason === 'pending')
             ) {
                 return {
                     ...entry,

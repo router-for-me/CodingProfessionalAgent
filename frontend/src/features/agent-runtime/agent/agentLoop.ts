@@ -36,6 +36,7 @@ import { HookProvider } from '../providers/HookProvider'
 import type {
     AssistantEntry,
     CompactionEntry,
+    ContentBlock,
     ConversationEntry,
     ToolResultContentBlock,
     ToolResultEntry,
@@ -49,6 +50,7 @@ import {
 } from './approvals'
 import {
     AGENT_RETRY_DELAYS_MS,
+    MAX_MODEL_OUTPUT_RETRIES,
     classifyAgentError,
     defaultSleep,
     type SleepFn,
@@ -317,9 +319,28 @@ function extractToolCalls(entry: AssistantEntry): {
     return { selected, skipped }
 }
 
+export const USER_PROMPT_HOOK_CONTEXT_PREFIX = '\n\n[Hook context]:\n'
+
 /**
- * Identify pending tool calls from a trailing assistant entry that have not yet
- * been fulfilled by a matching toolResult in entries.
+ * Identify text blocks appended to a UserEntry by UserPromptSubmit hooks.
+ * Preserves index 0 so user-authored prompt text is never stripped.
+ */
+export function isUserPromptHookContextBlock(
+    block: ContentBlock | undefined,
+    index: number,
+): boolean {
+    return (
+        index > 0 &&
+        block?.type === 'text' &&
+        typeof block.text === 'string' &&
+        block.text.startsWith(USER_PROMPT_HOOK_CONTEXT_PREFIX)
+    )
+}
+
+/**
+ * Identify pending tool calls from a trailing assistant entry (stepping back
+ * past any contiguous trailing toolResult / compaction entries) that have not
+ * yet been fulfilled by a matching toolResult in entries.
  */
 function extractPendingToolCalls(
     entries: readonly ConversationEntry[],
@@ -328,7 +349,7 @@ function extractPendingToolCalls(
     let lastAssistantIndex = -1
     for (let i = entries.length - 1; i >= 0; i--) {
         const entry = entries[i]
-        if (entry?.kind === 'compaction') continue
+        if (entry?.kind === 'compaction' || entry?.kind === 'toolResult') continue
         if (entry?.kind === 'assistant') {
             lastAssistantIndex = i
             break
@@ -337,7 +358,11 @@ function extractPendingToolCalls(
     }
     if (lastAssistantIndex < 0) return null
     const lastAssistant = entries[lastAssistantIndex] as AssistantEntry
-    if (!lastAssistant || lastAssistant.status === 'aborted' || lastAssistant.status === 'error') {
+    if (
+        !lastAssistant ||
+        lastAssistant.status !== 'done' ||
+        lastAssistant.stopReason !== 'toolUse'
+    ) {
         return null
     }
     const { selected, skipped } = extractToolCalls(lastAssistant)
@@ -356,7 +381,10 @@ function extractPendingToolCalls(
         (tc) => !existingResultIds.has(tc.id) && !existingResultIds.has(codexCallId(tc.id)),
     )
     if (pending.length === 0) return null
-    return { selected: pending, skipped }
+    const pendingSkipped = skipped.filter(
+        (tc) => !existingResultIds.has(tc.id) && !existingResultIds.has(codexCallId(tc.id)),
+    )
+    return { selected: pending, skipped: pendingSkipped }
 }
 
 function createSeedAssistant(
@@ -379,10 +407,24 @@ function createSeedAssistant(
     }
 }
 
+function stampAssistantCompletedAt(
+    entry: AssistantEntry,
+    now: number,
+): AssistantEntry {
+    if (typeof entry.completedAt === 'number' && Number.isFinite(entry.completedAt)) {
+        return entry
+    }
+    return {
+        ...entry,
+        completedAt: now,
+    }
+}
+
 function finalizeErrorAssistant(
     seed: AssistantEntry,
     message: string,
     reason: 'error' | 'aborted',
+    completedAt?: number,
 ): AssistantEntry {
     return {
         ...snapshotClone(seed),
@@ -390,6 +432,9 @@ function finalizeErrorAssistant(
         stopReason: reason,
         status: reason,
         errorMessage: message,
+        ...(typeof completedAt === 'number' && Number.isFinite(completedAt)
+            ? { completedAt }
+            : {}),
     }
 }
 
@@ -982,7 +1027,7 @@ export class AgentLoop {
                                 ...userEntryToAppend.content,
                                 {
                                     type: 'text',
-                                    text: `\n\n[Hook context]:\n${promptOutcome.additionalContexts.join('\n\n')}`,
+                                    text: `${USER_PROMPT_HOOK_CONTEXT_PREFIX}${promptOutcome.additionalContexts.join('\n\n')}`,
                                 },
                             ],
                         }
@@ -1049,6 +1094,7 @@ export class AgentLoop {
             const preparers = tools.filter((tool) => tool.prepareToolSet)
             if (preparers.length > 1) throw new Error('Only one tool-set policy may be active')
             if (input.requiredToolPolicy && preparers[0]?.toolPolicyId !== input.requiredToolPolicy) throw new Error(`Required tool policy unavailable: ${input.requiredToolPolicy}`)
+            let pendingPreparationMessage: string | undefined
             if (preparers[0]?.prepareToolSet) {
                 const prepared = await preparers[0].prepareToolSet(tools, { sessionId: input.sessionId, signal: this.runCancellation?.signal ?? signal })
                 if (input.requiredToolPolicy && prepared.policyId !== input.requiredToolPolicy) throw new Error(`Required tool policy was not applied: ${input.requiredToolPolicy}`)
@@ -1058,14 +1104,35 @@ export class AgentLoop {
                 toolDefs = toolDefinitionsOf(tools)
                 if (prepared.systemMessage) {
                     if (!enhancedSystemPrompt) systemPrompt += `\n\n${prepared.systemMessage}`
-                    const entry: UserEntry = { id: this.generateId(), sessionId: input.sessionId, createdAt: this.now(), kind: 'user', content: [{ type: 'text', text: `[System notice] ${prepared.systemMessage}` }] }
-                    stableEntries.push(entry)
-                    yield { type: 'user-entry', ...scope, entry }
+                    pendingPreparationMessage = prepared.systemMessage
                 }
             } else {
                 tools = tools.filter((tool) => tool.exposure !== 'code-nested')
                 toolsByName = new Map(tools.map((tool) => [tool.name, tool]))
                 toolDefs = toolDefinitionsOf(tools)
+            }
+
+            const appendPreparationNotice = function* (
+                this: AgentLoop,
+            ): Generator<AgentRunEvent, void> {
+                if (!pendingPreparationMessage) return
+                const entry: UserEntry = {
+                    id: this.generateId(),
+                    sessionId: input.sessionId,
+                    createdAt: this.now(),
+                    kind: 'user',
+                    content: [{ type: 'text', text: `[System notice] ${pendingPreparationMessage}` }],
+                }
+                pendingPreparationMessage = undefined
+                stableEntries.push(entry)
+                yield { type: 'user-entry', ...scope, entry }
+            }.bind(this)
+
+            // Check for pending tool calls before appending any preparation notice so a
+            // fallback notice never severs an interrupted assistant tool-call batch.
+            const initialPendingToolCalls = extractPendingToolCalls(stableEntries)
+            if (!initialPendingToolCalls || initialPendingToolCalls.selected.length === 0) {
+                yield* appendPreparationNotice()
             }
 
             // Pre-first-provider compaction check.
@@ -1124,6 +1191,10 @@ export class AgentLoop {
                     return
                 }
 
+                // Append deferred preparation notice after resumed tool results so toolResult
+                // entries remain immediately adjacent to their owning assistant entry.
+                yield* appendPreparationNotice()
+
                 // Post-tool / next-provider compaction check.
                 yield* this.awaitCompact(stableEntries, {
                     model,
@@ -1145,6 +1216,8 @@ export class AgentLoop {
                     token,
                     client: this.client,
                 })
+            } else {
+                yield* appendPreparationNotice()
             }
 
             // Main provider ↔ tools loop.
@@ -1174,7 +1247,10 @@ export class AgentLoop {
                 })
 
                 if (providerResult.kind === 'aborted') {
-                    const entry = providerResult.entry
+                    const entry = stampAssistantCompletedAt(
+                        providerResult.entry,
+                        this.now(),
+                    )
                     stableEntries.push(entry)
                     this.notifyContextChanged()
                     yield {
@@ -1190,7 +1266,10 @@ export class AgentLoop {
                 }
 
                 if (providerResult.kind === 'error') {
-                    const entry = providerResult.entry
+                    const entry = stampAssistantCompletedAt(
+                        providerResult.entry,
+                        this.now(),
+                    )
                     stableEntries.push(entry)
                     this.notifyContextChanged()
                     yield {
@@ -1210,7 +1289,10 @@ export class AgentLoop {
                 }
 
                 // Success terminal assistant.
-                const assistant = providerResult.entry
+                const assistant = stampAssistantCompletedAt(
+                    providerResult.entry,
+                    this.now(),
+                )
                 if (providerResult.cachedContext) {
                     runCacheState.cachedContext = providerResult.cachedContext
                 }
@@ -1572,6 +1654,7 @@ export class AgentLoop {
 
         let overflowRetried = false
         let retryIndex = 0
+        let modelOutputRetryCount = 0
 
         while (true) {
             if (signal.aborted || token !== this.activeToken) {
@@ -1886,7 +1969,12 @@ export class AgentLoop {
                     continue
                 }
 
-                if (klass === 'transient' && retryIndex < this.retryDelaysMs.length) {
+                const canRetryStreamError =
+                    (klass === 'transient' && retryIndex < this.retryDelaysMs.length) ||
+                    (klass === 'model_output_error' &&
+                        modelOutputRetryCount < MAX_MODEL_OUTPUT_RETRIES &&
+                        retryIndex < this.retryDelaysMs.length)
+                if (canRetryStreamError) {
                     const delayMs = this.retryDelaysMs[retryIndex]!
                     yield {
                         type: 'retrying',
@@ -1909,6 +1997,9 @@ export class AgentLoop {
                         throw sleepError
                     }
                     retryIndex += 1
+                    if (klass === 'model_output_error') {
+                        modelOutputRetryCount += 1
+                    }
                     continue
                 }
 
@@ -1930,14 +2021,23 @@ export class AgentLoop {
             if (finalEntry.stopReason === 'aborted' || finalEntry.status === 'aborted') {
                 return {
                     kind: 'aborted',
-                    entry: snapshotClone(finalEntry),
+                    entry: stampAssistantCompletedAt(
+                        snapshotClone(finalEntry),
+                        this.now(),
+                    ),
                 }
             }
             if (finalEntry.stopReason === 'error' || finalEntry.status === 'error') {
                 const message = finalEntry.errorMessage ?? 'Provider error'
+                const entryMeta = finalEntry as {
+                    statusCode?: number
+                    errorCode?: string
+                    code?: string
+                }
                 const klass = classifyAgentError(
                     Object.assign(new Error(message), {
-                        status: (finalEntry as { statusCode?: number }).statusCode,
+                        status: entryMeta.statusCode,
+                        code: entryMeta.errorCode ?? entryMeta.code,
                     }),
                 )
                 if (klass === 'context_overflow' && !overflowRetried) {
@@ -1976,7 +2076,12 @@ export class AgentLoop {
                     }
                     continue
                 }
-                if (klass === 'transient' && retryIndex < this.retryDelaysMs.length) {
+                const canRetryFinalError =
+                    (klass === 'transient' && retryIndex < this.retryDelaysMs.length) ||
+                    (klass === 'model_output_error' &&
+                        modelOutputRetryCount < MAX_MODEL_OUTPUT_RETRIES &&
+                        retryIndex < this.retryDelaysMs.length)
+                if (canRetryFinalError) {
                     const delayMs = this.retryDelaysMs[retryIndex]!
                     yield {
                         type: 'retrying',
@@ -2001,20 +2106,29 @@ export class AgentLoop {
                         throw sleepError
                     }
                     retryIndex += 1
+                    if (klass === 'model_output_error') {
+                        modelOutputRetryCount += 1
+                    }
                     continue
                 }
                 return {
                     kind: 'error',
-                    entry: snapshotClone({
-                        ...finalEntry,
-                        stopReason: 'error',
-                        status: 'error',
-                        errorMessage: message,
-                    }),
+                    entry: stampAssistantCompletedAt(
+                        snapshotClone({
+                            ...finalEntry,
+                            stopReason: 'error',
+                            status: 'error',
+                            errorMessage: message,
+                        }),
+                        this.now(),
+                    ),
                 }
             }
 
-            const successEntry = snapshotClone(finalEntry)
+            const successEntry = stampAssistantCompletedAt(
+                snapshotClone(finalEntry),
+                this.now(),
+            )
             const resolvedBaseEffort =
                 args.runCacheState.baseReasoningEffort ??
                 dispatchedBaseEffort
@@ -2102,50 +2216,50 @@ export class AgentLoop {
                 else if (this.backgroundSink?.token === token && !signal.aborted && (scoped.parentToolCallId || scoped.type === 'tool-display-update')) this.backgroundSink.push(snapshotClone(scoped))
             },
         }
+        const execStartedAtByIndex: Array<number | undefined> = toolCalls.map(() => undefined)
         const results: Array<{
             toolCall: AssistantToolCallBlock
             result: ToolResult
+            entry: ToolResultEntry
         } | undefined> = new Array(toolCalls.length)
         let remaining = toolCalls.length
 
-        const finish = (index: number, toolCall: AssistantToolCallBlock, result: ToolResult): void => {
+        const finishSlot = (
+            index: number,
+            toolCall: AssistantToolCallBlock,
+            result: ToolResult,
+        ): void => {
             if (results[index]) return
+            const completedAt = this.now()
+            const execStartedAt = execStartedAtByIndex[index]
+            const durationMs =
+                execStartedAt !== undefined
+                    ? Math.max(0, completedAt - execStartedAt)
+                    : 0
+            const entry = this.toToolResultEntry(
+                scope.sessionId,
+                toolCall,
+                result,
+                durationMs,
+                completedAt,
+            )
             // Every caller canonicalizes plugin output before reaching this sink.
             results[index] = {
                 toolCall,
                 result: snapshotClone(result),
+                entry,
             }
-            remaining -= 1
-            if (remaining <= 0) sink.close()
-        }
-
-        const emitToolEnd = (
-            toolCallId: string,
-            toolName: string,
-            result: ToolResult,
-            toolCall?: AssistantToolCallBlock,
-        ): void => {
-            const entry = toolCall
-                ? this.toToolResultEntry(scope.sessionId, toolCall, result)
-                : this.toToolResultEntry(
-                      scope.sessionId,
-                      {
-                          type: 'toolCall',
-                          id: toolCallId,
-                          name: toolName,
-                          arguments: {},
-                      },
-                      result,
-                  )
             sink.push({
                 type: 'tool-end',
                 ...scope,
-                toolCallId,
-                toolName,
+                toolCallId: toolCall.id,
+                toolName: toolCall.name,
                 result: snapshotClone(result),
                 isError: Boolean(result.isError),
                 entry: snapshotClone(entry),
             })
+            remaining -= 1
+            if (remaining <= 0) sink.close()
         }
 
         const forceAbortSlot = (index: number, toolCall: AssistantToolCallBlock): void => {
@@ -2155,8 +2269,7 @@ export class AgentLoop {
                 textToolResult(ABORTED_TOOL_MESSAGE, true),
                 records,
             )
-            emitToolEnd(toolCall.id, toolCall.name, result, toolCall)
-            finish(index, toolCall, result)
+            finishSlot(index, toolCall, result)
         }
 
         const onAbort = (): void => {
@@ -2188,8 +2301,7 @@ export class AgentLoop {
                         toolName,
                         args: {},
                     })
-                    emitToolEnd(toolCallId, toolName, result, toolCall)
-                    finish(index, toolCall, result)
+                    finishSlot(index, toolCall, result)
                     return
                 }
 
@@ -2211,8 +2323,7 @@ export class AgentLoop {
                         toolName,
                         args: rawArgs,
                     })
-                    emitToolEnd(toolCallId, toolName, result, toolCall)
-                    finish(index, toolCall, result)
+                    finishSlot(index, toolCall, result)
                     return
                 }
 
@@ -2229,8 +2340,7 @@ export class AgentLoop {
                         toolName,
                         args: rawArgs,
                     })
-                    emitToolEnd(toolCallId, toolName, result, toolCall)
-                    finish(index, toolCall, result)
+                    finishSlot(index, toolCall, result)
                     return
                 }
 
@@ -2266,8 +2376,7 @@ export class AgentLoop {
                             preOutcome.stopReason || preOutcome.message || 'Tool blocked by hook policy',
                             true,
                         )
-                        emitToolEnd(toolCallId, toolName, result, toolCall)
-                        finish(index, toolCall, result)
+                        finishSlot(index, toolCall, result)
                         return
                     }
 
@@ -2286,8 +2395,7 @@ export class AgentLoop {
                 if (requestApproval && approvalPolicy.requiresApproval && hookPermissionDecision !== 'allow') {
                     if (hookPermissionDecision === 'deny') {
                         const result = textToolResult(TOOL_REJECTED_MESSAGE, true)
-                        emitToolEnd(toolCallId, toolName, result, toolCall)
-                        finish(index, toolCall, result)
+                        finishSlot(index, toolCall, result)
                         return
                     }
 
@@ -2319,8 +2427,7 @@ export class AgentLoop {
                             shouldPrompt = false
                         } else if (permOutcome.decision === 'deny' || !permOutcome.continue) {
                             const result = textToolResult(TOOL_REJECTED_MESSAGE, true)
-                            emitToolEnd(toolCallId, toolName, result, toolCall)
-                            finish(index, toolCall, result)
+                            finishSlot(index, toolCall, result)
                             return
                         }
                     } catch {
@@ -2351,15 +2458,13 @@ export class AgentLoop {
                                 return
                             }
                             const result = textToolResult(errorMessageOf(error), true)
-                            emitToolEnd(toolCallId, toolName, result, toolCall)
-                            finish(index, toolCall, result)
+                            finishSlot(index, toolCall, result)
                             return
                         }
 
                         if (decision === 'rejected') {
                             const result = textToolResult(TOOL_REJECTED_MESSAGE, true)
-                            emitToolEnd(toolCallId, toolName, result, toolCall)
-                            finish(index, toolCall, result)
+                            finishSlot(index, toolCall, result)
                             return
                         }
                         if (decision === 'aborted' || signal.aborted || token !== this.activeToken) {
@@ -2374,6 +2479,8 @@ export class AgentLoop {
                     return
                 }
 
+                // Measure pure tool execution wall-clock time starting only once execution begins.
+                execStartedAtByIndex[index] = this.now()
                 sink.push({
                     type: 'tool-start',
                     ...scope,
@@ -2509,8 +2616,7 @@ export class AgentLoop {
                             ? { isolatedModelInvocations: invocationRecords }
                             : {}),
                     }
-                    emitToolEnd(toolCallId, toolName, errResult, toolCall)
-                    finish(index, toolCall, errResult)
+                    finishSlot(index, toolCall, errResult)
                     return
                 }
 
@@ -2575,8 +2681,7 @@ export class AgentLoop {
                 if (results[index]) return
                 const invocationRecords = this.modelInvoker?.takeRecords(toolCallId) ?? []
                 finalResult = canonicalToolResult(finalResult, invocationRecords)
-                emitToolEnd(toolCallId, toolName, finalResult, toolCall)
-                finish(index, toolCall, finalResult)
+                finishSlot(index, toolCall, finalResult)
             } catch (error) {
                 settled = true
                 if (results[index]) return
@@ -2592,8 +2697,7 @@ export class AgentLoop {
                         ? { isolatedModelInvocations: invocationRecords }
                         : {}),
                 }
-                emitToolEnd(toolCallId, toolName, result, toolCall)
-                finish(index, toolCall, result)
+                finishSlot(index, toolCall, result)
             } finally {
                 // Guarantee remaining/queue progress even if finish was missed.
                 if (!results[index]) {
@@ -2643,13 +2747,25 @@ export class AgentLoop {
             const item = results[i]
             if (!item) {
                 const tc = toolCalls[i]!
+                const completedAt = this.now()
+                const execStartedAt = execStartedAtByIndex[i]
+                const durationMs =
+                    execStartedAt !== undefined
+                        ? Math.max(0, completedAt - execStartedAt)
+                        : 0
                 const result = textToolResult(ABORTED_TOOL_MESSAGE, true)
-                stableEntries.push(this.toToolResultEntry(scope.sessionId, tc, result))
+                stableEntries.push(
+                    this.toToolResultEntry(
+                        scope.sessionId,
+                        tc,
+                        result,
+                        durationMs,
+                        completedAt,
+                    ),
+                )
                 continue
             }
-            stableEntries.push(
-                this.toToolResultEntry(scope.sessionId, item.toolCall, item.result),
-            )
+            stableEntries.push(snapshotClone(item.entry))
         }
         this.notifyContextChanged()
         return results.map((item) => item?.result ?? textToolResult(ABORTED_TOOL_MESSAGE, true))
@@ -2659,6 +2775,8 @@ export class AgentLoop {
         sessionId: string,
         toolCall: AssistantToolCallBlock,
         result: ToolResult,
+        durationMs?: number,
+        createdAt?: number,
     ): ToolResultEntry {
         // Keep canonical text + image blocks (deep-copied). Details are not persisted.
         const content: ToolResultContentBlock[] = result.content
@@ -2670,17 +2788,27 @@ export class AgentLoop {
         if (content.length === 0 && result.isError) {
             content.push({ type: 'text', text: 'Tool failed' })
         }
+        const safeDurationMs =
+            typeof durationMs === 'number' &&
+            Number.isFinite(durationMs) &&
+            durationMs >= 0
+                ? durationMs
+                : undefined
         return {
             // Deterministic id uses normalized call_id first segment.
             id: `tool-result:${sessionId}:${codexCallId(toolCall.id)}`,
             sessionId,
-            createdAt: this.now(),
+            createdAt:
+                typeof createdAt === 'number' && Number.isFinite(createdAt)
+                    ? createdAt
+                    : this.now(),
             kind: 'toolResult',
             toolCallId: toolCall.id,
             toolName: toolCall.name,
             content,
             ...(result.displayMetadata ? { displayMetadata: snapshotClone(result.displayMetadata) } : {}),
             isError: Boolean(result.isError),
+            ...(safeDurationMs !== undefined ? { durationMs: safeDurationMs } : {}),
             ...(result.isolatedModelInvocations?.length
                 ? {
                       isolatedModelInvocations: snapshotClone(

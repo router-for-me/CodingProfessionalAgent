@@ -1,82 +1,312 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import { WebSocketServer } from 'ws'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { EventEmitter as NodeEventEmitter } from 'node:events'
+import { WebSocketServer, type WebSocket as WsSocket } from 'ws'
 import type { NativeEvent } from '../src/shared/types.js'
-import { WebSocketService } from '../src/main/services/websocketService.js'
+import {
+    RESUME_STALLED_ERROR,
+    WebSocketService,
+    type PowerMonitorLike,
+} from '../src/main/services/websocketService.js'
 import { getUserAgent } from '../src/main/utils/version.js'
 
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+    const deadline = Date.now() + timeoutMs
+    while (!predicate()) {
+        if (Date.now() > deadline) {
+            throw new Error('Timed out waiting for condition')
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+}
+
 describe('WebSocketService', () => {
-  let service: WebSocketService
-  let emittedEvents: NativeEvent[]
-  let wss: WebSocketServer
-  let port: number
+    let service: WebSocketService
+    let emittedEvents: NativeEvent[]
+    let wss: WebSocketServer
+    let port: number
 
-  beforeEach(async () => {
-    emittedEvents = []
-    service = new WebSocketService((event) => {
-      emittedEvents.push(event)
+    beforeEach(async () => {
+        emittedEvents = []
+        service = new WebSocketService((event) => {
+            emittedEvents.push(event)
+        })
+
+        wss = new WebSocketServer({ port: 0 })
+        await new Promise<void>((resolve) => {
+            wss.on('listening', () => {
+                const addr = wss.address()
+                port = typeof addr === 'object' && addr ? addr.port : 0
+                resolve()
+            })
+        })
     })
 
-    wss = new WebSocketServer({ port: 0 })
-    await new Promise<void>((resolve) => {
-      wss.on('listening', () => {
-        const addr = wss.address()
-        port = typeof addr === 'object' && addr ? addr.port : 0
-        resolve()
-      })
-    })
-  })
-
-  afterEach(async () => {
-    service.disposeAll()
-    await new Promise<void>((resolve) => {
-      wss.close(() => resolve())
-    })
-  })
-
-  it('connects, sends message, receives message, and closes', async () => {
-    let receivedUserAgent = ''
-    wss.on('connection', (ws, req) => {
-      receivedUserAgent = req.headers['user-agent'] || ''
-      ws.on('message', (msg) => {
-        ws.send(`echo:${msg.toString()}`)
-      })
+    afterEach(async () => {
+        service.dispose()
+        await new Promise<void>((resolve) => {
+            wss.close(() => resolve())
+        })
     })
 
-    await service.openWebSocket({
-      operationId: 'ws-op-1',
-      url: `ws://127.0.0.1:${port}`,
-      headers: null,
-      connectTimeoutMs: 2000,
+    it('connects, sends message, receives message, and closes', async () => {
+        let receivedUserAgent = ''
+        wss.on('connection', (ws, req) => {
+            receivedUserAgent = req.headers['user-agent'] || ''
+            ws.on('message', (msg) => {
+                ws.send(`echo:${msg.toString()}`)
+            })
+        })
+
+        await service.openWebSocket({
+            operationId: 'ws-op-1',
+            url: `ws://127.0.0.1:${port}`,
+            headers: null,
+            connectTimeoutMs: 2000,
+        })
+
+        await waitFor(() => emittedEvents.some((e) => e.kind === 'websocket-open'))
+
+        await service.sendWebSocket('ws-op-1', 'hello server')
+
+        await waitFor(() => emittedEvents.some((e) => e.kind === 'websocket-text'))
+
+        const textEvent = emittedEvents.find((e) => e.kind === 'websocket-text')
+        expect(textEvent?.data).toBe('echo:hello server')
+        expect(receivedUserAgent).toBe(getUserAgent())
+        expect(receivedUserAgent).not.toContain('(Electron)')
+
+        service.cancelOperation('ws-op-1')
+        expect(emittedEvents.some((e) => e.kind === 'cancelled')).toBe(true)
     })
 
-    // Wait for open
-    await new Promise<void>((resolve) => {
-      const interval = setInterval(() => {
-        if (emittedEvents.some((e) => e.kind === 'websocket-open')) {
-          clearInterval(interval)
-          resolve()
+    it('keeps active connection alive when pong responds before resume probe deadline', async () => {
+        const fakePowerMonitor = new NodeEventEmitter() as unknown as PowerMonitorLike &
+            NodeEventEmitter
+        const resumeEvents: NativeEvent[] = []
+        const resumeService = new WebSocketService(
+            (event) => {
+                resumeEvents.push(event)
+            },
+            {
+                powerMonitor: fakePowerMonitor,
+                resumePingTimeoutMs: 120,
+            },
+        )
+
+        let pingReceived = false
+        wss.on('connection', (ws) => {
+            ws.on('ping', () => {
+                pingReceived = true
+            })
+            ws.on('message', (msg) => {
+                ws.send(`ok:${msg.toString()}`)
+            })
+        })
+
+        try {
+            await resumeService.openWebSocket({
+                operationId: 'ws-healthy-resume',
+                url: `ws://127.0.0.1:${port}`,
+                headers: null,
+                connectTimeoutMs: 2000,
+            })
+
+            await waitFor(() => resumeEvents.some((e) => e.kind === 'websocket-open'))
+
+            fakePowerMonitor.emit('resume')
+            await waitFor(() => pingReceived)
+
+            // Wait past resumePingTimeoutMs to ensure the cleared timer never fires.
+            await new Promise((resolve) => setTimeout(resolve, 220))
+
+            expect(resumeEvents.some((e) => e.kind === 'error')).toBe(false)
+            await resumeService.sendWebSocket('ws-healthy-resume', 'still-alive')
+            await waitFor(() =>
+                resumeEvents.some(
+                    (e) => e.kind === 'websocket-text' && e.data === 'ok:still-alive',
+                ),
+            )
+        } finally {
+            resumeService.dispose()
         }
-      }, 20)
     })
 
-    await service.sendWebSocket('ws-op-1', 'hello server')
+    it('clears resume probe timer when an incoming message arrives before deadline', async () => {
+        const fakePowerMonitor = new NodeEventEmitter() as unknown as PowerMonitorLike &
+            NodeEventEmitter
+        const resumeEvents: NativeEvent[] = []
+        const resumeService = new WebSocketService(
+            (event) => {
+                resumeEvents.push(event)
+            },
+            {
+                powerMonitor: fakePowerMonitor,
+                resumePingTimeoutMs: 120,
+            },
+        )
 
-    // Wait for echo message
-    await new Promise<void>((resolve) => {
-      const interval = setInterval(() => {
-        if (emittedEvents.some((e) => e.kind === 'websocket-text')) {
-          clearInterval(interval)
-          resolve()
+        let serverSocket: WsSocket | undefined
+        wss.on('connection', (ws) => {
+            serverSocket = ws
+        })
+
+        try {
+            await resumeService.openWebSocket({
+                operationId: 'ws-msg-clears-probe',
+                url: `ws://127.0.0.1:${port}`,
+                headers: null,
+                connectTimeoutMs: 2000,
+            })
+
+            await waitFor(() => resumeEvents.some((e) => e.kind === 'websocket-open') && Boolean(serverSocket))
+
+            // Pause server reads so incoming ping is never processed (no pong sent),
+            // while still sending a server message to prove socket liveness.
+            ;(serverSocket as unknown as { _socket?: { pause: () => void } })._socket?.pause()
+
+            fakePowerMonitor.emit('resume')
+            await new Promise((resolve) => setTimeout(resolve, 20))
+            serverSocket!.send('heartbeat-frame')
+
+            await waitFor(() =>
+                resumeEvents.some(
+                    (e) => e.kind === 'websocket-text' && e.data === 'heartbeat-frame',
+                ),
+            )
+
+            // Wait past the probe deadline to verify the timer was cancelled by the message.
+            await new Promise((resolve) => setTimeout(resolve, 180))
+            expect(resumeEvents.some((e) => e.kind === 'error')).toBe(false)
+        } finally {
+            ;(serverSocket as unknown as { _socket?: { resume: () => void } } | undefined)?._socket?.resume()
+            resumeService.dispose()
         }
-      }, 20)
     })
 
-    const textEvent = emittedEvents.find((e) => e.kind === 'websocket-text')
-    expect(textEvent?.data).toBe('echo:hello server')
-    expect(receivedUserAgent).toBe(getUserAgent())
-    expect(receivedUserAgent).not.toContain('(Electron)')
+    it('terminates stalled socket, emits error, and deletes operation when resume pong times out', async () => {
+        const fakePowerMonitor = new NodeEventEmitter() as unknown as PowerMonitorLike &
+            NodeEventEmitter
+        const resumeEvents: NativeEvent[] = []
+        const resumeService = new WebSocketService(
+            (event) => {
+                resumeEvents.push(event)
+            },
+            {
+                powerMonitor: fakePowerMonitor,
+                resumePingTimeoutMs: 80,
+            },
+        )
 
-    service.cancelOperation('ws-op-1')
-    expect(emittedEvents.some((e) => e.kind === 'cancelled')).toBe(true)
-  })
+        let serverSocket: WsSocket | undefined
+        wss.on('connection', (ws) => {
+            serverSocket = ws
+        })
+
+        try {
+            await resumeService.openWebSocket({
+                operationId: 'ws-stalled-resume',
+                url: `ws://127.0.0.1:${port}`,
+                headers: null,
+                connectTimeoutMs: 2000,
+            })
+
+            await waitFor(() => resumeEvents.some((e) => e.kind === 'websocket-open') && Boolean(serverSocket))
+
+            // Pause the server TCP socket so client ping frames receive no pong.
+            ;(serverSocket as unknown as { _socket?: { pause: () => void } })._socket?.pause()
+
+            fakePowerMonitor.emit('resume')
+
+            await waitFor(() => resumeEvents.some((e) => e.kind === 'error'))
+
+            const errEvent = resumeEvents.find((e) => e.kind === 'error')
+            expect(errEvent).toMatchObject({
+                operationId: 'ws-stalled-resume',
+                kind: 'error',
+                error: RESUME_STALLED_ERROR,
+            })
+            expect(errEvent?.sequence).toBe(2)
+
+            await expect(
+                resumeService.sendWebSocket('ws-stalled-resume', 'after-stall'),
+            ).rejects.toThrow(/is not connected/)
+
+            // Operation entry must be deleted so the same operationId can be reopened cleanly.
+            ;(serverSocket as unknown as { _socket?: { resume: () => void } } | undefined)?._socket?.resume()
+            await resumeService.openWebSocket({
+                operationId: 'ws-stalled-resume',
+                url: `ws://127.0.0.1:${port}`,
+                headers: null,
+                connectTimeoutMs: 2000,
+            })
+            await waitFor(
+                () => resumeEvents.filter((e) => e.kind === 'websocket-open').length === 2,
+            )
+        } finally {
+            ;(serverSocket as unknown as { _socket?: { resume: () => void } } | undefined)?._socket?.resume()
+            resumeService.dispose()
+        }
+    })
+
+    it('removes powerMonitor listener and clears pending resume probe timers on dispose', async () => {
+        const emitter = new NodeEventEmitter()
+        const onSpy = vi.fn((event: 'resume', listener: () => void) => {
+            emitter.on(event, listener)
+        })
+        const removeListenerSpy = vi.fn((event: 'resume', listener: () => void) => {
+            emitter.removeListener(event, listener)
+        })
+        const fakePowerMonitor: PowerMonitorLike = {
+            on: onSpy,
+            removeListener: removeListenerSpy,
+        }
+
+        const resumeEvents: NativeEvent[] = []
+        const resumeService = new WebSocketService(
+            (event) => {
+                resumeEvents.push(event)
+            },
+            {
+                powerMonitor: fakePowerMonitor,
+                resumePingTimeoutMs: 60,
+            },
+        )
+
+        expect(onSpy).toHaveBeenCalledTimes(1)
+        expect(onSpy.mock.calls[0]?.[0]).toBe('resume')
+
+        let serverSocket: WsSocket | undefined
+        wss.on('connection', (ws) => {
+            serverSocket = ws
+        })
+
+        try {
+            await resumeService.openWebSocket({
+                operationId: 'ws-dispose-probe',
+                url: `ws://127.0.0.1:${port}`,
+                headers: null,
+                connectTimeoutMs: 2000,
+            })
+
+            await waitFor(() => resumeEvents.some((e) => e.kind === 'websocket-open') && Boolean(serverSocket))
+
+            ;(serverSocket as unknown as { _socket?: { pause: () => void } })._socket?.pause()
+            emitter.emit('resume')
+
+            // Dispose immediately while probe timer is armed.
+            resumeService.dispose()
+
+            expect(removeListenerSpy).toHaveBeenCalledTimes(1)
+            expect(removeListenerSpy.mock.calls[0]?.[0]).toBe('resume')
+            expect(removeListenerSpy.mock.calls[0]?.[1]).toBe(onSpy.mock.calls[0]?.[1])
+
+            // Wait past resumePingTimeoutMs and re-emit resume: no stale error must fire.
+            await new Promise((resolve) => setTimeout(resolve, 120))
+            emitter.emit('resume')
+            expect(resumeEvents.some((e) => e.kind === 'error')).toBe(false)
+        } finally {
+            ;(serverSocket as unknown as { _socket?: { resume: () => void } } | undefined)?._socket?.resume()
+            resumeService.dispose()
+        }
+    })
 })

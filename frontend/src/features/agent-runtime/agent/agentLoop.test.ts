@@ -4565,3 +4565,912 @@ it('fails closed at dispatch boundary when onRequest middleware mutates locked e
     }
     expect((events as AgentRunEvent[]).some((e) => e.type === 'agent-end')).toBe(true)
 })
+
+describe('AgentLoop P0.1/P0.2 protocol stall & self-healing retries', () => {
+    it('retries STREAM_STALLED and wake-resume stall with standard transient backoff', async () => {
+        const sleepDelays: number[] = []
+        const fastSleep = async (ms: number) => {
+            sleepDelays.push(ms)
+        }
+        const client = new FakeCPAClient()
+        client.queue(
+            {
+                kind: 'throw',
+                error: Object.assign(
+                    new Error('Stream stalled: no events received for 120000ms'),
+                    { code: 'STREAM_STALLED' },
+                ),
+            },
+            {
+                kind: 'throw',
+                error: new Error('websocket error: connection stalled after system resume'),
+            },
+            {
+                kind: 'throw',
+                error: Object.assign(
+                    new Error('Stream stalled: no initial events received for 300000ms'),
+                    { code: 'STREAM_STALLED' },
+                ),
+            },
+            {
+                kind: 'stream',
+                final: (seed) =>
+                    doneAssistant(seed, {
+                        stopReason: 'stop',
+                        content: [{ type: 'text', text: 'recovered after 3 transient retries' }],
+                    }),
+            },
+        )
+
+        const loop = new AgentLoop({
+            client,
+            sleep: fastSleep,
+            retryDelaysMs: [2_000, 4_000, 8_000],
+        })
+        const events = (await collect(
+            loop.run({
+                runId: 'run-stall-retry',
+                sessionId: 'sess-stall',
+                entries: [userEntry('u1', 'hi', 'sess-stall')],
+                model,
+                systemPrompt: 'sys',
+                tools: [],
+            }),
+        )) as AgentRunEvent[]
+
+        expect(client.calls).toHaveLength(4)
+        expect(sleepDelays).toEqual([2_000, 4_000, 8_000])
+        expect(events.some((e) => e.type === 'error')).toBe(false)
+        const assistantEnd = events.find((e) => e.type === 'assistant-end')
+        expect(assistantEnd?.type === 'assistant-end' && assistantEnd.entry.status).toBe('done')
+    })
+
+    it('self-heals malformed tool arguments and degeneration loops thrown as streamError and caps at 2 retries', async () => {
+        // Case 1: recovers on retry #2
+        const recoverSleeps: number[] = []
+        const recoverClient = new FakeCPAClient()
+        recoverClient.queue(
+            {
+                kind: 'throw',
+                error: new Error('Invalid tool call arguments: Unexpected end of JSON input'),
+            },
+            {
+                kind: 'throw',
+                error: Object.assign(
+                    new Error('Model output degenerated into a repetition loop (tool: exec)'),
+                    { code: 'MODEL_DEGENERATION_ABORTED' },
+                ),
+            },
+            {
+                kind: 'stream',
+                final: (seed) =>
+                    doneAssistant(seed, {
+                        stopReason: 'stop',
+                        content: [{ type: 'text', text: 'self-healed' }],
+                    }),
+            },
+        )
+
+        const recoverLoop = new AgentLoop({
+            client: recoverClient,
+            sleep: async (ms) => {
+                recoverSleeps.push(ms)
+            },
+            retryDelaysMs: [2_000, 4_000, 8_000],
+        })
+        const recoverEvents = (await collect(
+            recoverLoop.run({
+                runId: 'run-heal-ok',
+                sessionId: 'sess-heal',
+                entries: [userEntry('u1', 'hi', 'sess-heal')],
+                model,
+                systemPrompt: 'sys',
+                tools: [],
+            }),
+        )) as AgentRunEvent[]
+
+        expect(recoverClient.calls).toHaveLength(3)
+        expect(recoverSleeps).toEqual([2_000, 4_000])
+        expect(recoverEvents.filter((e) => e.type === 'retrying')).toHaveLength(2)
+        expect(recoverEvents.some((e) => e.type === 'error')).toBe(false)
+
+        // Case 2: persistent failures fail fast after 2 retries (3 total attempts, never 4)
+        const capSleeps: number[] = []
+        const capClient = new FakeCPAClient()
+        capClient.queue(
+            {
+                kind: 'throw',
+                error: Object.assign(
+                    new Error(
+                        'Tool call arguments exceeded maximum size limit of 131072 chars (got 140000 chars, tool: exec)',
+                    ),
+                    { code: 'TOOL_ARGUMENTS_TOO_LARGE' },
+                ),
+            },
+            {
+                kind: 'throw',
+                error: new Error('Invalid tool call arguments: expected strict JSON object'),
+            },
+            {
+                kind: 'throw',
+                error: Object.assign(
+                    new Error('Model output degenerated into a repetition loop (tool: exec)'),
+                    { code: 'MODEL_DEGENERATION_ABORTED' },
+                ),
+            },
+            {
+                kind: 'stream',
+                final: (seed) =>
+                    doneAssistant(seed, {
+                        stopReason: 'stop',
+                        content: [{ type: 'text', text: 'must never be reached' }],
+                    }),
+            },
+        )
+
+        const capLoop = new AgentLoop({
+            client: capClient,
+            sleep: async (ms) => {
+                capSleeps.push(ms)
+            },
+            retryDelaysMs: [2_000, 4_000, 8_000],
+        })
+        const capEvents = (await collect(
+            capLoop.run({
+                runId: 'run-heal-cap',
+                sessionId: 'sess-heal-cap',
+                entries: [userEntry('u1', 'hi', 'sess-heal-cap')],
+                model,
+                systemPrompt: 'sys',
+                tools: [],
+            }),
+        )) as AgentRunEvent[]
+
+        expect(capClient.calls).toHaveLength(3)
+        expect(capSleeps).toEqual([2_000, 4_000])
+        expect(capEvents.filter((e) => e.type === 'retrying')).toHaveLength(2)
+        expect(capEvents.some((e) => e.type === 'error')).toBe(true)
+    })
+
+    it('self-heals terminal error finalEntry for malformed tool args / degeneration and caps at 2 retries', async () => {
+        const makeErrorEntry = (seed: AssistantEntry, errorMessage: string): AssistantEntry => ({
+            ...seed,
+            status: 'error',
+            stopReason: 'error',
+            errorMessage,
+        })
+
+        // Case 1: terminal error finalEntry recovers on retry #2
+        const recoverClient = new FakeCPAClient()
+        recoverClient.queue(
+            {
+                kind: 'stream',
+                final: (seed) =>
+                    makeErrorEntry(
+                        seed,
+                        'Invalid tool call arguments: expected strict JSON object',
+                    ),
+            },
+            {
+                kind: 'stream',
+                final: (seed) =>
+                    makeErrorEntry(
+                        seed,
+                        'Model output degenerated into a repetition loop (tool: exec)',
+                    ),
+            },
+            {
+                kind: 'stream',
+                final: (seed) =>
+                    doneAssistant(seed, {
+                        stopReason: 'stop',
+                        content: [{ type: 'text', text: 'recovered from finalEntry error' }],
+                    }),
+            },
+        )
+
+        const recoverSleeps: number[] = []
+        const recoverLoop = new AgentLoop({
+            client: recoverClient,
+            sleep: async (ms) => {
+                recoverSleeps.push(ms)
+            },
+            retryDelaysMs: [2_000, 4_000, 8_000],
+        })
+        const recoverEvents = (await collect(
+            recoverLoop.run({
+                runId: 'run-final-heal-ok',
+                sessionId: 'sess-final-heal',
+                entries: [userEntry('u1', 'hi', 'sess-final-heal')],
+                model,
+                systemPrompt: 'sys',
+                tools: [],
+            }),
+        )) as AgentRunEvent[]
+
+        expect(recoverClient.calls).toHaveLength(3)
+        expect(recoverSleeps).toEqual([2_000, 4_000])
+        expect(recoverEvents.some((e) => e.type === 'error')).toBe(false)
+
+        // Case 2: persistent terminal error finalEntry stops after 2 retries (3 attempts total)
+        const capClient = new FakeCPAClient()
+        capClient.queue(
+            {
+                kind: 'stream',
+                final: (seed) =>
+                    makeErrorEntry(
+                        seed,
+                        'Invalid tool call arguments: expected strict JSON object',
+                    ),
+            },
+            {
+                kind: 'stream',
+                final: (seed) =>
+                    makeErrorEntry(
+                        seed,
+                        'Tool call arguments exceeded maximum size limit of 131072 chars (got 150000 chars, tool: bash)',
+                    ),
+            },
+            {
+                kind: 'stream',
+                final: (seed) =>
+                    makeErrorEntry(
+                        seed,
+                        'Model output degenerated into a repetition loop (tool: bash)',
+                    ),
+            },
+            {
+                kind: 'stream',
+                final: (seed) =>
+                    doneAssistant(seed, {
+                        stopReason: 'stop',
+                        content: [{ type: 'text', text: 'must not run 4th attempt' }],
+                    }),
+            },
+        )
+
+        const capSleeps: number[] = []
+        const capLoop = new AgentLoop({
+            client: capClient,
+            sleep: async (ms) => {
+                capSleeps.push(ms)
+            },
+            retryDelaysMs: [2_000, 4_000, 8_000],
+        })
+        const capEvents = (await collect(
+            capLoop.run({
+                runId: 'run-final-heal-cap',
+                sessionId: 'sess-final-heal-cap',
+                entries: [userEntry('u1', 'hi', 'sess-final-heal-cap')],
+                model,
+                systemPrompt: 'sys',
+                tools: [],
+            }),
+        )) as AgentRunEvent[]
+
+        expect(capClient.calls).toHaveLength(3)
+        expect(capSleeps).toEqual([2_000, 4_000])
+        expect(capEvents.filter((e) => e.type === 'retrying')).toHaveLength(2)
+        expect(capEvents.some((e) => e.type === 'error')).toBe(true)
+    })
+})
+
+describe('AgentLoop P2.3a per-assistant completedAt and toolResult.durationMs', () => {
+    it('stamps distinct completedAt on each assistant step and records accurate durationMs for success and error tools', async () => {
+        let clock = 1_000
+        const client = new FakeCPAClient()
+        client.queue(
+            {
+                kind: 'stream',
+                final: (seed) => {
+                    clock = 3_500
+                    return doneAssistant(seed, {
+                        stopReason: 'toolUse',
+                        content: [
+                            {
+                                type: 'toolCall',
+                                id: 'call_ok',
+                                name: 'ok_tool',
+                                arguments: {},
+                            },
+                            {
+                                type: 'toolCall',
+                                id: 'call_throw',
+                                name: 'throw_tool',
+                                arguments: {},
+                            },
+                        ],
+                    })
+                },
+            },
+            {
+                kind: 'stream',
+                final: (seed) => {
+                    clock = 15_000
+                    return doneAssistant(seed, {
+                        stopReason: 'stop',
+                        content: [{ type: 'text', text: 'All steps finished' }],
+                    })
+                },
+            },
+        )
+
+        const okTool: AgentTool = {
+            name: 'ok_tool',
+            label: 'ok_tool',
+            description: 'Succeeds after advancing clock',
+            parameters: { type: 'object', properties: {} },
+            validate: (input) => (input ?? {}) as Record<string, unknown>,
+            execute: async () => {
+                clock += 2_200
+                return { content: [{ type: 'text', text: 'ok' }], isError: false }
+            },
+        }
+        const throwTool: AgentTool = {
+            name: 'throw_tool',
+            label: 'throw_tool',
+            description: 'Throws after advancing clock',
+            parameters: { type: 'object', properties: {} },
+            validate: (input) => (input ?? {}) as Record<string, unknown>,
+            execute: async () => {
+                clock += 4_100
+                throw new Error('boom')
+            },
+        }
+
+        const loop = new AgentLoop({
+            client,
+            now: () => clock,
+        })
+
+        const events = (await collect(
+            loop.run({
+                runId: 'run-p23a',
+                sessionId: 'sess-p23a',
+                entries: [userEntry('u1', 'Run two tools', 'sess-p23a')],
+                model,
+                systemPrompt: 'sys',
+                tools: [okTool, throwTool],
+            }),
+        )) as AgentRunEvent[]
+
+        const assistantEnds = events.filter(
+            (e): e is Extract<AgentRunEvent, { type: 'assistant-end' }> =>
+                e.type === 'assistant-end',
+        )
+        expect(assistantEnds).toHaveLength(2)
+        expect(assistantEnds[0]!.entry.completedAt).toBe(3_500)
+        expect(assistantEnds[1]!.entry.completedAt).toBe(15_000)
+
+        const toolEnds = events.filter(
+            (e): e is Extract<AgentRunEvent, { type: 'tool-end' }> =>
+                e.type === 'tool-end',
+        )
+        expect(toolEnds).toHaveLength(2)
+        const okToolEnd = toolEnds.find((e) => e.toolCallId === 'call_ok')
+        const throwToolEnd = toolEnds.find((e) => e.toolCallId === 'call_throw')
+        expect(okToolEnd?.entry?.durationMs).toBeGreaterThanOrEqual(2_200)
+        expect(throwToolEnd?.entry?.isError).toBe(true)
+        expect(throwToolEnd?.entry?.durationMs).toBeGreaterThanOrEqual(4_100)
+
+        const agentEnd = events.find(
+            (e): e is Extract<AgentRunEvent, { type: 'agent-end' }> =>
+                e.type === 'agent-end',
+        )
+        const finalEntries = agentEnd?.entries ?? []
+        const finalAssistants = finalEntries.filter((e) => e.kind === 'assistant')
+        const finalToolResults = finalEntries.filter((e) => e.kind === 'toolResult')
+        expect(finalAssistants).toHaveLength(2)
+        expect(finalAssistants[0]!.completedAt).toBe(3_500)
+        expect(finalAssistants[1]!.completedAt).toBe(15_000)
+        expect(finalToolResults).toHaveLength(2)
+        expect(finalToolResults[0]!.durationMs).toBe(okToolEnd?.entry?.durationMs)
+        expect(finalToolResults[1]!.durationMs).toBe(throwToolEnd?.entry?.durationMs)
+    })
+
+    it('preserves an already-set finite completedAt and stamps error/aborted assistant entries', async () => {
+        let clock = 5_000
+        const client = new FakeCPAClient()
+        client.queue({
+            kind: 'stream',
+            final: (seed) => ({
+                ...doneAssistant(seed, {
+                    stopReason: 'stop',
+                    content: [{ type: 'text', text: 'Pre-stamped' }],
+                }),
+                completedAt: 4_200,
+            }),
+        })
+        const loop = new AgentLoop({ client, now: () => clock })
+        const events = (await collect(
+            loop.run({
+                runId: 'run-preserve',
+                sessionId: 'sess-preserve',
+                entries: [userEntry('u1', 'hi', 'sess-preserve')],
+                model,
+                systemPrompt: 'sys',
+                tools: [],
+            }),
+        )) as AgentRunEvent[]
+        const assistantEnd = events.find((e) => e.type === 'assistant-end')
+        expect(assistantEnd?.type === 'assistant-end' && assistantEnd.entry.completedAt).toBe(4_200)
+
+        // Fatal error path also stamps completedAt
+        clock = 9_999
+        const errClient = new FakeCPAClient()
+        errClient.queue({ kind: 'throw', error: new Error('fatal 400 error') })
+        const errLoop = new AgentLoop({ client: errClient, now: () => clock, retryDelaysMs: [] })
+        const errEvents = (await collect(
+            errLoop.run({
+                runId: 'run-err-stamp',
+                sessionId: 'sess-err-stamp',
+                entries: [userEntry('u1', 'hi', 'sess-err-stamp')],
+                model,
+                systemPrompt: 'sys',
+                tools: [],
+            }),
+        )) as AgentRunEvent[]
+        const errAssistantEnd = errEvents.find((e) => e.type === 'assistant-end')
+        expect(
+            errAssistantEnd?.type === 'assistant-end' && errAssistantEnd.entry.completedAt,
+        ).toBe(9_999)
+    })
+
+    it('resumes only missing tool calls from a partially completed parallel batch and proceeds cleanly when all are fulfilled', async () => {
+        const executedCalls: string[] = []
+        const toolA: AgentTool = {
+            name: 'tool_a',
+            label: 'tool_a',
+            description: 'First parallel tool',
+            parameters: { type: 'object', properties: {} },
+            validate: (input) => (input ?? {}) as Record<string, unknown>,
+            execute: async () => {
+                executedCalls.push('tool_a')
+                return { content: [{ type: 'text', text: 'fresh A' }] }
+            },
+        }
+        const toolB: AgentTool = {
+            name: 'tool_b',
+            label: 'tool_b',
+            description: 'Second parallel tool',
+            parameters: { type: 'object', properties: {} },
+            validate: (input) => (input ?? {}) as Record<string, unknown>,
+            execute: async () => {
+                executedCalls.push('tool_b')
+                return { content: [{ type: 'text', text: 'fresh B' }] }
+            },
+        }
+
+        // Case 1: user -> assistant(A, B) -> toolResult(A) must run ONLY B and never re-run A.
+        const partialClient = new FakeCPAClient()
+        partialClient.queue({
+            kind: 'stream',
+            final: (seed) =>
+                doneAssistant(seed, {
+                    stopReason: 'stop',
+                    content: [{ type: 'text', text: 'Combined A and B' }],
+                }),
+        })
+        const partialLoop = new AgentLoop({ client: partialClient })
+        const partialEntries: ConversationEntry[] = [
+            userEntry('u1', 'Run A and B', 'sess-partial'),
+            {
+                id: 'a1',
+                sessionId: 'sess-partial',
+                createdAt: 2,
+                completedAt: 3,
+                kind: 'assistant',
+                model: model.id,
+                content: [
+                    { type: 'toolCall', id: 'call_a|fc_a', name: 'tool_a', arguments: {} },
+                    { type: 'toolCall', id: 'call_b|fc_b', name: 'tool_b', arguments: {} },
+                ],
+                stopReason: 'toolUse',
+                status: 'done',
+            },
+            {
+                id: 'tr_a',
+                sessionId: 'sess-partial',
+                createdAt: 4,
+                kind: 'toolResult',
+                toolCallId: 'call_a|fc_a',
+                toolName: 'tool_a',
+                content: [{ type: 'text', text: 'cached A' }],
+                isError: false,
+            },
+        ]
+
+        const partialEvents = (await collect(
+            partialLoop.run({
+                runId: 'run-partial-batch',
+                sessionId: 'sess-partial',
+                entries: partialEntries,
+                model,
+                systemPrompt: 'sys',
+                tools: [toolA, toolB],
+            }),
+        )) as AgentRunEvent[]
+
+        expect(executedCalls).toEqual(['tool_b'])
+        expect(partialClient.calls).toHaveLength(1)
+        const sentKinds = partialClient.calls[0]!.entries.map((e) => e.kind)
+        expect(sentKinds).toEqual(['user', 'assistant', 'toolResult', 'toolResult'])
+        const sentToolIds = partialClient.calls[0]!.entries
+            .filter((e): e is ToolResultEntry => e.kind === 'toolResult')
+            .map((e) => e.toolCallId)
+        expect(sentToolIds).toEqual(['call_a|fc_a', 'call_b|fc_b'])
+        expect(
+            partialEvents.some((e) => e.type === 'tool-start' && e.toolName === 'tool_a'),
+        ).toBe(false)
+        expect(
+            partialEvents.some((e) => e.type === 'tool-start' && e.toolName === 'tool_b'),
+        ).toBe(true)
+
+        // Case 2: user -> assistant(A, B) -> toolResult(A), toolResult(B) executes no pending tools
+        // and proceeds directly to the next assistant call.
+        executedCalls.length = 0
+        const fullClient = new FakeCPAClient()
+        fullClient.queue({
+            kind: 'stream',
+            final: (seed) =>
+                doneAssistant(seed, {
+                    stopReason: 'stop',
+                    content: [{ type: 'text', text: 'Already had both results' }],
+                }),
+        })
+        const fullLoop = new AgentLoop({ client: fullClient })
+        const fullEntries: ConversationEntry[] = [
+            ...partialEntries,
+            {
+                id: 'tr_b',
+                sessionId: 'sess-partial',
+                createdAt: 5,
+                kind: 'toolResult',
+                toolCallId: 'call_b|fc_b',
+                toolName: 'tool_b',
+                content: [{ type: 'text', text: 'cached B' }],
+                isError: false,
+            },
+        ]
+
+        const fullEvents = (await collect(
+            fullLoop.run({
+                runId: 'run-full-batch',
+                sessionId: 'sess-partial',
+                entries: fullEntries,
+                model,
+                systemPrompt: 'sys',
+                tools: [toolA, toolB],
+            }),
+        )) as AgentRunEvent[]
+
+        expect(executedCalls).toEqual([])
+        expect(fullEvents.some((e) => e.type === 'tool-start')).toBe(false)
+        expect(fullClient.calls).toHaveLength(1)
+        expect(fullClient.calls[0]!.entries).toHaveLength(4)
+    })
+
+    it('records durationMs 0 when rejected or aborted while waiting on approval, and excludes approval wait time when approved', async () => {
+        const makeBashTool = (execDurationMs: number): AgentTool => ({
+            name: 'bash',
+            label: 'bash',
+            description: 'Run shell command',
+            parameters: { type: 'object', properties: { command: { type: 'string' } } },
+            validate: (input) => (input ?? {}) as Record<string, unknown>,
+            execute: async () => {
+                clock += execDurationMs
+                return { content: [{ type: 'text', text: 'executed' }], isError: false }
+            },
+        })
+
+        // 1. Wait 4 minutes on approval, then reject -> durationMs must be 0.
+        let clock = 10_000
+        const rejectClient = new FakeCPAClient()
+        rejectClient.queue(
+            {
+                kind: 'stream',
+                final: (seed) =>
+                    doneAssistant(seed, {
+                        stopReason: 'toolUse',
+                        content: [
+                            { type: 'toolCall', id: 'call_rej', name: 'bash', arguments: { command: 'rm -rf' } },
+                        ],
+                    }),
+            },
+            {
+                kind: 'stream',
+                final: (seed) =>
+                    doneAssistant(seed, {
+                        stopReason: 'stop',
+                        content: [{ type: 'text', text: 'Understood' }],
+                    }),
+            },
+        )
+        const rejectApprovals = new ApprovalController()
+        const rejectLoop = new AgentLoop({
+            client: rejectClient,
+            approvals: rejectApprovals,
+            now: () => clock,
+        })
+        const rejectEvents: AgentRunEvent[] = []
+        for await (const event of rejectLoop.run({
+            runId: 'run-wait-reject',
+            sessionId: 'sess-wait-reject',
+            entries: [userEntry('u1', 'run command', 'sess-wait-reject')],
+            model,
+            systemPrompt: 'sys',
+            tools: [makeBashTool(5_000)],
+            requestApproval: true,
+        })) {
+            rejectEvents.push(event)
+            if (event.type === 'tool-approval-required') {
+                // Simulate 4 minutes spent waiting for user decision.
+                clock += 240_000
+                rejectApprovals.reject('run-wait-reject', event.toolCallId)
+            }
+        }
+        const rejectToolEnd = rejectEvents.find(
+            (e): e is Extract<AgentRunEvent, { type: 'tool-end' }> => e.type === 'tool-end',
+        )
+        expect(rejectToolEnd?.entry?.durationMs).toBe(0)
+        expect(rejectToolEnd?.isError).toBe(true)
+
+        // 2. Wait 4 minutes on approval, then abort -> durationMs must be 0.
+        clock = 10_000
+        const abortClient = new FakeCPAClient()
+        abortClient.queue({
+            kind: 'stream',
+            final: (seed) =>
+                doneAssistant(seed, {
+                    stopReason: 'toolUse',
+                    content: [
+                        { type: 'toolCall', id: 'call_abort', name: 'bash', arguments: { command: 'sleep 1' } },
+                    ],
+                }),
+        })
+        const abortApprovals = new ApprovalController()
+        const abortLoop = new AgentLoop({
+            client: abortClient,
+            approvals: abortApprovals,
+            now: () => clock,
+        })
+        const abortController = new AbortController()
+        const abortEvents: AgentRunEvent[] = []
+        for await (const event of abortLoop.run({
+            runId: 'run-wait-abort',
+            sessionId: 'sess-wait-abort',
+            entries: [userEntry('u1', 'run command', 'sess-wait-abort')],
+            model,
+            systemPrompt: 'sys',
+            tools: [makeBashTool(5_000)],
+            requestApproval: true,
+            signal: abortController.signal,
+        })) {
+            abortEvents.push(event)
+            if (event.type === 'tool-approval-required') {
+                clock += 240_000
+                abortController.abort()
+            }
+        }
+        const abortToolEnd = abortEvents.find(
+            (e): e is Extract<AgentRunEvent, { type: 'tool-end' }> => e.type === 'tool-end',
+        )
+        expect(abortToolEnd?.entry?.durationMs).toBe(0)
+        expect(abortToolEnd?.isError).toBe(true)
+
+        // 3. Wait 4 minutes on approval, then approve and execute for 5s -> durationMs must be 5_000.
+        clock = 10_000
+        const approveClient = new FakeCPAClient()
+        approveClient.queue(
+            {
+                kind: 'stream',
+                final: (seed) =>
+                    doneAssistant(seed, {
+                        stopReason: 'toolUse',
+                        content: [
+                            { type: 'toolCall', id: 'call_ok', name: 'bash', arguments: { command: 'echo hi' } },
+                        ],
+                    }),
+            },
+            {
+                kind: 'stream',
+                final: (seed) =>
+                    doneAssistant(seed, {
+                        stopReason: 'stop',
+                        content: [{ type: 'text', text: 'Done' }],
+                    }),
+            },
+        )
+        const approveApprovals = new ApprovalController()
+        const approveLoop = new AgentLoop({
+            client: approveClient,
+            approvals: approveApprovals,
+            now: () => clock,
+        })
+        const approveEvents: AgentRunEvent[] = []
+        for await (const event of approveLoop.run({
+            runId: 'run-wait-approve',
+            sessionId: 'sess-wait-approve',
+            entries: [userEntry('u1', 'run command', 'sess-wait-approve')],
+            model,
+            systemPrompt: 'sys',
+            tools: [makeBashTool(5_000)],
+            requestApproval: true,
+        })) {
+            approveEvents.push(event)
+            if (event.type === 'tool-approval-required') {
+                clock += 240_000
+                approveApprovals.approve('run-wait-approve', event.toolCallId)
+            }
+        }
+        const approveToolEnd = approveEvents.find(
+            (e): e is Extract<AgentRunEvent, { type: 'tool-end' }> => e.type === 'tool-end',
+        )
+        expect(approveToolEnd?.entry?.durationMs).toBe(5_000)
+        expect(approveToolEnd?.isError).toBe(false)
+    })
+
+    it('does not resume pending tool calls from a truncated done/length assistant entry', async () => {
+        const executedCalls: string[] = []
+        const toolA = makeTool('tool_a', async () => {
+            executedCalls.push('tool_a')
+            return { content: [{ type: 'text', text: 'A' }] }
+        })
+        const toolB = makeTool('tool_b', async () => {
+            executedCalls.push('tool_b')
+            return { content: [{ type: 'text', text: 'B' }] }
+        })
+
+        const client = new FakeCPAClient()
+        client.queue({
+            kind: 'stream',
+            final: (seed) =>
+                doneAssistant(seed, {
+                    stopReason: 'stop',
+                    content: [{ type: 'text', text: 'Continued cleanly' }],
+                }),
+        })
+        const loop = new AgentLoop({ client })
+        const entries: ConversationEntry[] = [
+            userEntry('u1', 'Run A and B', 'sess-length-resume'),
+            {
+                id: 'a1',
+                sessionId: 'sess-length-resume',
+                createdAt: 2,
+                completedAt: 3,
+                kind: 'assistant',
+                model: model.id,
+                content: [
+                    { type: 'toolCall', id: 'call_a|fc_a', name: 'tool_a', arguments: {} },
+                    { type: 'toolCall', id: 'call_b|fc_b', name: 'tool_b', arguments: {} },
+                ],
+                stopReason: 'length',
+                status: 'done',
+            },
+            {
+                id: 'tr_a',
+                sessionId: 'sess-length-resume',
+                createdAt: 4,
+                kind: 'toolResult',
+                toolCallId: 'call_a|fc_a',
+                toolName: 'tool_a',
+                content: [{ type: 'text', text: 'existing A' }],
+                isError: false,
+            },
+        ]
+
+        const events = (await collect(
+            loop.run({
+                runId: 'run-length-no-resume',
+                sessionId: 'sess-length-resume',
+                entries,
+                model,
+                systemPrompt: 'sys',
+                tools: [toolA, toolB],
+            }),
+        )) as AgentRunEvent[]
+
+        expect(executedCalls).toEqual([])
+        expect(events.some((e) => e.type === 'tool-start')).toBe(false)
+        expect(client.calls).toHaveLength(1)
+        expect(client.calls[0]!.entries.map((e) => e.kind)).toEqual([
+            'user',
+            'assistant',
+            'toolResult',
+        ])
+    })
+
+    it('resumes pending tool calls before appending prepareToolSet systemMessage to preserve toolResult adjacency', async () => {
+        const executedCalls: string[] = []
+        const toolA = makeTool('tool_a', async () => {
+            executedCalls.push('tool_a')
+            return { content: [{ type: 'text', text: 'fresh A' }] }
+        })
+        const toolB = makeTool('tool_b', async () => {
+            executedCalls.push('tool_b')
+            return { content: [{ type: 'text', text: 'fresh B' }] }
+        })
+        const policyTool = makeTool('exec', async () => ({ content: [] }))
+        policyTool.prepareToolSet = async () => ({
+            tools: [toolA, toolB],
+            nestedTools: [],
+            systemMessage: 'Code Mode unavailable; falling back to direct tools.',
+        })
+
+        const client = new FakeCPAClient()
+        client.queue({
+            kind: 'stream',
+            final: (seed) =>
+                doneAssistant(seed, {
+                    stopReason: 'stop',
+                    content: [{ type: 'text', text: 'Done after resuming B' }],
+                }),
+        })
+        const loop = new AgentLoop({ client })
+        const entries: ConversationEntry[] = [
+            userEntry('u1', 'Run A and B', 'sess-sysmsg-resume'),
+            {
+                id: 'a1',
+                sessionId: 'sess-sysmsg-resume',
+                createdAt: 2,
+                completedAt: 3,
+                kind: 'assistant',
+                model: model.id,
+                content: [
+                    { type: 'toolCall', id: 'call_a|fc_a', name: 'tool_a', arguments: {} },
+                    { type: 'toolCall', id: 'call_b|fc_b', name: 'tool_b', arguments: {} },
+                ],
+                stopReason: 'toolUse',
+                status: 'done',
+            },
+            {
+                id: 'tr_a',
+                sessionId: 'sess-sysmsg-resume',
+                createdAt: 4,
+                kind: 'toolResult',
+                toolCallId: 'call_a|fc_a',
+                toolName: 'tool_a',
+                content: [{ type: 'text', text: 'cached A' }],
+                isError: false,
+            },
+        ]
+
+        const events = (await collect(
+            loop.run({
+                runId: 'run-sysmsg-resume',
+                sessionId: 'sess-sysmsg-resume',
+                entries,
+                model,
+                systemPrompt: 'sys',
+                tools: [policyTool, toolA, toolB],
+            }),
+        )) as AgentRunEvent[]
+
+        expect(executedCalls).toEqual(['tool_b'])
+        expect(client.calls).toHaveLength(1)
+        const sentEntries = client.calls[0]!.entries
+        expect(sentEntries.map((e) => e.kind)).toEqual([
+            'user',
+            'assistant',
+            'toolResult',
+            'toolResult',
+            'user',
+        ])
+        expect((sentEntries[2] as ToolResultEntry).toolCallId).toBe('call_a|fc_a')
+        expect((sentEntries[3] as ToolResultEntry).toolCallId).toBe('call_b|fc_b')
+        expect(JSON.stringify(sentEntries[4])).toContain(
+            '[System notice] Code Mode unavailable; falling back to direct tools.',
+        )
+        expect(client.calls[0]!.systemPrompt).toContain(
+            'Code Mode unavailable; falling back to direct tools.',
+        )
+        const toolEndIndex = events.findIndex((e) => e.type === 'tool-end')
+        const noticeEventIndex = events.findIndex(
+            (e) =>
+                e.type === 'user-entry' &&
+                JSON.stringify(e.entry).includes('[System notice]'),
+        )
+        expect(toolEndIndex).toBeGreaterThanOrEqual(0)
+        expect(noticeEventIndex).toBeGreaterThan(toolEndIndex)
+    })
+})

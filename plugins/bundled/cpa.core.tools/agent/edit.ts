@@ -35,11 +35,17 @@ const replaceEditSchema: Record<string, unknown> = {
             type: 'string',
             minLength: 1,
             description:
-                'Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.',
+                'Exact text for one targeted replacement. It must be unique in the original file (unless disambiguated with lineHint) and must not overlap with any other edits[].oldText in the same call.',
         },
         newText: {
             type: 'string',
             description: 'Replacement text for this targeted edit.',
+        },
+        lineHint: {
+            type: 'integer',
+            minimum: 1,
+            description:
+                'Optional 1-indexed approximate line number used to disambiguate when oldText matches multiple locations.',
         },
     },
     required: ['oldText', 'newText'],
@@ -92,7 +98,7 @@ export function createEditTool(
         name: 'edit',
         label: 'edit',
         description:
-            'Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.',
+            'Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file (or pass optional 1-indexed edits[].lineHint to disambiguate repeated text). If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.',
         parameters: editParameters,
         validate(input: unknown): EditArgs {
             return validateEditArgs(input)
@@ -162,7 +168,7 @@ function parseEditsField(raw: unknown): TextEdit[] {
         }
         const record = item as Record<string, unknown>
         for (const key of Object.keys(record)) {
-            if (key !== 'oldText' && key !== 'newText') {
+            if (key !== 'oldText' && key !== 'newText' && key !== 'lineHint') {
                 throw new Error(`edits[${i}] has unknown property: ${key}`)
             }
         }
@@ -175,10 +181,25 @@ function parseEditsField(raw: unknown): TextEdit[] {
         if (typeof record.newText !== 'string') {
             throw new Error(`edits[${i}].newText must be a string`)
         }
-        edits.push({
+        let lineHint: number | undefined
+        if (record.lineHint !== undefined) {
+            if (
+                typeof record.lineHint !== 'number' ||
+                !Number.isSafeInteger(record.lineHint) ||
+                record.lineHint < 1
+            ) {
+                throw new Error(`edits[${i}].lineHint must be a positive integer`)
+            }
+            lineHint = record.lineHint
+        }
+        const normalizedEdit: TextEdit = {
             oldText: record.oldText,
             newText: record.newText,
-        })
+        }
+        if (lineHint !== undefined) {
+            normalizedEdit.lineHint = lineHint
+        }
+        edits.push(normalizedEdit)
     }
     return edits
 }

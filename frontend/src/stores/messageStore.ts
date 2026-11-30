@@ -754,6 +754,11 @@ export const useMessageStore = create<MessageState>((set, get) => ({
               ? existing.content
               : [],
         isError: patch.status === 'rejected',
+        ...(typeof existing?.durationMs === 'number' &&
+        Number.isFinite(existing.durationMs) &&
+        existing.durationMs >= 0
+          ? { durationMs: existing.durationMs }
+          : {}),
       }
       if (existing) get().replaceEntry(resultEntry)
       else get().appendEntry(resultEntry)

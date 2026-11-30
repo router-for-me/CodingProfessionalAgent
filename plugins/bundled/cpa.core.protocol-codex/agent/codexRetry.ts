@@ -55,7 +55,7 @@ export function readCodexErrorMessage(error: unknown): string {
     return String(error ?? '')
 }
 
-function isAbortError(error: unknown, message: string): boolean {
+function isStructuralAbortError(error: unknown, code: string): boolean {
     if (error instanceof Error && error.name === 'AbortError') return true
     if (
         typeof error === 'object' &&
@@ -64,8 +64,20 @@ function isAbortError(error: unknown, message: string): boolean {
     ) {
         return true
     }
+    return code === 'abort_err'
+}
+
+function isAbortMessage(message: string): boolean {
     return /request was aborted|aborted by user|the operation was aborted|aborterror/i.test(
         message
+    )
+}
+
+function isModelOutputErrorCode(code: string): boolean {
+    return (
+        code === 'invalid_tool_call_arguments' ||
+        code === 'model_degeneration_aborted' ||
+        code === 'tool_arguments_too_large'
     )
 }
 
@@ -97,6 +109,14 @@ function isNetworkErrorCode(code: string): boolean {
     )
 }
 
+function isTransientStreamCode(code: string): boolean {
+    return code === 'stream_stalled' || isModelOutputErrorCode(code)
+}
+
+function isInvalidToolArgumentsMessage(message: string): boolean {
+    return /invalid tool call arguments|invalid_tool_call_arguments/i.test(message)
+}
+
 function isContextOverflowMessage(message: string): boolean {
     return /context (length|window|overflow)|maximum context|prompt is too long|token limit exceeded|too many tokens|context_length_exceeded/i.test(
         message
@@ -108,12 +128,29 @@ function isContextOverflowMessage(message: string): boolean {
  */
 export function classifyCodexError(error: unknown): CodexErrorClass {
     const message = readCodexErrorMessage(error)
-    if (isAbortError(error, message)) {
+    const status = readCodexStatus(error)
+    const code = (readCodexCode(error) ?? '').toLowerCase()
+
+    // Structural abort errors always take highest priority.
+    if (isStructuralAbortError(error, code)) {
         return 'aborted'
     }
 
-    const status = readCodexStatus(error)
-    const code = (readCodexCode(error) ?? '').toLowerCase()
+    // Structured model-output error codes beat message-text abort, overflow, and HTTP
+    // heuristics so arbitrary model JSON snippets are never misclassified.
+    if (isModelOutputErrorCode(code)) {
+        return 'transient'
+    }
+
+    if (isAbortMessage(message)) {
+        return 'aborted'
+    }
+
+    // Classify message-only malformed tool-call arguments before generic status/message heuristics
+    // so JSON parse positions (e.g. "at position 401") are never misread as HTTP 401.
+    if (status === undefined && isInvalidToolArgumentsMessage(message)) {
+        return 'transient'
+    }
 
     if (isContextOverflowCode(code) || isContextOverflowMessage(message)) {
         if (status === 401 || status === 403 || status === 429) {
@@ -144,7 +181,7 @@ export function classifyCodexError(error: unknown): CodexErrorClass {
         return 'fatal'
     }
 
-    if (isNetworkErrorCode(code)) {
+    if (isNetworkErrorCode(code) || isTransientStreamCode(code)) {
         return 'transient'
     }
 
@@ -163,6 +200,15 @@ export function classifyCodexError(error: unknown): CodexErrorClass {
     }
 
     if (
+        /stream stalled|stream_stalled|connection stalled after system resume/i.test(
+            message
+        ) ||
+        /degenerated into a repetition loop|model_degeneration_aborted/i.test(
+            message
+        ) ||
+        /tool call arguments exceeded maximum size limit|tool_arguments_too_large/i.test(
+            message
+        ) ||
         /closed network connection|network connection (was )?closed/i.test(
             message
         ) ||

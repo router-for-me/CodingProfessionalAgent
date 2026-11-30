@@ -8,6 +8,7 @@ import * as Diff from 'diff'
 export type TextEdit = {
     oldText: string
     newText: string
+    lineHint?: number
 }
 
 export type FuzzyFindResult = {
@@ -329,6 +330,25 @@ export function applyMatchedEditsToOriginalContent(
     return result
 }
 
+const MAX_LINE_HINT_DISTANCE = 50
+const MAX_PREVIEW_OCCURRENCES = 10
+const PREVIEW_CONTEXT_LINES = 2
+const MAX_PREVIEW_LINE_LENGTH = 160
+const MAX_PREVIEW_SPAN_LINES = 5
+
+type MatchCandidate = {
+    matchIndex: number
+    matchLength: number
+    startLine: number
+    endLine: number
+    startColumn: number
+}
+
+type LineHintResolution =
+    | { status: 'resolved'; candidate: MatchCandidate }
+    | { status: 'ambiguous'; bestDistance: number }
+    | { status: 'too-far'; bestDistance: number }
+
 /**
  * Count occurrences with overlapping matches (advance by 1 after each hit).
  * `aaa` contains two overlapping occurrences of `aa`.
@@ -350,6 +370,246 @@ export function countOccurrences(content: string, needle: string): number {
     return count
 }
 
+type MultiMatchScanResult = {
+    totalOccurrences: number
+    previewCandidates: MatchCandidate[]
+    previewStartLineCounts: Map<number, number>
+    lineHintResolution?: LineHintResolution
+}
+
+function computeLineDistance(lineHint: number, startLine: number, endLine: number): number {
+    if (lineHint >= startLine && lineHint <= endLine) {
+        return 0
+    }
+    return lineHint < startLine ? startLine - lineHint : lineHint - endLine
+}
+
+/**
+ * Stream all overlapping matches of `needle` in O(1) extra memory and O(N) time:
+ * - retains only the first MAX_PREVIEW_OCCURRENCES candidates for error previews
+ * - tracks per-line counts only for those retained preview lines
+ * - computes incremental line numbers via a single forward cursor (no full lineOffsets array)
+ * - resolves the closest lineHint candidate online when lineHint is provided
+ */
+function scanMultipleMatches(
+    content: string,
+    needle: string,
+    firstMatchIndex: number,
+    lineHint?: number,
+): MultiMatchScanResult {
+    const matchLength = needle.length
+    // Every occurrence matches the exact same needle bytes, so its line span delta is constant.
+    let needleLineSpanDelta = 0
+    for (let k = 0; k < matchLength - 1; k++) {
+        if (needle.charCodeAt(k) === 10) {
+            needleLineSpanDelta++
+        }
+    }
+
+    const previewCandidates: MatchCandidate[] = []
+    const previewStartLineCounts = new Map<number, number>()
+
+    let totalOccurrences = 0
+    let currentLine = 1
+    let currentLineStart = 0
+    let nextNewlineOffset = content.indexOf('\n', 0)
+    let lastPreviewLine = -1
+    let pastLastPreviewLine = false
+
+    let bestDistance = Number.POSITIVE_INFINITY
+    let bestCandidate: MatchCandidate | undefined
+    let bestCount = 0
+
+    const advanceToOffset = (targetOffset: number): void => {
+        while (nextNewlineOffset !== -1 && nextNewlineOffset < targetOffset) {
+            currentLine++
+            currentLineStart = nextNewlineOffset + 1
+            nextNewlineOffset = content.indexOf('\n', currentLineStart)
+        }
+    }
+
+    let idx = firstMatchIndex
+    while (idx !== -1) {
+        totalOccurrences++
+        const needPreview = previewCandidates.length < MAX_PREVIEW_OCCURRENCES
+        const needLineTracking =
+            needPreview || lineHint !== undefined || !pastLastPreviewLine
+
+        if (needLineTracking) {
+            advanceToOffset(idx)
+            const startLine = currentLine
+            const endLine = startLine + needleLineSpanDelta
+
+            if (needPreview) {
+                const candidate: MatchCandidate = {
+                    matchIndex: idx,
+                    matchLength,
+                    startLine,
+                    endLine,
+                    startColumn: idx - currentLineStart + 1,
+                }
+                previewCandidates.push(candidate)
+                previewStartLineCounts.set(
+                    startLine,
+                    (previewStartLineCounts.get(startLine) ?? 0) + 1,
+                )
+                lastPreviewLine = startLine
+            } else if (startLine === lastPreviewLine) {
+                const updatedCount = (previewStartLineCounts.get(startLine) ?? 0) + 1
+                previewStartLineCounts.set(startLine, updatedCount)
+                if (updatedCount >= 2) {
+                    // Already know multiple occurrences share lastPreviewLine; stop tracking
+                    // unless lineHint still needs per-match line numbers.
+                    pastLastPreviewLine = true
+                }
+            } else {
+                pastLastPreviewLine = true
+            }
+
+            if (lineHint !== undefined) {
+                const distance = computeLineDistance(lineHint, startLine, endLine)
+                if (distance < bestDistance) {
+                    bestDistance = distance
+                    bestCandidate = {
+                        matchIndex: idx,
+                        matchLength,
+                        startLine,
+                        endLine,
+                        startColumn: idx - currentLineStart + 1,
+                    }
+                    bestCount = 1
+                } else if (distance === bestDistance) {
+                    bestCount++
+                }
+            }
+        }
+
+        const nextPos = idx + 1
+        if (nextPos > content.length - matchLength) {
+            break
+        }
+        idx = content.indexOf(needle, nextPos)
+    }
+
+    let lineHintResolution: LineHintResolution | undefined
+    if (lineHint !== undefined) {
+        if (bestDistance > MAX_LINE_HINT_DISTANCE) {
+            lineHintResolution = { status: 'too-far', bestDistance }
+        } else if (bestCount > 1 || !bestCandidate) {
+            lineHintResolution = { status: 'ambiguous', bestDistance }
+        } else {
+            lineHintResolution = { status: 'resolved', candidate: bestCandidate }
+        }
+    }
+
+    return {
+        totalOccurrences,
+        previewCandidates,
+        previewStartLineCounts,
+        lineHintResolution,
+    }
+}
+
+/**
+ * Extract only the lines covered by the <= MAX_PREVIEW_OCCURRENCES preview ranges
+ * without splitting the entire file into an unbounded array.
+ */
+function extractPreviewLines(
+    normalizedContent: string,
+    ranges: ReadonlyArray<{ start: number; end: number }>,
+): { linesByNumber: Map<number, string>; maxLineNumber: number } {
+    const linesByNumber = new Map<number, string>()
+    let maxNeededLine = 0
+    for (const range of ranges) {
+        if (range.end > maxNeededLine) {
+            maxNeededLine = range.end
+        }
+    }
+    if (maxNeededLine === 0 || normalizedContent.length === 0) {
+        return { linesByNumber, maxLineNumber: 0 }
+    }
+
+    let pos = 0
+    let lineNum = 0
+    while (pos < normalizedContent.length && lineNum < maxNeededLine) {
+        lineNum++
+        const nl = normalizedContent.indexOf('\n', pos)
+        const lineEnd = nl === -1 ? normalizedContent.length : nl
+        for (const range of ranges) {
+            if (lineNum >= range.start && lineNum <= range.end) {
+                linesByNumber.set(lineNum, normalizedContent.slice(pos, lineEnd))
+                break
+            }
+        }
+        if (nl === -1) {
+            break
+        }
+        pos = nl + 1
+    }
+    return { linesByNumber, maxLineNumber: lineNum }
+}
+
+function truncatePreviewLine(line: string): string {
+    if (line.length <= MAX_PREVIEW_LINE_LENGTH) {
+        return line
+    }
+    return `${line.slice(0, MAX_PREVIEW_LINE_LENGTH - 3)}...`
+}
+
+function formatMatchPreviews(
+    normalizedContent: string,
+    previewCandidates: readonly MatchCandidate[],
+    totalOccurrences: number,
+    startLineCounts: ReadonlyMap<number, number>,
+): string {
+    const previewPlans = previewCandidates.map((candidate) => {
+        const isLongSpan = candidate.endLine - candidate.startLine + 1 > MAX_PREVIEW_SPAN_LINES
+        const start = Math.max(1, candidate.startLine - PREVIEW_CONTEXT_LINES)
+        const desiredEnd =
+            (isLongSpan ? candidate.startLine : candidate.endLine) + PREVIEW_CONTEXT_LINES
+        return { candidate, isLongSpan, start, end: desiredEnd }
+    })
+
+    const { linesByNumber, maxLineNumber } = extractPreviewLines(normalizedContent, previewPlans)
+
+    const blocks: string[] = []
+    for (let i = 0; i < previewPlans.length; i++) {
+        const { candidate, isLongSpan, start, end } = previewPlans[i]
+        const spanLabel =
+            candidate.startLine === candidate.endLine
+                ? `line ${candidate.startLine}`
+                : `lines ${candidate.startLine}-${candidate.endLine}`
+        const colSuffix =
+            (startLineCounts.get(candidate.startLine) ?? 0) > 1
+                ? `, col ${candidate.startColumn}`
+                : ''
+        const previewEnd = Math.min(maxLineNumber, end)
+        const lineWidth = String(previewEnd).length
+        const lines: string[] = [`Match ${i + 1} (${spanLabel}${colSuffix}):`]
+        for (let lineNum = start; lineNum <= previewEnd; lineNum++) {
+            const isMatchedLine = lineNum >= candidate.startLine && lineNum <= candidate.endLine
+            const marker = isMatchedLine ? '>' : ' '
+            const paddedLineNum = String(lineNum).padStart(lineWidth, ' ')
+            const lineText = truncatePreviewLine(linesByNumber.get(lineNum) ?? '')
+            const suffix = lineText.length > 0 ? ` ${lineText}` : ''
+            lines.push(`${marker} ${paddedLineNum} |${suffix}`)
+        }
+        if (isLongSpan && previewEnd < candidate.endLine) {
+            lines.push(
+                `  ${''.padStart(lineWidth, ' ')} | ... (match continues through line ${candidate.endLine})`,
+            )
+        }
+        blocks.push(lines.join('\n'))
+    }
+
+    if (totalOccurrences > MAX_PREVIEW_OCCURRENCES) {
+        const remaining = totalOccurrences - MAX_PREVIEW_OCCURRENCES
+        blocks.push(`... and ${remaining} more occurrence(s)`)
+    }
+
+    return blocks.join('\n\n')
+}
+
 function getNotFoundError(path: string, editIndex: number, totalEdits: number): Error {
     if (totalEdits === 1) {
         return new Error(
@@ -365,15 +625,34 @@ function getDuplicateError(
     path: string,
     editIndex: number,
     totalEdits: number,
-    occurrences: number,
+    normalizedContent: string,
+    scan: MultiMatchScanResult,
+    lineHintFailure?: {
+        lineHint: number
+        reason: 'ambiguous' | 'too-far'
+        bestDistance: number
+    },
 ): Error {
-    if (totalEdits === 1) {
-        return new Error(
-            `Found ${occurrences} occurrences of the text in ${path}. The text must be unique. Please provide more context to make it unique.`,
-        )
+    const occurrences = scan.totalOccurrences
+    const subject = totalEdits === 1 ? 'the text' : `edits[${editIndex}]`
+    let detail: string
+    if (lineHintFailure?.reason === 'ambiguous') {
+        detail = `lineHint=${lineHintFailure.lineHint} is ambiguous (multiple matches are equidistant at distance ${lineHintFailure.bestDistance}). Provide more context or a more specific lineHint to disambiguate.`
+    } else if (lineHintFailure?.reason === 'too-far') {
+        detail = `lineHint=${lineHintFailure.lineHint} is too far from all matches (closest is ${lineHintFailure.bestDistance} lines away; maximum allowed distance is ${MAX_LINE_HINT_DISTANCE}). Provide more context or an accurate lineHint to disambiguate.`
+    } else if (totalEdits === 1) {
+        detail = 'The text must be unique. Provide more context or pass lineHint to disambiguate.'
+    } else {
+        detail = 'Each oldText must be unique. Provide more context or pass lineHint to disambiguate.'
     }
+    const previews = formatMatchPreviews(
+        normalizedContent,
+        scan.previewCandidates,
+        scan.totalOccurrences,
+        scan.previewStartLineCounts,
+    )
     return new Error(
-        `Found ${occurrences} occurrences of edits[${editIndex}] in ${path}. Each oldText must be unique. Please provide more context to make it unique.`,
+        `Found ${occurrences} occurrences of ${subject} in ${path}. ${detail}\n\n${previews}`,
     )
 }
 
@@ -406,16 +685,27 @@ export function matchEditsAgainstContent(
     const normalizedEdits = edits.map((edit) => ({
         oldText: normalizeToLF(edit.oldText),
         newText: normalizeToLF(edit.newText),
+        lineHint: edit.lineHint,
     }))
 
     for (let i = 0; i < normalizedEdits.length; i++) {
-        if (normalizedEdits[i].oldText.length === 0) {
+        const edit = normalizedEdits[i]
+        if (edit.oldText.length === 0) {
             throw getEmptyOldTextError(path, i, normalizedEdits.length)
         }
         // Reject oldText that collapses to empty under fuzzy normalize so we
         // never perform a zero-length insert via fuzzy matching.
-        if (normalizeForFuzzyMatch(normalizedEdits[i].oldText) === '') {
+        if (normalizeForFuzzyMatch(edit.oldText) === '') {
             throw getEmptyOldTextError(path, i, normalizedEdits.length)
+        }
+        if (
+            edit.lineHint !== undefined &&
+            (typeof edit.lineHint !== 'number' ||
+                !Number.isSafeInteger(edit.lineHint) ||
+                edit.lineHint < 1)
+        ) {
+            const field = normalizedEdits.length === 1 ? 'lineHint' : `edits[${i}].lineHint`
+            throw new Error(`${field} must be a positive integer`)
         }
     }
 
@@ -430,21 +720,62 @@ export function matchEditsAgainstContent(
     const matchedEdits: MatchedEdit[] = []
     for (let i = 0; i < normalizedEdits.length; i++) {
         const edit = normalizedEdits[i]
-        const matchResult = fuzzyFindText(replacementBaseContent, edit.oldText)
-        if (!matchResult.found) {
-            throw getNotFoundError(path, i, normalizedEdits.length)
-        }
         const needle = usedFuzzyMatch
             ? normalizeForFuzzyMatch(edit.oldText)
             : edit.oldText
-        const occurrences = countOccurrences(replacementBaseContent, needle)
-        if (occurrences > 1) {
-            throw getDuplicateError(path, i, normalizedEdits.length, occurrences)
+        const firstMatchIndex = replacementBaseContent.indexOf(needle)
+        if (firstMatchIndex === -1) {
+            throw getNotFoundError(path, i, normalizedEdits.length)
         }
+
+        let matchIndex = firstMatchIndex
+        const matchLength = needle.length
+        const secondMatchIndex =
+            firstMatchIndex + 1 <= replacementBaseContent.length - matchLength
+                ? replacementBaseContent.indexOf(needle, firstMatchIndex + 1)
+                : -1
+
+        if (secondMatchIndex !== -1) {
+            const scan = scanMultipleMatches(
+                replacementBaseContent,
+                needle,
+                firstMatchIndex,
+                edit.lineHint,
+            )
+
+            if (edit.lineHint !== undefined && scan.lineHintResolution) {
+                const resolution = scan.lineHintResolution
+                if (resolution.status === 'resolved') {
+                    matchIndex = resolution.candidate.matchIndex
+                } else {
+                    throw getDuplicateError(
+                        path,
+                        i,
+                        normalizedEdits.length,
+                        normalizedContent,
+                        scan,
+                        {
+                            lineHint: edit.lineHint,
+                            reason: resolution.status,
+                            bestDistance: resolution.bestDistance,
+                        },
+                    )
+                }
+            } else {
+                throw getDuplicateError(
+                    path,
+                    i,
+                    normalizedEdits.length,
+                    normalizedContent,
+                    scan,
+                )
+            }
+        }
+
         matchedEdits.push({
             editIndex: i,
-            matchIndex: matchResult.index,
-            matchLength: matchResult.matchLength,
+            matchIndex,
+            matchLength,
             newText: edit.newText,
         })
     }

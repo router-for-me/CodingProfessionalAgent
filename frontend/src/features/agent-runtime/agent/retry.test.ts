@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
     AGENT_RETRY_DELAYS_MS,
+    MAX_MODEL_OUTPUT_RETRIES,
     classifyAgentError,
     defaultSleep,
     isContextOverflowError,
+    isModelOutputError,
     isTransientAgentError,
     sleepForRetryAttempt,
 } from './retry'
@@ -137,6 +139,104 @@ describe('agent retry classification', () => {
         abort.name = 'AbortError'
         expect(classifyAgentError(abort)).toBe('aborted')
         expect(classifyAgentError(new Error('Request was aborted'))).toBe('aborted')
+    })
+
+    it('classifies STREAM_STALLED and wake-resume stall as transient', () => {
+        expect(
+            classifyAgentError(
+                Object.assign(new Error('Stream stalled: no events received for 120000ms'), {
+                    code: 'STREAM_STALLED',
+                }),
+            ),
+        ).toBe('transient')
+        expect(
+            classifyAgentError(new Error('Stream stalled: no initial events received for 300000ms')),
+        ).toBe('transient')
+        expect(
+            classifyAgentError(
+                new Error('websocket error: connection stalled after system resume'),
+            ),
+        ).toBe('transient')
+    })
+
+    it('classifies malformed tool args, degeneration loops, and oversized args as model_output_error', () => {
+        expect(MAX_MODEL_OUTPUT_RETRIES).toBe(2)
+
+        const badArgs = new Error(
+            'Invalid tool call arguments: Unexpected token at position 400',
+        )
+        expect(classifyAgentError(badArgs)).toBe('model_output_error')
+        expect(isModelOutputError(badArgs)).toBe(true)
+        expect(isTransientAgentError(badArgs)).toBe(false)
+
+        const degenByCode = Object.assign(
+            new Error('Model output degenerated into a repetition loop (tool: exec)'),
+            { code: 'MODEL_DEGENERATION_ABORTED' },
+        )
+        expect(classifyAgentError(degenByCode)).toBe('model_output_error')
+        expect(
+            classifyAgentError(
+                new Error('Model output degenerated into a repetition loop (tool: exec)'),
+            ),
+        ).toBe('model_output_error')
+
+        const oversizedByCode = Object.assign(
+            new Error(
+                'Tool call arguments exceeded maximum size limit of 131072 chars (got 135000 chars, tool: exec)',
+            ),
+            { code: 'TOOL_ARGUMENTS_TOO_LARGE' },
+        )
+        expect(classifyAgentError(oversizedByCode)).toBe('model_output_error')
+        expect(
+            classifyAgentError(
+                new Error(
+                    'Tool call arguments exceeded maximum size limit of 131072 chars (got 135000 chars, tool: exec)',
+                ),
+            ),
+        ).toBe('model_output_error')
+    })
+
+    it('never misclassifies JSON parse positions 401/403/429/400 or INVALID_TOOL_CALL_ARGUMENTS as HTTP fatal', () => {
+        for (const pos of [401, 403, 429, 400]) {
+            const err = new Error(
+                `Invalid tool call arguments: Expected double-quoted property name in JSON at position ${pos}`,
+            )
+            expect(classifyAgentError(err)).toBe('model_output_error')
+            expect(isModelOutputError(err)).toBe(true)
+        }
+
+        const codedErr = Object.assign(
+            new Error('Expected comma in JSON at position 401'),
+            { code: 'INVALID_TOOL_CALL_ARGUMENTS' },
+        )
+        expect(classifyAgentError(codedErr)).toBe('model_output_error')
+        expect(isModelOutputError(codedErr)).toBe(true)
+
+        const codedWith400 = Object.assign(
+            new Error('Malformed JSON at position 401'),
+            { code: 'INVALID_TOOL_CALL_ARGUMENTS', status: 400 },
+        )
+        expect(classifyAgentError(codedWith400)).toBe('model_output_error')
+    })
+
+    it('lets structured model-output error codes beat message-text abort and context overflow heuristics', () => {
+        const abortTextErr = {
+            code: 'INVALID_TOOL_CALL_ARGUMENTS',
+            message: 'Invalid tool call arguments: Unexpected token AbortError',
+        }
+        expect(classifyAgentError(abortTextErr)).toBe('model_output_error')
+
+        const overflowTextErr = {
+            code: 'INVALID_TOOL_CALL_ARGUMENTS',
+            message: 'Invalid tool call arguments: too many tokens near position 12',
+        }
+        expect(classifyAgentError(overflowTextErr)).toBe('model_output_error')
+
+        const genuineAbort = new Error('Operation cancelled')
+        genuineAbort.name = 'AbortError'
+        expect(classifyAgentError(genuineAbort)).toBe('aborted')
+
+        expect(classifyAgentError({ code: 'ABORT_ERR', message: 'aborted' })).toBe('aborted')
     })
 })
 

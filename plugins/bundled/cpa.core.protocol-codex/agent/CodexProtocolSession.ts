@@ -27,6 +27,9 @@ export interface CodexProtocolSessionOptions extends ProtocolSessionContext {
     generateRequestId?: () => string
     now?: () => number
     geminiSearchTransport?: GeminiSearchTransport
+    firstEventTimeoutMs?: number
+    streamIdleTimeoutMs?: number
+    wallClockCheckIntervalMs?: number
 }
 
 function resolveNativeBridge(contextBridge?: unknown): NativeBridge {
@@ -77,6 +80,9 @@ export class CodexProtocolSession implements ProtocolSession {
             connectionNamespace: options.connectionNamespace,
             generateRequestId: options.generateRequestId,
             now: options.now,
+            firstEventTimeoutMs: options.firstEventTimeoutMs,
+            streamIdleTimeoutMs: options.streamIdleTimeoutMs,
+            wallClockCheckIntervalMs: options.wallClockCheckIntervalMs,
         })
     }
 

@@ -2,11 +2,14 @@ import { describe, expect, it, vi } from 'vitest'
 import type {
     AgentTool,
     AssistantEntry,
+    ConversationEntry,
     ModelCatalogEntry,
+    ProtocolClient,
     SubAgentRecord,
     UserEntry,
 } from '@cpa/plugin-api'
 import type { PreparedAgentRun } from '@/features/agent/types'
+import { AgentLoop, USER_PROMPT_HOOK_CONTEXT_PREFIX } from '../agent/agentLoop'
 import type { AgentRunEvent } from '../agent/types'
 import {
     collectSpawnAgentToolCallIds,
@@ -14,6 +17,7 @@ import {
     parseModelSpec,
     resolveCatalogModel,
     resolveChildReasoning,
+    resolveInterruptedUserReplay,
     SubAgentHost,
     type SubAgentRunRequest,
 } from './SubAgentHost'
@@ -4610,5 +4614,710 @@ describe('SubAgentHost', () => {
         await spawnPromise
 
         expect(stopReasons).toEqual(['aborted'])
+    })
+
+    it('deduplicates interrupted duplicate sendMessage replay and trims dangling unfinished assistant entries', async () => {
+        const requests: SubAgentRunRequest[] = []
+        const emittedUsers: UserEntry[] = []
+        let idSeq = 0
+        const host = new SubAgentHost({
+            generateId: () => `dedup-${++idSeq}`,
+            now: () => 5000,
+            run: async function* (req) {
+                requests.push(req)
+                const doneReply: AssistantEntry = {
+                    id: `a-resumed-${requests.length}`,
+                    sessionId: req.sessionId,
+                    createdAt: 5001,
+                    completedAt: 5050,
+                    kind: 'assistant',
+                    content: [{ type: 'text', text: 'Recovered reply' }],
+                    status: 'done',
+                    stopReason: 'stop',
+                }
+                yield { type: 'agent-start', runId: req.runId, sessionId: req.sessionId }
+                yield { type: 'assistant-end', runId: req.runId, sessionId: req.sessionId, entry: doneReply }
+                yield {
+                    type: 'agent-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entries: [...req.entries, doneReply],
+                }
+            },
+        })
+
+        const existingUser: UserEntry = {
+            id: 'u-interrupted',
+            sessionId: 'ag-interrupted',
+            createdAt: 1000,
+            kind: 'user',
+            content: [{ type: 'text', text: 'Fix the failing build' }],
+        }
+        const danglingAssistant: AssistantEntry = {
+            id: 'a-dangling-aborted',
+            sessionId: 'ag-interrupted',
+            createdAt: 1100,
+            kind: 'assistant',
+            content: [
+                {
+                    type: 'toolCall',
+                    id: 'call_partial',
+                    name: 'read',
+                    arguments: { path: 'src/app.ts' },
+                },
+            ],
+            status: 'aborted',
+            stopReason: 'aborted',
+        }
+
+        host.configure({
+            prepared: preparedRun(),
+            codingTools: [readTool],
+            models: [model],
+            getEntries: async () => [existingUser, danglingAssistant],
+        })
+        host.setParentContext({ sessionId: 'parent', runId: 'run-1' })
+        host.hydrate([
+            {
+                id: 'ag-interrupted',
+                name: 'Worker',
+                color: '#9b7dff',
+                icon: 'sparkle',
+                parentSessionId: 'parent',
+                sessionId: 'ag-interrupted',
+                modelId: model.id,
+                status: 'aborted',
+                createdAt: 900,
+                updatedAt: 1200,
+                completedAt: 1200,
+            },
+        ])
+        host.subscribe({
+            onStateChange: () => {},
+            onUserEntry: (entry) => {
+                emittedUsers.push(entry)
+            },
+        })
+
+        const result = await host.sendMessage('ag-interrupted', 'Fix the failing build')
+        expect(result.isError).toBe(false)
+        expect(emittedUsers).toHaveLength(0)
+        expect(requests).toHaveLength(1)
+        expect(requests[0]!.userEntry.id).toBe('u-interrupted')
+        // Dangling aborted assistant with unfulfilled tool call must be trimmed cleanly.
+        expect(requests[0]!.entries.map((e) => e.id)).toEqual(['u-interrupted'])
+    })
+
+    it('deduplicates interrupted replay when trailing assistant is done/stop without usage and has dangling tool calls, or when no assistant exists yet', async () => {
+        const requests: SubAgentRunRequest[] = []
+        const emittedUsers: UserEntry[] = []
+        let idSeq = 0
+        let persistedEntries: any[] = []
+
+        const host = new SubAgentHost({
+            generateId: () => `dedup-case-${++idSeq}`,
+            now: () => 8000,
+            run: async function* (req) {
+                requests.push(req)
+                const doneReply: AssistantEntry = {
+                    id: `a-ok-${requests.length}`,
+                    sessionId: req.sessionId,
+                    createdAt: 8001,
+                    completedAt: 8020,
+                    kind: 'assistant',
+                    content: [{ type: 'text', text: 'Completed cleanly' }],
+                    status: 'done',
+                    stopReason: 'stop',
+                }
+                yield { type: 'agent-start', runId: req.runId, sessionId: req.sessionId }
+                yield { type: 'assistant-end', runId: req.runId, sessionId: req.sessionId, entry: doneReply }
+                yield {
+                    type: 'agent-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entries: [...req.entries, doneReply],
+                }
+            },
+        })
+
+        host.configure({
+            prepared: preparedRun(),
+            codingTools: [readTool],
+            models: [model],
+            getEntries: async () => [...persistedEntries],
+        })
+        host.setParentContext({ sessionId: 'parent', runId: 'run-1' })
+        host.subscribe({
+            onStateChange: () => {},
+            onUserEntry: (entry) => emittedUsers.push(entry),
+        })
+
+        // Case A: finalized done/stop assistant with usage === undefined and dangling toolCall
+        persistedEntries = [
+            {
+                id: 'u-dangling-stop',
+                sessionId: 'ag-stop-dangling',
+                createdAt: 1000,
+                kind: 'user',
+                content: [{ type: 'text', text: 'Inspect files' }],
+            },
+            {
+                id: 'a-stop-dangling',
+                sessionId: 'ag-stop-dangling',
+                createdAt: 1100,
+                kind: 'assistant',
+                content: [
+                    { type: 'toolCall', id: 'call_dangling', name: 'read', arguments: {} },
+                ],
+                status: 'done',
+                stopReason: 'stop',
+            },
+        ]
+        host.hydrate([
+            {
+                id: 'ag-stop-dangling',
+                name: 'Inspector',
+                color: '#9b7dff',
+                icon: 'sparkle',
+                parentSessionId: 'parent',
+                sessionId: 'ag-stop-dangling',
+                modelId: model.id,
+                status: 'completed',
+                createdAt: 900,
+                updatedAt: 1200,
+                completedAt: 1200,
+            },
+            {
+                id: 'ag-empty-after-user',
+                name: 'Starter',
+                color: '#3dd68c',
+                icon: 'atom',
+                parentSessionId: 'parent',
+                sessionId: 'ag-empty-after-user',
+                modelId: model.id,
+                status: 'aborted',
+                createdAt: 900,
+                updatedAt: 1200,
+                completedAt: 1200,
+            },
+            {
+                id: 'ag-pending-tooluse',
+                name: 'ToolRunner',
+                color: '#f778ba',
+                icon: 'flower',
+                parentSessionId: 'parent',
+                sessionId: 'ag-pending-tooluse',
+                modelId: model.id,
+                status: 'aborted',
+                createdAt: 900,
+                updatedAt: 1200,
+                completedAt: 1200,
+            },
+        ])
+
+        await host.sendMessage('ag-stop-dangling', 'Inspect files')
+        expect(emittedUsers).toHaveLength(0)
+        expect(requests[0]!.userEntry.id).toBe('u-dangling-stop')
+        expect(requests[0]!.entries.map((e) => e.id)).toEqual(['u-dangling-stop'])
+
+        // Case B: empty after matching trailing user entry
+        persistedEntries = [
+            {
+                id: 'u-only',
+                sessionId: 'ag-empty-after-user',
+                createdAt: 2000,
+                kind: 'user',
+                content: [{ type: 'text', text: 'Run checks' }],
+            },
+        ]
+        await host.sendMessage('ag-empty-after-user', 'Run checks')
+        expect(emittedUsers).toHaveLength(0)
+        expect(requests[1]!.userEntry.id).toBe('u-only')
+        expect(requests[1]!.entries.map((e) => e.id)).toEqual(['u-only'])
+
+        // Case C: valid completed done/toolUse assistant awaiting pending tool execution is preserved
+        persistedEntries = [
+            {
+                id: 'u-tooluse',
+                sessionId: 'ag-pending-tooluse',
+                createdAt: 3000,
+                kind: 'user',
+                content: [{ type: 'text', text: 'Read README' }],
+            },
+            {
+                id: 'a-tooluse',
+                sessionId: 'ag-pending-tooluse',
+                createdAt: 3100,
+                completedAt: 3200,
+                kind: 'assistant',
+                content: [
+                    { type: 'toolCall', id: 'call_readme', name: 'read', arguments: { path: 'README.md' } },
+                ],
+                status: 'done',
+                stopReason: 'toolUse',
+            },
+        ]
+        await host.sendMessage('ag-pending-tooluse', 'Read README')
+        expect(emittedUsers).toHaveLength(0)
+        expect(requests[2]!.userEntry.id).toBe('u-tooluse')
+        expect(requests[2]!.entries.map((e) => e.id)).toEqual(['u-tooluse', 'a-tooluse'])
+    })
+
+    it('appends a brand-new user entry when re-sending the exact same text after a cleanly completed turn', async () => {
+        const requests: SubAgentRunRequest[] = []
+        const emittedUsers: UserEntry[] = []
+        let idSeq = 0
+        const host = new SubAgentHost({
+            generateId: () => `repeat-${++idSeq}`,
+            now: () => 2000 + idSeq * 10,
+            run: async function* (req) {
+                requests.push(req)
+                const reply: AssistantEntry = {
+                    id: `a-${requests.length}`,
+                    sessionId: req.sessionId,
+                    createdAt: 2000 + requests.length * 100,
+                    completedAt: 2050 + requests.length * 100,
+                    kind: 'assistant',
+                    content: [{ type: 'text', text: `Reply ${requests.length}` }],
+                    status: 'done',
+                    stopReason: 'stop',
+                }
+                const nextEntries = req.entries.some((e) => e.id === req.userEntry.id)
+                    ? [...req.entries, reply]
+                    : [...req.entries, req.userEntry, reply]
+                yield { type: 'agent-start', runId: req.runId, sessionId: req.sessionId }
+                yield { type: 'assistant-end', runId: req.runId, sessionId: req.sessionId, entry: reply }
+                yield {
+                    type: 'agent-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entries: nextEntries,
+                }
+            },
+        })
+
+        host.configure({
+            prepared: preparedRun(),
+            codingTools: [readTool],
+            models: [model],
+        })
+        host.setParentContext({ sessionId: 'parent', runId: 'run-1' })
+        host.subscribe({
+            onStateChange: () => {},
+            onUserEntry: (entry) => emittedUsers.push(entry),
+        })
+
+        await host.spawn('start work', { name: 'Stepper' })
+        const agentId = host.list('parent')[0]!.id
+
+        await host.sendMessage(agentId, 'continue')
+        await host.sendMessage(agentId, 'continue')
+
+        // 1 spawn prompt + 2 legitimate repeated "continue" follow-ups = 3 distinct user entries.
+        expect(emittedUsers).toHaveLength(3)
+        expect(new Set(emittedUsers.map((u) => u.id)).size).toBe(3)
+        expect(requests).toHaveLength(3)
+        expect(requests[1]!.userEntry.id).not.toBe(requests[2]!.userEntry.id)
+        const runtime = (host as any).runtimes.get(agentId)
+        const userEntries = runtime.entries.filter((e: any) => e.kind === 'user')
+        expect(userEntries).toHaveLength(3)
+    })
+
+    it('locks distinct per-step completedAt on each assistant entry in a multi-step turn without overwriting in finalizeRuntimeEntries', async () => {
+        let clock = 10_000
+        const host = new SubAgentHost({
+            generateId: (() => {
+                let n = 0
+                return () => `multi-step-${++n}`
+            })(),
+            now: () => clock,
+            run: async function* (request) {
+                yield { type: 'agent-start', runId: request.runId, sessionId: request.sessionId }
+
+                // Step 1 finishes at t=12_000 without pre-set completedAt (SubAgentHost stamps it)
+                clock = 12_000
+                const step1: AssistantEntry = {
+                    id: 'a-step-1',
+                    sessionId: request.sessionId,
+                    createdAt: 10_000,
+                    kind: 'assistant',
+                    content: [
+                        { type: 'toolCall', id: 'call_1', name: 'read', arguments: {} },
+                    ],
+                    status: 'done',
+                    stopReason: 'toolUse',
+                }
+                yield { type: 'assistant-end', runId: request.runId, sessionId: request.sessionId, entry: step1 }
+
+                // Tool executes until t=25_000, Step 2 finishes at t=30_000 with explicit completedAt
+                clock = 30_000
+                const step2: AssistantEntry = {
+                    id: 'a-step-2',
+                    sessionId: request.sessionId,
+                    createdAt: 25_000,
+                    completedAt: 30_000,
+                    kind: 'assistant',
+                    content: [{ type: 'text', text: 'Final multi-step answer' }],
+                    status: 'done',
+                    stopReason: 'stop',
+                }
+                yield { type: 'assistant-end', runId: request.runId, sessionId: request.sessionId, entry: step2 }
+
+                // Turn ends later at t=50_000; agent-end carries step1 (without completedAt) and step2
+                clock = 50_000
+                yield {
+                    type: 'agent-end',
+                    runId: request.runId,
+                    sessionId: request.sessionId,
+                    entries: [
+                        request.userEntry,
+                        step1,
+                        {
+                            id: 'tr-1',
+                            sessionId: request.sessionId,
+                            createdAt: 25_000,
+                            kind: 'toolResult',
+                            toolCallId: 'call_1',
+                            toolName: 'read',
+                            content: [{ type: 'text', text: 'file contents' }],
+                            isError: false,
+                            durationMs: 13_000,
+                        },
+                        step2,
+                    ],
+                }
+                // Advance clock further before finalizeRuntimeEntries runs at turn completion
+                clock = 90_000
+            },
+        })
+
+        host.configure({
+            prepared: preparedRun(),
+            codingTools: [readTool],
+            models: [model],
+        })
+        host.setParentContext({ sessionId: 'parent', runId: 'run-1' })
+
+        await host.spawn('Do multi-step work', { name: 'MultiStepper' })
+        const agentId = host.list('parent')[0]!.id
+        const runtime = (host as any).runtimes.get(agentId)
+        const assistants = runtime.entries.filter(
+            (entry: any): entry is AssistantEntry => entry.kind === 'assistant',
+        )
+
+        expect(assistants).toHaveLength(2)
+        expect(assistants[0]!.id).toBe('a-step-1')
+        expect(assistants[0]!.completedAt).toBe(12_000)
+        expect(assistants[1]!.id).toBe('a-step-2')
+        expect(assistants[1]!.completedAt).toBe(30_000)
+        // Neither completed assistant was overwritten with the turn-end timestamp (90_000).
+        expect(host.get(agentId)?.completedAt).toBe(90_000)
+    })
+
+    it('resumes only missing tool calls from a partially completed parallel batch when replaying an interrupted subagent', async () => {
+        const executed: string[] = []
+        const toolA: AgentTool = {
+            name: 'tool_a',
+            label: 'tool_a',
+            description: 'Tool A',
+            parameters: { type: 'object', properties: {} },
+            validate: (input) => (input ?? {}) as Record<string, unknown>,
+            execute: async () => {
+                executed.push('tool_a')
+                return { content: [{ type: 'text', text: 'fresh A' }] }
+            },
+        }
+        const toolB: AgentTool = {
+            name: 'tool_b',
+            label: 'tool_b',
+            description: 'Tool B',
+            parameters: { type: 'object', properties: {} },
+            validate: (input) => (input ?? {}) as Record<string, unknown>,
+            execute: async () => {
+                executed.push('tool_b')
+                return { content: [{ type: 'text', text: 'fresh B' }] }
+            },
+        }
+
+        const providerCallEntries: ConversationEntry[][] = []
+        const fakeClient: ProtocolClient = {
+            stream: (input) => ({
+                async *[Symbol.asyncIterator]() {
+                    providerCallEntries.push(input.entries.slice())
+                    const finalEntry: AssistantEntry = {
+                        id: `a-next-${providerCallEntries.length}`,
+                        sessionId: input.entries[0]?.sessionId ?? 'ag-partial',
+                        createdAt: 5_000,
+                        completedAt: 5_100,
+                        kind: 'assistant',
+                        model: input.model.id,
+                        content: [{ type: 'text', text: 'Resumed and completed' }],
+                        status: 'done',
+                        stopReason: 'stop',
+                    }
+                    yield { type: 'done', reason: 'stop', message: finalEntry }
+                },
+            }),
+        }
+
+        let persistedEntries: ConversationEntry[] = []
+        const emittedUsers: UserEntry[] = []
+        const host = new SubAgentHost({
+            generateId: (() => {
+                let n = 0
+                return () => `partial-resume-${++n}`
+            })(),
+            now: () => 5_000,
+            run: (req) => {
+                const loop = new AgentLoop({ client: fakeClient, now: () => 5_000 })
+                return loop.run({
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entries: req.entries,
+                    userEntry: req.userEntry,
+                    model: req.model,
+                    systemPrompt: req.systemPrompt,
+                    tools: req.tools,
+                    signal: req.signal,
+                })
+            },
+        })
+
+        host.configure({
+            prepared: preparedRun(),
+            codingTools: [toolA, toolB],
+            models: [model],
+            getEntries: async () => [...persistedEntries],
+        })
+        host.setParentContext({ sessionId: 'parent', runId: 'run-1' })
+        host.subscribe({
+            onStateChange: () => {},
+            onUserEntry: (entry) => emittedUsers.push(entry),
+        })
+
+        host.hydrate([
+            {
+                id: 'ag-partial',
+                name: 'PartialRunner',
+                color: '#9b7dff',
+                icon: 'sparkle',
+                parentSessionId: 'parent',
+                sessionId: 'ag-partial',
+                modelId: model.id,
+                status: 'aborted',
+                createdAt: 900,
+                updatedAt: 2_000,
+                completedAt: 2_000,
+            },
+            {
+                id: 'ag-fulfilled',
+                name: 'FulfilledRunner',
+                color: '#3dd68c',
+                icon: 'atom',
+                parentSessionId: 'parent',
+                sessionId: 'ag-fulfilled',
+                modelId: model.id,
+                status: 'aborted',
+                createdAt: 900,
+                updatedAt: 2_000,
+                completedAt: 2_000,
+            },
+        ])
+
+        // Partial batch: user -> assistant(A, B) -> toolResult(A)
+        persistedEntries = [
+            {
+                id: 'u-partial',
+                sessionId: 'ag-partial',
+                createdAt: 1_000,
+                kind: 'user',
+                content: [{ type: 'text', text: 'Run A and B' }],
+            },
+            {
+                id: 'a-partial',
+                sessionId: 'ag-partial',
+                createdAt: 1_100,
+                completedAt: 1_200,
+                kind: 'assistant',
+                content: [
+                    { type: 'toolCall', id: 'call_a', name: 'tool_a', arguments: {} },
+                    { type: 'toolCall', id: 'call_b', name: 'tool_b', arguments: {} },
+                ],
+                status: 'done',
+                stopReason: 'toolUse',
+            },
+            {
+                id: 'tr-a',
+                sessionId: 'ag-partial',
+                createdAt: 1_500,
+                kind: 'toolResult',
+                toolCallId: 'call_a',
+                toolName: 'tool_a',
+                content: [{ type: 'text', text: 'saved A' }],
+                isError: false,
+            },
+        ]
+
+        await host.sendMessage('ag-partial', 'Run A and B')
+        expect(emittedUsers).toHaveLength(0)
+        expect(executed).toEqual(['tool_b'])
+        expect(providerCallEntries).toHaveLength(1)
+        expect(providerCallEntries[0]!.map((e) => e.kind)).toEqual([
+            'user',
+            'assistant',
+            'toolResult',
+            'toolResult',
+        ])
+
+        // Fully fulfilled batch: user -> assistant(A, B) -> toolResult(A), toolResult(B)
+        executed.length = 0
+        persistedEntries = [
+            ...persistedEntries.map((e) => ({ ...e, sessionId: 'ag-fulfilled' })),
+            {
+                id: 'tr-b',
+                sessionId: 'ag-fulfilled',
+                createdAt: 1_600,
+                kind: 'toolResult',
+                toolCallId: 'call_b',
+                toolName: 'tool_b',
+                content: [{ type: 'text', text: 'saved B' }],
+                isError: false,
+            },
+        ]
+
+        await host.sendMessage('ag-fulfilled', 'Run A and B')
+        expect(emittedUsers).toHaveLength(0)
+        expect(executed).toEqual([])
+        expect(providerCallEntries).toHaveLength(2)
+        expect(providerCallEntries[1]!.map((e) => e.kind)).toEqual([
+            'user',
+            'assistant',
+            'toolResult',
+            'toolResult',
+        ])
+    })
+
+    it('deduplicates an interrupted user entry augmented with UserPromptSubmit hook context while still appending genuinely different prompts', async () => {
+        const hookAugmentedUser: UserEntry = {
+            id: 'u-hooked',
+            sessionId: 'ag-hooked',
+            createdAt: 1_000,
+            kind: 'user',
+            content: [
+                { type: 'text', text: 'Audit auth middleware' },
+                {
+                    type: 'text',
+                    text: `${USER_PROMPT_HOOK_CONTEXT_PREFIX}Project uses strict TypeScript and pnpm`,
+                },
+            ],
+        }
+        const interruptedEntries: ConversationEntry[] = [
+            hookAugmentedUser,
+            {
+                id: 'a-aborted',
+                sessionId: 'ag-hooked',
+                createdAt: 1_100,
+                kind: 'assistant',
+                content: [],
+                status: 'aborted',
+                stopReason: 'aborted',
+            },
+        ]
+
+        // Direct replay helper checks: exact original prompt matches; different prompt does not.
+        const matched = resolveInterruptedUserReplay(
+            interruptedEntries,
+            'Audit auth middleware',
+        )
+        expect(matched).not.toBeNull()
+        expect(matched?.userEntry.id).toBe('u-hooked')
+        expect(matched?.cleanedEntries.map((e) => e.id)).toEqual(['u-hooked'])
+
+        expect(
+            resolveInterruptedUserReplay(interruptedEntries, 'Audit billing service'),
+        ).toBeNull()
+
+        // End-to-end via SubAgentHost.sendMessage:
+        const requests: SubAgentRunRequest[] = []
+        const emittedUsers: UserEntry[] = []
+        let idSeq = 0
+        const host = new SubAgentHost({
+            generateId: () => `hook-replay-${++idSeq}`,
+            now: () => 4_000 + idSeq * 10,
+            run: async function* (req) {
+                requests.push(req)
+                const reply: AssistantEntry = {
+                    id: `a-done-${requests.length}`,
+                    sessionId: req.sessionId,
+                    createdAt: 4_100,
+                    completedAt: 4_200,
+                    kind: 'assistant',
+                    content: [{ type: 'text', text: 'Audit finished' }],
+                    status: 'done',
+                    stopReason: 'stop',
+                }
+                const nextEntries = req.entries.some((e) => e.id === req.userEntry.id)
+                    ? [...req.entries, reply]
+                    : [...req.entries, req.userEntry, reply]
+                yield { type: 'agent-start', runId: req.runId, sessionId: req.sessionId }
+                yield { type: 'assistant-end', runId: req.runId, sessionId: req.sessionId, entry: reply }
+                yield {
+                    type: 'agent-end',
+                    runId: req.runId,
+                    sessionId: req.sessionId,
+                    entries: nextEntries,
+                }
+            },
+        })
+        host.configure({
+            prepared: preparedRun(),
+            codingTools: [readTool],
+            models: [model],
+            getEntries: async () => [...interruptedEntries],
+        })
+        host.setParentContext({ sessionId: 'parent', runId: 'run-1' })
+        host.subscribe({
+            onStateChange: () => {},
+            onUserEntry: (entry) => emittedUsers.push(entry),
+        })
+        host.hydrate([
+            {
+                id: 'ag-hooked',
+                name: 'HookedAgent',
+                color: '#9b7dff',
+                icon: 'sparkle',
+                parentSessionId: 'parent',
+                sessionId: 'ag-hooked',
+                modelId: model.id,
+                status: 'aborted',
+                createdAt: 900,
+                updatedAt: 1_200,
+                completedAt: 1_200,
+            },
+            {
+                id: 'ag-hooked-diff',
+                name: 'HookedDiffAgent',
+                color: '#f778ba',
+                icon: 'flower',
+                parentSessionId: 'parent',
+                sessionId: 'ag-hooked-diff',
+                modelId: model.id,
+                status: 'aborted',
+                createdAt: 900,
+                updatedAt: 1_200,
+                completedAt: 1_200,
+            },
+        ])
+
+        // Re-sending the exact original prompt deduplicates and does not emit a duplicate user entry.
+        await host.sendMessage('ag-hooked', 'Audit auth middleware')
+        expect(emittedUsers).toHaveLength(0)
+        expect(requests[0]!.userEntry.id).toBe('u-hooked')
+        expect(requests[0]!.entries.map((e) => e.id)).toEqual(['u-hooked'])
+
+        // Sending a genuinely different prompt does not deduplicate and emits a new user entry.
+        await host.sendMessage('ag-hooked-diff', 'Audit billing service')
+        expect(emittedUsers).toHaveLength(1)
+        expect(requests[1]!.userEntry.id).not.toBe('u-hooked')
     })
 })

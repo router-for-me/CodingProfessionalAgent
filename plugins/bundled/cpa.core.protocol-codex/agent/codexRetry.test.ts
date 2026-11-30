@@ -47,6 +47,67 @@ describe('codexRetry', () => {
             classifyCodexError(new Error('Codex stream closed before response.completed'))
         ).toBe('transient')
         expect(isCodexTransientError({ status: 502 })).toBe(true)
+        expect(classifyCodexError({ code: 'STREAM_STALLED', message: 'stalled' })).toBe('transient')
+        expect(
+            classifyCodexError(new Error('Stream stalled: no events received for 120000ms'))
+        ).toBe('transient')
+        expect(
+            classifyCodexError({
+                code: 'MODEL_DEGENERATION_ABORTED',
+                message: 'Model output degenerated into a repetition loop (tool: exec)',
+            })
+        ).toBe('transient')
+        expect(
+            classifyCodexError(
+                new Error('websocket error: connection stalled after system resume')
+            )
+        ).toBe('transient')
+    })
+
+    it('classifies INVALID_TOOL_CALL_ARGUMENTS before HTTP status heuristics even when message mentions position 401', () => {
+        const codedError = Object.assign(
+            new Error('Invalid tool call arguments: Unexpected token } in JSON at position 401'),
+            { code: 'INVALID_TOOL_CALL_ARGUMENTS' }
+        )
+        expect(classifyCodexError(codedError)).toBe('transient')
+        expect(isCodexTransientError(codedError)).toBe(true)
+
+        const messageOnlyError = new Error(
+            'Invalid tool call arguments: Unexpected token } in JSON at position 401'
+        )
+        expect(classifyCodexError(messageOnlyError)).toBe('transient')
+        expect(
+            classifyCodexError(
+                new Error('Invalid tool call arguments: Unexpected token at position 400')
+            )
+        ).toBe('transient')
+        expect(
+            classifyCodexError(
+                new Error('Invalid tool call arguments: Unexpected token at position 429')
+            )
+        ).toBe('transient')
+    })
+
+    it('lets structured model-output error codes beat message-text abort and context overflow heuristics', () => {
+        expect(
+            classifyCodexError({
+                code: 'INVALID_TOOL_CALL_ARGUMENTS',
+                message: 'Invalid tool call arguments: Unexpected token AbortError',
+            })
+        ).toBe('transient')
+
+        expect(
+            classifyCodexError({
+                code: 'INVALID_TOOL_CALL_ARGUMENTS',
+                message: 'Invalid tool call arguments: too many tokens near position 12',
+            })
+        ).toBe('transient')
+
+        const genuineAbort = new Error('Operation cancelled')
+        genuineAbort.name = 'AbortError'
+        expect(classifyCodexError(genuineAbort)).toBe('aborted')
+
+        expect(classifyCodexError({ code: 'ABORT_ERR', message: 'aborted' })).toBe('aborted')
     })
 
     it('classifies fatal auth/quota/client errors', () => {

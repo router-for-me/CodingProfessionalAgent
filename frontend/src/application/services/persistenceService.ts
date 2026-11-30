@@ -972,6 +972,11 @@ function sanitizeEntry(value: unknown): ConversationEntry | null {
             if (json.length <= 256 * 1024) displayMetadata = JSON.parse(json)
         } catch { /* Discard invalid or oversized display-only metadata. */ }
     }
+    const rawDurationMs = asFiniteNumber(value.durationMs)
+    const durationMs =
+      rawDurationMs !== undefined && rawDurationMs >= 0
+        ? rawDurationMs
+        : undefined
     return {
       id,
       sessionId,
@@ -983,6 +988,7 @@ function sanitizeEntry(value: unknown): ConversationEntry | null {
       content: sanitizeToolResultContent(value.content),
       ...(displayMetadata ? { displayMetadata } : {}),
       isError: value.isError === true,
+      ...(durationMs !== undefined ? { durationMs } : {}),
     }
   }
 

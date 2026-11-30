@@ -6,7 +6,16 @@ import type {
 } from '@cpa/plugin-api'
 import { CodexProtocolSession } from './CodexProtocolSession.js'
 import { createGeminiSearchTransport } from './geminiSearch.js'
-import { CodexClient, type CodexClientOptions, type CodexClientStreamInput, type CodexClientStreamOptions } from './codexClient.js'
+import {
+    CodexClient,
+    DEFAULT_FIRST_EVENT_TIMEOUT_MS,
+    DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+    DEFAULT_WALL_CLOCK_CHECK_INTERVAL_MS,
+    DEFAULT_CANCEL_TIMEOUT_MS,
+    type CodexClientOptions,
+    type CodexClientStreamInput,
+    type CodexClientStreamOptions,
+} from './codexClient.js'
 import {
     canonicalizeBaseUrl,
     CodexConnectionManager,
@@ -17,12 +26,26 @@ import {
     MAX_AGE_MS,
     CONNECT_TIMEOUT_MS,
     MAX_CONNECT_RETRIES,
+    CANCEL_CLEANUP_TIMEOUT_MS,
     type CodexConnectionLease,
     type CodexConnectionMode,
 } from './codexConnectionManager.js'
 import { buildCodexRequest, type CodexRequestSpeed, type BuildCodexRequestInput } from './codexRequest.js'
 import { convertConversationToCodexInput, codexCallId } from './codexMessages.js'
-import { parseCodexEvents, CODEX_STREAM_CLOSED_BEFORE_COMPLETED } from './codexStream.js'
+import {
+    parseCodexEvents,
+    CODEX_STREAM_CLOSED_BEFORE_COMPLETED,
+    DEFAULT_MAX_TOOL_ARGUMENT_CHARS,
+    FILE_CONTENT_MAX_TOOL_ARGUMENT_CHARS,
+    resolveMaxToolArgumentChars,
+} from './codexStream.js'
+import {
+    DegenerationDetector,
+    detectRepetitionLoop,
+    isBenignFormattingUnit,
+    type DegenerationDetectorOptions,
+    type RepetitionLoopMatch,
+} from './degenerationDetector.js'
 import { parseStreamingJson } from './streamingJson.js'
 import {
     classifyCodexError,
@@ -61,7 +84,18 @@ export {
     MAX_AGE_MS,
     CONNECT_TIMEOUT_MS,
     MAX_CONNECT_RETRIES,
+    CANCEL_CLEANUP_TIMEOUT_MS,
     CODEX_STREAM_CLOSED_BEFORE_COMPLETED,
+    DEFAULT_FIRST_EVENT_TIMEOUT_MS,
+    DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+    DEFAULT_WALL_CLOCK_CHECK_INTERVAL_MS,
+    DEFAULT_CANCEL_TIMEOUT_MS,
+    DEFAULT_MAX_TOOL_ARGUMENT_CHARS,
+    FILE_CONTENT_MAX_TOOL_ARGUMENT_CHARS,
+    resolveMaxToolArgumentChars,
+    DegenerationDetector,
+    detectRepetitionLoop,
+    isBenignFormattingUnit,
 }
 
 export type {
@@ -76,6 +110,8 @@ export type {
     CodexToolDefinition,
     CodexInputItem,
     CodexFunctionTool,
+    DegenerationDetectorOptions,
+    RepetitionLoopMatch,
 }
 
 export const protocolCodexAgentEntry = definePluginEntry({

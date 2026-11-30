@@ -4303,4 +4303,92 @@ describe('CodexClient', () => {
         }
         await lease2.release({ keep: false })
     })
+
+    it('detaches stalled socket and releases session lock promptly when bridge.cancel or iterator.return hangs forever', async () => {
+        const bridge = new FakeNativeBridge()
+        let seq = 0
+        const manager = new CodexConnectionManager(bridge, {
+            now: () => 1_000,
+            generateRequestId: () => `op-hang-cleanup-${++seq}`,
+            cancelCleanupTimeoutMs: 40,
+        })
+
+        const origOpen = bridge.openWebSocket.bind(bridge)
+        vi.spyOn(bridge, 'openWebSocket').mockImplementation(async (input) => {
+            const op = await origOpen(input)
+            if (input.operationId === 'op-hang-cleanup-1') {
+                const origFactory = op.events[Symbol.asyncIterator].bind(op.events)
+                ;(op.events as { [Symbol.asyncIterator]: () => AsyncIterator<unknown> })[
+                    Symbol.asyncIterator
+                ] = () => {
+                    const it = origFactory() as AsyncIterator<unknown> & {
+                        return?: () => Promise<IteratorResult<unknown>>
+                    }
+                    it.return = () =>
+                        new Promise<IteratorResult<unknown>>(() => {
+                            // Never resolves — simulates stuck native iterator cleanup.
+                        })
+                    return it
+                }
+            }
+            return op
+        })
+
+        const origCancel = bridge.cancel.bind(bridge)
+        vi.spyOn(bridge, 'cancel').mockImplementation((operationId) => {
+            if (operationId === 'op-hang-cleanup-1') {
+                bridge.calls.push({ method: 'cancel', args: [operationId] })
+                return new Promise<void>(() => {
+                    // Never resolves — simulates stuck native cancel RPC.
+                })
+            }
+            return origCancel(operationId)
+        })
+
+        bridge.queueWebSocket({
+            frames: [
+                { kind: 'websocket-open' },
+                {
+                    kind: 'websocket-text',
+                    data: JSON.stringify({
+                        type: 'response.created',
+                        response: { id: 'resp_stuck_1', status: 'in_progress' },
+                    }),
+                },
+            ],
+        })
+
+        const lease1 = await manager.acquire('session-hang-cleanup', {
+            apiKey: 'k',
+            baseUrl: 'http://127.0.0.1:8317/backend-api/',
+            request: baseRequest(),
+            signal: new AbortController().signal,
+            mode: 'session',
+        })
+
+        // Trigger cancel on the stalled lease; socket must detach and release lock immediately,
+        // and lease1.cancel() itself must resolve within cancelCleanupTimeoutMs.
+        const cancelPromise = lease1.cancel()
+        expect(manager.cachedSessionCount).toBe(0)
+
+        // A retry acquire on the same session must open a fresh socket without waiting on the hung cancel.
+        bridge.queueWebSocket({
+            frames: [{ kind: 'websocket-open' }, ...completedTextFrames('resp_fresh_2', 'ok')],
+        })
+        const lease2 = await manager.acquire('session-hang-cleanup', {
+            apiKey: 'k',
+            baseUrl: 'http://127.0.0.1:8317/backend-api/',
+            request: baseRequest(),
+            signal: new AbortController().signal,
+            mode: 'session',
+        })
+        expect(lease2.operationId).toBe('op-hang-cleanup-2')
+
+        await cancelPromise
+        for await (const _ of lease2.events) {
+            // drain
+        }
+        await lease2.release({ keep: false })
+        await manager.dispose()
+    })
 })

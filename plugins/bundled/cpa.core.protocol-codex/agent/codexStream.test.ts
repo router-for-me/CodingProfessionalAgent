@@ -3,7 +3,11 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import type { AssistantEntry, AssistantStreamEvent } from '@cpa/plugin-api'
-import { parseCodexEvents } from './codexStream'
+import {
+    DEFAULT_MAX_TOOL_ARGUMENT_CHARS,
+    FILE_CONTENT_MAX_TOOL_ARGUMENT_CHARS,
+    parseCodexEvents,
+} from './codexStream'
 
 const fixturesDir = join(dirname(fileURLToPath(import.meta.url)), 'fixtures')
 
@@ -219,12 +223,13 @@ describe('parseCodexEvents', () => {
         expect(String(error)).toMatch(/bad payload|invalid_request/)
     })
 
-    it('rejects non-object final tool arguments', async () => {
+    it('rejects non-object final tool arguments with INVALID_TOOL_CALL_ARGUMENTS code', async () => {
         const seed = seedAssistant()
         const { error } = await collect(
             parseCodexEvents(asAsync(loadFixture('invalid-json-tool.jsonl')), seed),
         )
         expect(error).toBeInstanceOf(Error)
+        expect((error as Error & { code?: string }).code).toBe('INVALID_TOOL_CALL_ARGUMENTS')
         expect(String(error)).toMatch(/strict JSON object|Invalid tool call arguments/i)
         for (const block of seed.content) {
             expect(block).not.toHaveProperty('partialJson')
@@ -615,5 +620,1071 @@ describe('parseCodexEvents', () => {
             type: 'thinking',
             thinking: 'think-delta',
         })
+    })
+
+    it('uses parse-on-done: emits toolcall-delta without parsing arguments until done', async () => {
+        const events = [
+            {
+                type: 'response.created',
+                response: { id: 'resp_parse_on_done', status: 'in_progress' },
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 0,
+                item: {
+                    type: 'function_call',
+                    id: 'fc_pod',
+                    call_id: 'call_pod',
+                    name: 'read',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.function_call_arguments.delta',
+                output_index: 0,
+                delta: '{"path":"src/',
+            },
+            {
+                type: 'response.function_call_arguments.delta',
+                output_index: 0,
+                delta: 'app.ts"}',
+            },
+            {
+                type: 'response.function_call_arguments.done',
+                output_index: 0,
+                arguments: '{"path":"src/app.ts"}',
+            },
+            {
+                type: 'response.output_item.done',
+                output_index: 0,
+                item: {
+                    type: 'function_call',
+                    id: 'fc_pod',
+                    call_id: 'call_pod',
+                    name: 'read',
+                    arguments: '{"path":"src/app.ts"}',
+                },
+            },
+            {
+                type: 'response.completed',
+                response: {
+                    id: 'resp_parse_on_done',
+                    status: 'completed',
+                    usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+                },
+            },
+        ]
+
+        const deltaSnapshots: Array<{ delta: string; argumentsSnapshot: Record<string, unknown> }> = []
+        let endArguments: Record<string, unknown> | undefined
+        const gen = parseCodexEvents(asAsync(events), seedAssistant())
+
+        while (true) {
+            const next = await gen.next()
+            if (next.done) break
+            const ev = next.value
+            if (ev.type === 'toolcall-delta') {
+                const block = ev.partial.content[ev.contentIndex]
+                expect(block?.type).toBe('toolCall')
+                if (block?.type === 'toolCall') {
+                    deltaSnapshots.push({
+                        delta: ev.delta,
+                        argumentsSnapshot: { ...block.arguments },
+                    })
+                }
+            }
+            if (ev.type === 'toolcall-end') {
+                endArguments = { ...ev.toolCall.arguments }
+            }
+        }
+
+        expect(deltaSnapshots).toEqual([
+            { delta: '{"path":"src/', argumentsSnapshot: {} },
+            { delta: 'app.ts"}', argumentsSnapshot: {} },
+        ])
+        expect(endArguments).toEqual({ path: 'src/app.ts' })
+    })
+
+    it('aborts tool call stream with MODEL_DEGENERATION_ABORTED on repetition loops', async () => {
+        const events = [
+            {
+                type: 'response.created',
+                response: { id: 'resp_degen_tool', status: 'in_progress' },
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 0,
+                item: {
+                    type: 'function_call',
+                    id: 'fc_degen',
+                    call_id: 'call_degen',
+                    name: 'exec',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.function_call_arguments.delta',
+                output_index: 0,
+                delta: '{"source":"',
+            },
+            ...Array.from({ length: 120 }, () => ({
+                type: 'response.function_call_arguments.delta',
+                output_index: 0,
+                delta: '`,1;',
+            })),
+        ]
+
+        const seed = seedAssistant()
+        const { error } = await collect(parseCodexEvents(asAsync(events), seed))
+
+        expect(error).toBeInstanceOf(Error)
+        expect((error as Error & { code?: string }).code).toBe('MODEL_DEGENERATION_ABORTED')
+        expect((error as Error).message).toMatch(/repetition loop/i)
+        expect((error as Error).message).toContain('exec')
+        expect(seed.status).toBe('error')
+        expect(seed.stopReason).toBe('error')
+        for (const block of seed.content) {
+            expect(block).not.toHaveProperty('partialJson')
+        }
+    })
+
+    it('aborts text stream with MODEL_DEGENERATION_ABORTED on repetition loops', async () => {
+        const events = [
+            {
+                type: 'response.created',
+                response: { id: 'resp_degen_text', status: 'in_progress' },
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 0,
+                item: {
+                    type: 'message',
+                    id: 'msg_degen',
+                    role: 'assistant',
+                    status: 'in_progress',
+                    content: [],
+                },
+            },
+            ...Array.from({ length: 120 }, () => ({
+                type: 'response.output_text.delta',
+                output_index: 0,
+                delta: '`,1;',
+            })),
+        ]
+
+        const seed = seedAssistant()
+        const { error } = await collect(parseCodexEvents(asAsync(events), seed))
+
+        expect(error).toBeInstanceOf(Error)
+        expect((error as Error & { code?: string }).code).toBe('MODEL_DEGENERATION_ABORTED')
+        expect((error as Error).message).toMatch(/repetition loop/i)
+        expect(seed.status).toBe('error')
+    })
+
+    it('enforces 128 KB argument cap on standard tools and 1 MB cap on write/edit', async () => {
+        const buildNonRepeatingJson = (targetChars: number): string => {
+            const parts: string[] = ['{"content":"']
+            let len = parts[0]!.length
+            let line = 0
+            while (len + 40 < targetChars) {
+                const chunk = `line_${String(line++).padStart(7, '0')}_unique_payload\\n`
+                parts.push(chunk)
+                len += chunk.length
+            }
+            parts.push('"}')
+            return parts.join('')
+        }
+
+        const makeToolEvents = (toolName: string, payload: string) => {
+            const chunks: unknown[] = [
+                {
+                    type: 'response.created',
+                    response: { id: `resp_size_${toolName}`, status: 'in_progress' },
+                },
+                {
+                    type: 'response.output_item.added',
+                    output_index: 0,
+                    item: {
+                        type: 'function_call',
+                        id: `fc_${toolName}`,
+                        call_id: `call_${toolName}`,
+                        name: toolName,
+                        arguments: '',
+                    },
+                },
+            ]
+            const chunkSize = 16_384
+            for (let i = 0; i < payload.length; i += chunkSize) {
+                chunks.push({
+                    type: 'response.function_call_arguments.delta',
+                    output_index: 0,
+                    delta: payload.slice(i, i + chunkSize),
+                })
+            }
+            chunks.push(
+                {
+                    type: 'response.function_call_arguments.done',
+                    output_index: 0,
+                    arguments: payload,
+                },
+                {
+                    type: 'response.output_item.done',
+                    output_index: 0,
+                    item: {
+                        type: 'function_call',
+                        id: `fc_${toolName}`,
+                        call_id: `call_${toolName}`,
+                        name: toolName,
+                        arguments: payload,
+                    },
+                },
+                {
+                    type: 'response.completed',
+                    response: {
+                        id: `resp_size_${toolName}`,
+                        status: 'completed',
+                        usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+                    },
+                },
+            )
+            return chunks
+        }
+
+        const overStandardLimit = buildNonRepeatingJson(DEFAULT_MAX_TOOL_ARGUMENT_CHARS + 4_096)
+
+        // Standard tool (exec) rejects > 128 KB immediately.
+        const execResult = await collect(
+            parseCodexEvents(asAsync(makeToolEvents('exec', overStandardLimit)), seedAssistant()),
+        )
+        expect(execResult.error).toBeInstanceOf(Error)
+        expect((execResult.error as Error & { code?: string }).code).toBe(
+            'TOOL_ARGUMENTS_TOO_LARGE',
+        )
+
+        // File-content tools (write, edit) allow payloads > 128 KB up to 1 MB.
+        const writeMedium = await collect(
+            parseCodexEvents(asAsync(makeToolEvents('write', overStandardLimit)), seedAssistant()),
+        )
+        expect(writeMedium.error).toBeUndefined()
+        expect(writeMedium.result?.stopReason).toBe('toolUse')
+
+        const editMedium = await collect(
+            parseCodexEvents(asAsync(makeToolEvents('edit', overStandardLimit)), seedAssistant()),
+        )
+        expect(editMedium.error).toBeUndefined()
+        expect(editMedium.result?.stopReason).toBe('toolUse')
+
+        // File-content tool (write) rejects > 1 MB.
+        const overFileLimit = buildNonRepeatingJson(FILE_CONTENT_MAX_TOOL_ARGUMENT_CHARS + 4_096)
+        const writeTooLarge = await collect(
+            parseCodexEvents(asAsync(makeToolEvents('write', overFileLimit)), seedAssistant()),
+        )
+        expect(writeTooLarge.error).toBeInstanceOf(Error)
+        expect((writeTooLarge.error as Error & { code?: string }).code).toBe(
+            'TOOL_ARGUMENTS_TOO_LARGE',
+        )
+    })
+
+    it('strictly parses valid unclosed tool call deltas when response.completed skips output_item.done', async () => {
+        const events = [
+            {
+                type: 'response.created',
+                response: { id: 'resp_unclosed_ok', status: 'in_progress' },
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 0,
+                item: {
+                    type: 'function_call',
+                    id: 'fc_u1',
+                    call_id: 'call_u1',
+                    name: 'read',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.function_call_arguments.delta',
+                output_index: 0,
+                delta: '{"path":',
+            },
+            {
+                type: 'response.function_call_arguments.delta',
+                output_index: 0,
+                delta: '"x"}',
+            },
+            {
+                type: 'response.completed',
+                response: {
+                    id: 'resp_unclosed_ok',
+                    status: 'completed',
+                    usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+                },
+            },
+        ]
+
+        const { events: streamEvents, result, error } = await collect(
+            parseCodexEvents(asAsync(events), seedAssistant()),
+        )
+
+        expect(error).toBeUndefined()
+        expect(result?.stopReason).toBe('toolUse')
+        expect(result?.content).toEqual([
+            {
+                type: 'toolCall',
+                id: 'call_u1|fc_u1',
+                name: 'read',
+                arguments: { path: 'x' },
+            },
+        ])
+        expect(streamEvents).toContainEqual(
+            expect.objectContaining({
+                type: 'toolcall-end',
+                toolCall: {
+                    type: 'toolCall',
+                    id: 'call_u1|fc_u1',
+                    name: 'read',
+                    arguments: { path: 'x' },
+                },
+            }),
+        )
+    })
+
+    it('rejects truncated unclosed tool call JSON on response.completed and response.incomplete with INVALID_TOOL_CALL_ARGUMENTS', async () => {
+        for (const terminalType of ['response.completed', 'response.incomplete'] as const) {
+            const events = [
+                {
+                    type: 'response.created',
+                    response: { id: 'resp_unclosed_bad', status: 'in_progress' },
+                },
+                {
+                    type: 'response.output_item.added',
+                    output_index: 0,
+                    item: {
+                        type: 'function_call',
+                        id: 'fc_bad_trunc',
+                        call_id: 'call_bad_trunc',
+                        name: 'read',
+                        arguments: '',
+                    },
+                },
+                {
+                    type: 'response.function_call_arguments.delta',
+                    output_index: 0,
+                    delta: '{"path":"unterminated',
+                },
+                {
+                    type: terminalType,
+                    response: {
+                        id: 'resp_unclosed_bad',
+                        status: terminalType === 'response.incomplete' ? 'incomplete' : 'completed',
+                        usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+                    },
+                },
+            ]
+
+            const seed = seedAssistant()
+            const { events: streamEvents, error } = await collect(
+                parseCodexEvents(asAsync(events), seed),
+            )
+
+            expect(error).toBeInstanceOf(Error)
+            expect((error as Error & { code?: string }).code).toBe(
+                'INVALID_TOOL_CALL_ARGUMENTS',
+            )
+            expect(streamEvents.some((ev) => ev.type === 'done')).toBe(false)
+            expect(seed.status).toBe('error')
+            expect(seed.stopReason).toBe('error')
+        }
+    })
+
+    it('rejects empty unclosed tool call on response.completed unless terminal response.output supplies valid arguments', async () => {
+        const emptyUnclosed = [
+            {
+                type: 'response.created',
+                response: { id: 'resp_unclosed_empty', status: 'in_progress' },
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 0,
+                item: {
+                    type: 'function_call',
+                    id: 'fc_empty_unclosed',
+                    call_id: 'call_empty_unclosed',
+                    name: 'read',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.completed',
+                response: {
+                    id: 'resp_unclosed_empty',
+                    status: 'completed',
+                    usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+                },
+            },
+        ]
+
+        const emptySeed = seedAssistant()
+        const emptyOutcome = await collect(parseCodexEvents(asAsync(emptyUnclosed), emptySeed))
+        expect(emptyOutcome.error).toBeInstanceOf(Error)
+        expect((emptyOutcome.error as Error & { code?: string }).code).toBe(
+            'INVALID_TOOL_CALL_ARGUMENTS',
+        )
+        expect(emptyOutcome.events.some((ev) => ev.type === 'done')).toBe(false)
+        expect(emptySeed.status).toBe('error')
+
+        // When terminal response.output carries valid arguments for an unclosed slot, use and validate them.
+        const withTerminalArgs = [
+            {
+                type: 'response.created',
+                response: { id: 'resp_unclosed_terminal', status: 'in_progress' },
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 0,
+                item: {
+                    type: 'function_call',
+                    id: 'fc_term',
+                    call_id: 'call_term',
+                    name: 'read',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.completed',
+                response: {
+                    id: 'resp_unclosed_terminal',
+                    status: 'completed',
+                    output: [
+                        {
+                            type: 'function_call',
+                            id: 'fc_term',
+                            call_id: 'call_term',
+                            name: 'read',
+                            arguments: '{"path":"from-terminal.ts"}',
+                        },
+                    ],
+                    usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+                },
+            },
+        ]
+
+        const terminalOutcome = await collect(
+            parseCodexEvents(asAsync(withTerminalArgs), seedAssistant()),
+        )
+        expect(terminalOutcome.error).toBeUndefined()
+        expect(terminalOutcome.result?.stopReason).toBe('toolUse')
+        expect(terminalOutcome.result?.content).toEqual([
+            {
+                type: 'toolCall',
+                id: 'call_term|fc_term',
+                name: 'read',
+                arguments: { path: 'from-terminal.ts' },
+            },
+        ])
+    })
+
+    it('matches unclosed terminal function_call items by identity without overwriting another slot', async () => {
+        const events = [
+            {
+                type: 'response.created',
+                response: { id: 'resp_identity_only_b', status: 'in_progress' },
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 0,
+                item: {
+                    type: 'function_call',
+                    id: 'fc_a',
+                    call_id: 'call_a',
+                    name: 'read',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.function_call_arguments.delta',
+                output_index: 0,
+                delta: '{"path":"a.ts"}',
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 1,
+                item: {
+                    type: 'function_call',
+                    id: 'fc_b',
+                    call_id: 'call_b',
+                    name: 'write',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.function_call_arguments.delta',
+                output_index: 1,
+                delta: '{"path":"b-stale.ts","content":"old"}',
+            },
+            {
+                type: 'response.completed',
+                response: {
+                    id: 'resp_identity_only_b',
+                    status: 'completed',
+                    // Terminal response.output only contains B at index 0.
+                    output: [
+                        {
+                            type: 'function_call',
+                            id: 'fc_b',
+                            call_id: 'call_b',
+                            name: 'write',
+                            arguments: '{"path":"b.ts","content":"ok"}',
+                        },
+                    ],
+                    usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+                },
+            },
+        ]
+
+        let terminalOutput: unknown[] | undefined
+        const { result, error } = await collect(
+            parseCodexEvents(asAsync(events), seedAssistant(), {
+                onTerminal: (meta) => {
+                    terminalOutput = meta.responseOutput
+                },
+            }),
+        )
+
+        expect(error).toBeUndefined()
+        expect(result?.stopReason).toBe('toolUse')
+        expect(result?.content).toEqual([
+            {
+                type: 'toolCall',
+                id: 'call_a|fc_a',
+                name: 'read',
+                arguments: { path: 'a.ts' },
+            },
+            {
+                type: 'toolCall',
+                id: 'call_b|fc_b',
+                name: 'write',
+                arguments: { path: 'b.ts', content: 'ok' },
+            },
+        ])
+        expect(terminalOutput).toContainEqual({
+            type: 'function_call',
+            id: 'fc_a',
+            call_id: 'call_a',
+            name: 'read',
+            arguments: '{"path":"a.ts"}',
+        })
+        expect(terminalOutput).toContainEqual({
+            type: 'function_call',
+            id: 'fc_b',
+            call_id: 'call_b',
+            name: 'write',
+            arguments: '{"path":"b.ts","content":"ok"}',
+        })
+    })
+
+    it('prefers matched terminal function_call non-empty arguments over truncated or stale delta buffers', async () => {
+        // (a) Truncated delta + complete terminal arguments -> succeeds with terminal arguments.
+        const truncatedDeltaEvents = [
+            {
+                type: 'response.created',
+                response: { id: 'resp_term_over_trunc', status: 'in_progress' },
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 0,
+                item: {
+                    type: 'function_call',
+                    id: 'fc_trunc',
+                    call_id: 'call_trunc',
+                    name: 'read',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.function_call_arguments.delta',
+                output_index: 0,
+                delta: '{"path":',
+            },
+            {
+                type: 'response.completed',
+                response: {
+                    id: 'resp_term_over_trunc',
+                    status: 'completed',
+                    output: [
+                        {
+                            type: 'function_call',
+                            id: 'fc_trunc',
+                            call_id: 'call_trunc',
+                            name: 'read',
+                            arguments: '{"path":"ok.ts"}',
+                        },
+                    ],
+                    usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+                },
+            },
+        ]
+
+        const truncatedOutcome = await collect(
+            parseCodexEvents(asAsync(truncatedDeltaEvents), seedAssistant()),
+        )
+        expect(truncatedOutcome.error).toBeUndefined()
+        expect(truncatedOutcome.result?.content).toEqual([
+            {
+                type: 'toolCall',
+                id: 'call_trunc|fc_trunc',
+                name: 'read',
+                arguments: { path: 'ok.ts' },
+            },
+        ])
+
+        // (b) Valid stale delta + authoritative terminal arguments -> uses terminal arguments.
+        const staleDeltaEvents = [
+            {
+                type: 'response.created',
+                response: { id: 'resp_term_over_stale', status: 'in_progress' },
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 0,
+                item: {
+                    type: 'function_call',
+                    id: 'fc_stale',
+                    call_id: 'call_stale',
+                    name: 'read',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.function_call_arguments.delta',
+                output_index: 0,
+                delta: '{"path":"old.ts"}',
+            },
+            {
+                type: 'response.completed',
+                response: {
+                    id: 'resp_term_over_stale',
+                    status: 'completed',
+                    output: [
+                        {
+                            type: 'function_call',
+                            id: 'fc_stale',
+                            call_id: 'call_stale',
+                            name: 'read',
+                            arguments: '{"path":"new.ts"}',
+                        },
+                    ],
+                    usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+                },
+            },
+        ]
+
+        const staleOutcome = await collect(
+            parseCodexEvents(asAsync(staleDeltaEvents), seedAssistant()),
+        )
+        expect(staleOutcome.error).toBeUndefined()
+        expect(staleOutcome.result?.content).toEqual([
+            {
+                type: 'toolCall',
+                id: 'call_stale|fc_stale',
+                name: 'read',
+                arguments: { path: 'new.ts' },
+            },
+        ])
+    })
+
+    it('reconstructs canonical function_call wire items in onTerminal responseOutput on delta-only response.completed', async () => {
+        const deltaOnlyEvents = [
+            {
+                type: 'response.created',
+                response: { id: 'resp_delta_only', status: 'in_progress' },
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 0,
+                item: {
+                    type: 'function_call',
+                    id: 'fc_delta_only',
+                    call_id: 'call_delta_only',
+                    name: 'read',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.function_call_arguments.delta',
+                output_index: 0,
+                delta: '{ "path": "delta.ts" }',
+            },
+            {
+                type: 'response.completed',
+                response: {
+                    id: 'resp_delta_only',
+                    status: 'completed',
+                    usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+                },
+            },
+        ]
+
+        let terminalMeta: { type: string; responseId?: string; responseOutput: unknown[] } | undefined
+        const { result, error } = await collect(
+            parseCodexEvents(asAsync(deltaOnlyEvents), seedAssistant(), {
+                onTerminal: (meta) => {
+                    terminalMeta = meta
+                },
+            }),
+        )
+
+        expect(error).toBeUndefined()
+        expect(result?.stopReason).toBe('toolUse')
+        expect(terminalMeta).toEqual({
+            type: 'completed',
+            responseId: 'resp_delta_only',
+            responseOutput: [
+                {
+                    type: 'function_call',
+                    id: 'fc_delta_only',
+                    call_id: 'call_delta_only',
+                    name: 'read',
+                    arguments: '{"path":"delta.ts"}',
+                },
+            ],
+        })
+
+        // When call_id or tool name is missing and cannot be faithfully reconstructed,
+        // do not emit onTerminal with an incomplete continuation baseline.
+        const unreconstructibleEvents = [
+            {
+                type: 'response.created',
+                response: { id: 'resp_no_call_id', status: 'in_progress' },
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 0,
+                item: {
+                    type: 'function_call',
+                    name: 'read',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.function_call_arguments.delta',
+                output_index: 0,
+                delta: '{"path":"orphan.ts"}',
+            },
+            {
+                type: 'response.completed',
+                response: {
+                    id: 'resp_no_call_id',
+                    status: 'completed',
+                    usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+                },
+            },
+        ]
+
+        let calledForIncomplete = false
+        const incompleteOutcome = await collect(
+            parseCodexEvents(asAsync(unreconstructibleEvents), seedAssistant(), {
+                onTerminal: () => {
+                    calledForIncomplete = true
+                },
+            }),
+        )
+        expect(incompleteOutcome.error).toBeUndefined()
+        expect(calledForIncomplete).toBe(false)
+    })
+
+    it('rejects ambiguous positional terminal binding for id-less unclosed tool calls', async () => {
+        const events = [
+            {
+                type: 'response.created',
+                response: { id: 'resp_ambiguous_idless', status: 'in_progress' },
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 0,
+                item: {
+                    type: 'function_call',
+                    name: 'read',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.function_call_arguments.delta',
+                output_index: 0,
+                delta: '{"path":"a.ts"}',
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 1,
+                item: {
+                    type: 'function_call',
+                    name: 'write',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.function_call_arguments.delta',
+                output_index: 1,
+                delta: '{"path":"b.ts","content":"x"}',
+            },
+            {
+                type: 'response.completed',
+                response: {
+                    id: 'resp_ambiguous_idless',
+                    status: 'completed',
+                    output: [
+                        {
+                            type: 'function_call',
+                            id: 'fc_write',
+                            call_id: 'call_write',
+                            name: 'write',
+                            arguments: '{"path":"b.ts","content":"x"}',
+                        },
+                    ],
+                    usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+                },
+            },
+        ]
+
+        const { error } = await collect(
+            parseCodexEvents(asAsync(events), seedAssistant()),
+        )
+        expect(error).toBeInstanceOf(Error)
+        expect((error as Error & { code?: string }).code).toBe(
+            'INVALID_TOOL_CALL_ARGUMENTS',
+        )
+        expect((error as Error).message).toMatch(/ambiguous terminal function_call binding/i)
+    })
+
+    it('merges output_item.done calls into continuation baseline when terminal response.output is partial', async () => {
+        const events = [
+            {
+                type: 'response.created',
+                response: { id: 'resp_partial_baseline', status: 'in_progress' },
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 0,
+                item: {
+                    type: 'function_call',
+                    id: 'fc_a',
+                    call_id: 'call_a',
+                    name: 'read',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.function_call_arguments.delta',
+                output_index: 0,
+                delta: '{"path":"a.ts"}',
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 1,
+                item: {
+                    type: 'function_call',
+                    id: 'fc_b',
+                    call_id: 'call_b',
+                    name: 'read',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.function_call_arguments.done',
+                output_index: 1,
+                arguments: '{"path":"b.ts"}',
+            },
+            {
+                type: 'response.output_item.done',
+                output_index: 1,
+                item: {
+                    type: 'function_call',
+                    id: 'fc_b',
+                    call_id: 'call_b',
+                    name: 'read',
+                    arguments: '{"path":"b.ts"}',
+                },
+            },
+            {
+                type: 'response.completed',
+                response: {
+                    id: 'resp_partial_baseline',
+                    status: 'completed',
+                    output: [
+                        {
+                            type: 'function_call',
+                            id: 'fc_a',
+                            call_id: 'call_a',
+                            name: 'read',
+                            arguments: '{"path":"a.ts"}',
+                        },
+                    ],
+                    usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+                },
+            },
+        ]
+
+        let terminalMeta: { type: string; responseId?: string; responseOutput: unknown[] } | undefined
+        const { result, error } = await collect(
+            parseCodexEvents(asAsync(events), seedAssistant(), {
+                onTerminal: (meta) => {
+                    terminalMeta = meta
+                },
+            }),
+        )
+
+        expect(error).toBeUndefined()
+        expect(result?.stopReason).toBe('toolUse')
+        expect(terminalMeta?.responseOutput).toEqual([
+            {
+                type: 'function_call',
+                id: 'fc_a',
+                call_id: 'call_a',
+                name: 'read',
+                arguments: '{"path":"a.ts"}',
+            },
+            {
+                type: 'function_call',
+                id: 'fc_b',
+                call_id: 'call_b',
+                name: 'read',
+                arguments: '{"path":"b.ts"}',
+            },
+        ])
+    })
+
+    it('rejects unmatched id-less unclosed tool call when terminal response.output consumes only identified calls', async () => {
+        const events = [
+            {
+                type: 'response.created',
+                response: { id: 'resp_unmatched_anon', status: 'in_progress' },
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 0,
+                item: {
+                    type: 'function_call',
+                    name: 'read',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.function_call_arguments.delta',
+                output_index: 0,
+                delta: '{"path":"anon.ts"}',
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 1,
+                item: {
+                    type: 'function_call',
+                    id: 'fc_write_only',
+                    call_id: 'call_write_only',
+                    name: 'write',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.function_call_arguments.delta',
+                output_index: 1,
+                delta: '{"path":"w.ts","content":"ok"}',
+            },
+            {
+                type: 'response.completed',
+                response: {
+                    id: 'resp_unmatched_anon',
+                    status: 'completed',
+                    output: [
+                        {
+                            type: 'function_call',
+                            id: 'fc_write_only',
+                            call_id: 'call_write_only',
+                            name: 'write',
+                            arguments: '{"path":"w.ts","content":"ok"}',
+                        },
+                    ],
+                    usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+                },
+            },
+        ]
+
+        const { error } = await collect(
+            parseCodexEvents(asAsync(events), seedAssistant()),
+        )
+        expect(error).toBeInstanceOf(Error)
+        expect((error as Error & { code?: string }).code).toBe(
+            'INVALID_TOOL_CALL_ARGUMENTS',
+        )
+    })
+
+    it('backfills missing call_id and name on terminal wire items from output_item.done and validates baseline fields', async () => {
+        const events = [
+            {
+                type: 'response.created',
+                response: { id: 'resp_backfill_wire', status: 'in_progress' },
+            },
+            {
+                type: 'response.output_item.added',
+                output_index: 0,
+                item: {
+                    type: 'function_call',
+                    id: 'fc_bf',
+                    call_id: 'call_bf',
+                    name: 'read',
+                    arguments: '',
+                },
+            },
+            {
+                type: 'response.function_call_arguments.done',
+                output_index: 0,
+                arguments: '{"path":"bf.ts"}',
+            },
+            {
+                type: 'response.output_item.done',
+                output_index: 0,
+                item: {
+                    type: 'function_call',
+                    id: 'fc_bf',
+                    call_id: 'call_bf',
+                    name: 'read',
+                    arguments: '{"path":"bf.ts"}',
+                },
+            },
+            {
+                type: 'response.completed',
+                response: {
+                    id: 'resp_backfill_wire',
+                    status: 'completed',
+                    output: [
+                        {
+                            type: 'function_call',
+                            id: 'fc_bf',
+                            arguments: '{"path":"bf.ts"}',
+                        },
+                    ],
+                    usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+                },
+            },
+        ]
+
+        let terminalMeta: { type: string; responseId?: string; responseOutput: unknown[] } | undefined
+        const { error } = await collect(
+            parseCodexEvents(asAsync(events), seedAssistant(), {
+                onTerminal: (meta) => {
+                    terminalMeta = meta
+                },
+            }),
+        )
+
+        expect(error).toBeUndefined()
+        expect(terminalMeta?.responseOutput).toEqual([
+            {
+                type: 'function_call',
+                id: 'fc_bf',
+                call_id: 'call_bf',
+                name: 'read',
+                arguments: '{"path":"bf.ts"}',
+            },
+        ])
     })
 })

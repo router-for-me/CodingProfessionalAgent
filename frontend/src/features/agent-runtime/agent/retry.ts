@@ -4,11 +4,14 @@
  */
 
 export const AGENT_RETRY_DELAYS_MS = [2_000, 4_000, 8_000] as const
+/** Cap self-healing retries for malformed model outputs / degeneration loops per turn. */
+export const MAX_MODEL_OUTPUT_RETRIES = 2
 
 export type SleepFn = (ms: number, signal: AbortSignal) => Promise<void>
 
 export type AgentErrorClass =
     | 'transient'
+    | 'model_output_error'
     | 'context_overflow'
     | 'fatal'
     | 'aborted'
@@ -80,7 +83,7 @@ function messageOf(error: unknown): string {
     return String(error ?? '')
 }
 
-function isAbortLike(error: unknown, message: string): boolean {
+function isStructuralAbortError(error: unknown, code: string): boolean {
     if (error instanceof Error && error.name === 'AbortError') return true
     if (
         typeof error === 'object' &&
@@ -89,6 +92,10 @@ function isAbortLike(error: unknown, message: string): boolean {
     ) {
         return true
     }
+    return code === 'abort_err'
+}
+
+function isAbortMessage(message: string): boolean {
     return /request was aborted|aborted by user|the operation was aborted|aborterror/i.test(
         message,
     )
@@ -122,6 +129,37 @@ function isNetworkCode(code: string): boolean {
     )
 }
 
+function isTransientStreamCode(code: string): boolean {
+    return code === 'stream_stalled'
+}
+
+function isModelOutputErrorCode(code: string): boolean {
+    return (
+        code === 'invalid_tool_call_arguments' ||
+        code === 'model_degeneration_aborted' ||
+        code === 'tool_arguments_too_large'
+    )
+}
+
+function isTransientStreamMessage(message: string): boolean {
+    return (
+        /stream stalled/i.test(message) ||
+        /stream_stalled/i.test(message) ||
+        /connection stalled after system resume/i.test(message)
+    )
+}
+
+function isModelOutputErrorMessage(message: string): boolean {
+    return (
+        /invalid tool call arguments/i.test(message) ||
+        /invalid_tool_call_arguments/i.test(message) ||
+        /degenerated into a repetition loop/i.test(message) ||
+        /model_degeneration_aborted/i.test(message) ||
+        /tool call arguments exceeded maximum size limit/i.test(message) ||
+        /tool_arguments_too_large/i.test(message)
+    )
+}
+
 function isContextOverflowMessage(message: string): boolean {
     return /context (length|window|overflow)|maximum context|prompt is too long|token limit exceeded|too many tokens|context_length_exceeded/i.test(
         message,
@@ -131,21 +169,33 @@ function isContextOverflowMessage(message: string): boolean {
 /**
  * Classify provider/agent failures.
  * Preference order:
- * 1. abort
- * 2. context overflow code/message (wins over generic 4xx status)
- * 3. structured fatal status/codes (401/403/429, quota/rate/billing)
- * 4. structured transient status (5xx/408) and network codes
- * 5. other deterministic 4xx
- * 6. message heuristics
+ * 1. structural abort (AbortError name or ABORT_ERR code)
+ * 2. structured model-output error codes (wins over message-text abort/overflow/HTTP heuristics)
+ * 3. message-based abort heuristics
+ * 4. context overflow code/message (wins over generic 4xx status)
+ * 5. structured fatal status/codes (401/403/429, quota/rate/billing)
+ * 6. structured transient status (5xx/408), deterministic 4xx, and network/stream codes
+ * 7. model-output error message heuristics (wins over message-based HTTP status regexes)
+ * 8. message-based fatal / transient heuristics
  */
 export function classifyAgentError(error: unknown): AgentErrorClass {
     const message = messageOf(error)
-    if (isAbortLike(error, message)) {
+    const status = readStatus(error)
+    const code = (readCode(error) ?? '').toLowerCase()
+
+    if (isStructuralAbortError(error, code)) {
         return 'aborted'
     }
 
-    const status = readStatus(error)
-    const code = (readCode(error) ?? '').toLowerCase()
+    // Structured model-output error codes beat message-text abort/overflow/HTTP heuristics
+    // so arbitrary model JSON snippets (e.g. "AbortError" or "too many tokens") are never misclassified.
+    if (isModelOutputErrorCode(code)) {
+        return 'model_output_error'
+    }
+
+    if (isAbortMessage(message)) {
+        return 'aborted'
+    }
 
     // Overflow code beats generic 4xx (e.g. {status:400, code:context_length_exceeded}).
     if (isContextOverflowCode(code) || isContextOverflowMessage(message)) {
@@ -177,8 +227,15 @@ export function classifyAgentError(error: unknown): AgentErrorClass {
         return 'fatal'
     }
 
-    if (isNetworkCode(code)) {
+    if (isTransientStreamCode(code) || isNetworkCode(code)) {
         return 'transient'
+    }
+
+    // Self-healing model output failures (malformed tool JSON, repetition loops, oversized args).
+    // Checked before message-based HTTP status regexes so JSON parse byte/char positions
+    // such as "at position 401" / "at position 403" / "at position 429" are never misclassified.
+    if (isModelOutputErrorMessage(message)) {
+        return 'model_output_error'
     }
 
     // Message-based fatal classes (auth / quota / billing / rate-limit).
@@ -190,9 +247,17 @@ export function classifyAgentError(error: unknown): AgentErrorClass {
         /\b(rate[_\s-]?limit|too many requests)\b/i.test(message) ||
         /\b(insufficient[_\s-]?quota|quota[_\s-]?exceeded|billing|payment required|exceeded your current quota)\b/i.test(
             message,
-        ) ||
-        /\b(404|422|400)\b/.test(message)
+        )
     ) {
+        return 'fatal'
+    }
+
+    // Stream stall / wake-resume probe failures are transient transport interruptions.
+    if (isTransientStreamMessage(message)) {
+        return 'transient'
+    }
+
+    if (/\b(404|422|400)\b/.test(message)) {
         return 'fatal'
     }
 
@@ -226,6 +291,10 @@ export function classifyAgentError(error: unknown): AgentErrorClass {
 
 export function isTransientAgentError(error: unknown): boolean {
     return classifyAgentError(error) === 'transient'
+}
+
+export function isModelOutputError(error: unknown): boolean {
+    return classifyAgentError(error) === 'model_output_error'
 }
 
 export function isContextOverflowError(error: unknown): boolean {

@@ -71,6 +71,8 @@ export type DisplayMessagePart =
           result?: string
           details?: Record<string, unknown>
           isError?: boolean
+          /** Wall-clock execution duration in milliseconds from canonical ToolResultEntry. */
+          durationMs?: number
           /** Defensive copies of ToolResult image blocks (never dropped). */
           resultImages?: DisplayToolResultImage[]
       }
@@ -90,6 +92,8 @@ export interface DisplayChatMessage {
     errorMessage?: string
     createdAt: number
     completedAt?: number
+    /** Unaggregated assistant generation completion timestamp from canonical AssistantEntry.completedAt. */
+    assistantCompletedAt?: number
     pausedMs?: number
     citations?: MemoryCitation
 }

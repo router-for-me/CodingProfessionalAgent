@@ -136,6 +136,20 @@ describe('Code Mode exec descriptions', () => {
         expect(renderExecPromptDescription('code', selected)).toBe(renderExecDescription('code', selected))
     })
 
+    it.each(['code', 'code-only'] as const)(
+        'includes Promise.allSettled fault-tolerance guidance in descriptions for %s',
+        (mode) => {
+            const fullDesc = renderExecDescription(mode, selected)
+            const promptDesc = renderExecPromptDescription(mode, selected)
+            for (const text of [fullDesc, promptDesc]) {
+                expect(text).toContain('Promise.allSettled')
+                expect(text).toContain('.catch(...)')
+                expect(text).toContain('rg')
+                expect(text).toContain('ENOENT')
+            }
+        },
+    )
+
     it('does not repeat nested tool declarations in code', () => {
         const description = renderExecDescription('code', selected)
         expect(description).not.toContain('Read a file.')

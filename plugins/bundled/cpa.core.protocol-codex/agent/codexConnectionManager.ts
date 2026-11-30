@@ -17,6 +17,8 @@ export const IDLE_TTL_MS = 5 * 60 * 1000
 export const MAX_AGE_MS = 55 * 60 * 1000
 export const CONNECT_TIMEOUT_MS = 15_000
 export const MAX_CONNECT_RETRIES = 3
+/** Maximum wait for physical cancel/iterator cleanup before resolving close/cancel. */
+export const CANCEL_CLEANUP_TIMEOUT_MS = 2_000
 
 const OPENAI_BETA_RESPONSES_WEBSOCKETS = 'responses_websockets=2026-02-06'
 
@@ -31,6 +33,8 @@ export interface CodexConnectionManagerOptions {
     /** Injectable timer for CONNECT_TIMEOUT_MS (tests use a fake scheduler). */
     schedule?: ScheduleFn
     cancelSchedule?: CancelScheduleFn
+    /** Bounded wait for physical cancel/iterator cleanup before resolving close/cancel. */
+    cancelCleanupTimeoutMs?: number
 }
 
 export interface CodexAcquireInput {
@@ -625,6 +629,7 @@ export class CodexConnectionManager {
     private readonly generateRequestId: () => string
     private readonly schedule: ScheduleFn
     private readonly cancelSchedule: CancelScheduleFn
+    private readonly cancelCleanupTimeoutMs: number
     private disposed = false
 
     constructor(
@@ -641,6 +646,8 @@ export class CodexConnectionManager {
             ((handle) => {
                 globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>)
             })
+        this.cancelCleanupTimeoutMs =
+            options.cancelCleanupTimeoutMs ?? CANCEL_CLEANUP_TIMEOUT_MS
     }
 
     /** Force-close and drop a cached session socket by logical session id (any identity). */
@@ -918,14 +925,13 @@ export class CodexConnectionManager {
         queue: ResponseEventQueue,
         body: CodexResponseCreate,
     ): CodexConnectionLease {
-        let finished = false
+        let finishPromise: Promise<void> | undefined
 
-        const finish = async (): Promise<void> => {
-            if (finished) {
-                return
+        const finish = (): Promise<void> => {
+            if (!finishPromise) {
+                finishPromise = this.closeSocket(socket, { cancel: true })
             }
-            finished = true
-            await this.closeSocket(socket, { cancel: true })
+            return finishPromise
         }
 
         return {
@@ -950,7 +956,7 @@ export class CodexConnectionManager {
         queue: ResponseEventQueue,
         body: CodexResponseCreate,
     ): CodexConnectionLease {
-        let finished = false
+        let finishPromise: Promise<void> | undefined
         let committed = false
         let commitPayload: CodexCommitInput | undefined
         const active = socket
@@ -959,16 +965,20 @@ export class CodexConnectionManager {
          * Shared idempotent finish latch for release/cancel (any order, concurrent-safe).
          * At most one cleanup and one releaseLock. Late cancel after keep-release is a no-op.
          */
-        const finish = async (keep: boolean): Promise<void> => {
-            if (finished) {
-                return
+        const finish = (keep: boolean): Promise<void> => {
+            if (finishPromise) {
+                return finishPromise
             }
-            finished = true
 
             if (!keep || active.closed || active.forceEvict) {
-                await this.closeSocket(active, { cancel: true })
+                // closeSocket synchronously detaches the stalled socket from cache and live
+                // tracking, and triggers best-effort physical cancel/iterator shutdown.
+                // Release the session lock immediately once detached so retries never deadlock
+                // behind a hung native transport.
+                const closePromise = this.closeSocket(active, { cancel: true })
                 this.releaseLock(sessionId)
-                return
+                finishPromise = closePromise
+                return finishPromise
             }
 
             if (committed && commitPayload) {
@@ -980,6 +990,8 @@ export class CodexConnectionManager {
             }
             active.lastUsedAt = this.now()
             this.releaseLock(sessionId)
+            finishPromise = Promise.resolve()
+            return finishPromise
         }
 
         return {
@@ -1163,21 +1175,49 @@ export class CodexConnectionManager {
         socket.currentQueue = undefined
         socket.readyQueue = undefined
 
-        socket.closePromise = (async () => {
-            if (options.cancel) {
-                await this.cancelSocketOnce(socket)
-            }
-            if (!socket.iteratorReturnLatched) {
-                socket.iteratorReturnLatched = true
-                try {
-                    await socket.iterator.return?.()
-                } catch {
-                    // best-effort
-                }
-            }
-        })()
+        const cleanupTasks: Promise<unknown>[] = []
+        if (options.cancel) {
+            cleanupTasks.push(this.cancelSocketOnce(socket))
+        }
+        if (!socket.iteratorReturnLatched) {
+            socket.iteratorReturnLatched = true
+            cleanupTasks.push(
+                (async () => {
+                    try {
+                        await socket.iterator.return?.()
+                    } catch {
+                        // best-effort
+                    }
+                })(),
+            )
+        }
+
+        socket.closePromise =
+            cleanupTasks.length > 0
+                ? this.awaitBounded(Promise.all(cleanupTasks), this.cancelCleanupTimeoutMs)
+                : Promise.resolve()
 
         return socket.closePromise
+    }
+
+    private awaitBounded(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+        if (timeoutMs <= 0) {
+            return promise.then(
+                () => undefined,
+                () => undefined,
+            )
+        }
+        return new Promise<void>((resolve) => {
+            let settled = false
+            const done = (): void => {
+                if (settled) return
+                settled = true
+                globalThis.clearTimeout(timer)
+                resolve()
+            }
+            const timer = globalThis.setTimeout(done, timeoutMs)
+            promise.then(done, done)
+        })
     }
 
     private trackLiveSocket(socket: LiveSocket): void {

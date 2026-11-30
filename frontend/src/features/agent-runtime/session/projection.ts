@@ -111,10 +111,12 @@ function projectAssistant(
             ? entry.pausedMs
             : undefined
 
-    let effectiveCompletedAt =
+    const assistantCompletedAt =
         typeof entry.completedAt === 'number' && Number.isFinite(entry.completedAt)
             ? entry.completedAt
             : undefined
+
+    let effectiveCompletedAt = assistantCompletedAt
 
     for (const result of toolResults) {
         if (typeof result.createdAt === 'number' && Number.isFinite(result.createdAt)) {
@@ -138,6 +140,9 @@ function projectAssistant(
         ...(effectiveCitations !== undefined ? { citations: effectiveCitations } : {}),
         ...(effectiveCompletedAt !== undefined
             ? { completedAt: effectiveCompletedAt }
+            : {}),
+        ...(assistantCompletedAt !== undefined
+            ? { assistantCompletedAt }
             : {}),
         ...(pausedMs !== undefined ? { pausedMs } : {}),
     }
@@ -189,6 +194,13 @@ function contentToDisplayParts(
                 const resultText = joinToolResultText(result)
                 if (resultText !== undefined) part.result = resultText
                 if (result.isError) part.isError = true
+                if (
+                    typeof result.durationMs === 'number' &&
+                    Number.isFinite(result.durationMs) &&
+                    result.durationMs >= 0
+                ) {
+                    part.durationMs = result.durationMs
+                }
                 const resultImages = extractToolResultImages(result)
                 if (resultImages) part.resultImages = resultImages
             }

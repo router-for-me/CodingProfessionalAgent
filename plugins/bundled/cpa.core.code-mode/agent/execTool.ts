@@ -141,11 +141,38 @@ export function createExecTool(client: CellClient, settings: SettingsService, in
             return view.preparation
         },
         validate(input) {
-            if (!input || typeof input !== 'object') throw new Error('exec requires source and description')
+            if (!input || typeof input !== 'object' || Array.isArray(input)) {
+                throw new Error('exec arguments must be an object with required source and description properties')
+            }
             const args = input as Record<string, unknown>
-            const description = typeof args.description === 'string' ? args.description.trim() : ''
-            if (typeof args.source !== 'string' || !description || description.length > 200 || Object.keys(args).some((key) => key !== 'source' && key !== 'description')) {
-                throw new Error('exec requires only source and a 1-200 character description')
+            const extraKeys = Object.keys(args).filter((key) => key !== 'source' && key !== 'description')
+            if (extraKeys.length === 1) {
+                throw new Error(`exec received unexpected property: ${extraKeys[0]} (only source and description are allowed)`)
+            }
+            if (extraKeys.length > 1) {
+                throw new Error(`exec received unexpected properties: ${extraKeys.join(', ')} (only source and description are allowed)`)
+            }
+            if (args.source === undefined) {
+                throw new Error('exec is missing required property: source')
+            }
+            if (typeof args.source !== 'string') {
+                throw new Error('exec.source must be a non-empty string')
+            }
+            if (!args.source.trim()) {
+                throw new Error('exec.source must not be empty')
+            }
+            if (args.description === undefined) {
+                throw new Error('exec is missing required property: description (must be a 1-200 character summary)')
+            }
+            if (typeof args.description !== 'string') {
+                throw new Error('exec.description must be a 1-200 character string')
+            }
+            const description = args.description.trim()
+            if (!description) {
+                throw new Error('exec.description must not be empty (provide a 1-200 character summary)')
+            }
+            if (description.length > 200) {
+                throw new Error(`exec.description exceeds the 200-character limit (got ${description.length} characters)`)
             }
             parseExecSource(args.source)
             return { source: args.source, description }

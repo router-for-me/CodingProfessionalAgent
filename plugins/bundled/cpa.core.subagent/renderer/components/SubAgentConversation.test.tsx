@@ -502,4 +502,103 @@ describe('SubAgentConversation follow-up messages', () => {
       content: 'Follow-up message from send_message',
     })
   })
+
+  it('renders anomaly alert badges in the conversation header when slow steps or repeated tool errors occur', () => {
+    ;(globalThis as any).__subagentTestMessages = [
+      {
+        kind: 'message',
+        id: 'u1',
+        sessionId: 'ag-1',
+        role: 'user',
+        content: 'Run verification',
+        status: 'done',
+        createdAt: 1_000,
+      },
+      assistant('a1', 2_000, 'done', {
+        assistantCompletedAt: 202_000,
+        completedAt: 205_000,
+        parts: [
+          { type: 'tool_call', id: 'c1', name: 'bash', args: {}, status: 'error', isError: true, durationMs: 1_000 },
+          { type: 'tool_call', id: 'c2', name: 'bash', args: {}, status: 'error', isError: true, durationMs: 1_000 },
+          { type: 'tool_call', id: 'c3', name: 'bash', args: {}, status: 'error', isError: true, durationMs: 1_000 },
+        ],
+      }),
+    ]
+
+    render(
+      <SubAgentConversation
+        sessionId="parent-1"
+        agent={{ ...runningAgent, status: 'completed', completedAt: 205_000 }}
+        onBack={() => undefined}
+      />,
+    )
+
+    expect(screen.getByTestId('subagent-anomaly-badges')).toBeInTheDocument()
+    expect(screen.getByTestId('subagent-anomaly-slow-step')).toHaveTextContent('3m 20s')
+    expect(screen.getByTestId('subagent-anomaly-tool-errors')).toHaveTextContent('3 err')
+  })
+
+  it('does not render a slow-step badge for a 2m LLM + 2m tool DisplayMessage whose aggregated completedAt spans 4m', () => {
+    ;(globalThis as any).__subagentTestMessages = [
+      {
+        kind: 'message',
+        id: 'u1',
+        sessionId: 'ag-1',
+        role: 'user',
+        content: 'Run tests',
+        status: 'done',
+        createdAt: 1_000,
+      },
+      assistant('a1', 1_000, 'done', {
+        assistantCompletedAt: 121_000,
+        completedAt: 241_000,
+        parts: [
+          { type: 'tool_call', id: 'c1', name: 'bash', args: {}, status: 'done', durationMs: 120_000 },
+        ],
+      }),
+    ]
+
+    render(
+      <SubAgentConversation
+        sessionId="parent-1"
+        agent={{ ...runningAgent, status: 'completed', completedAt: 241_000 }}
+        onBack={() => undefined}
+      />,
+    )
+
+    expect(screen.queryByTestId('subagent-anomaly-slow-step')).not.toBeInTheDocument()
+  })
+
+  it('renders current live slow step duration instead of historical 10m max in the conversation header badge', () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:15:00Z'))
+      const now = Date.now()
+      ;(globalThis as any).__subagentTestMessages = [
+        assistant('a-hist', now - 900_000, 'done', {
+          assistantCompletedAt: now - 300_000,
+          completedAt: now - 300_000,
+          parts: [{ type: 'text', text: '10m prior step' }],
+        }),
+        assistant('a-live', now - 210_000, 'streaming', {
+          parts: [{ type: 'text', text: '3m 30s live step' }],
+        }),
+      ]
+
+      render(
+        <SubAgentConversation
+          sessionId="parent-1"
+          agent={{ ...runningAgent, status: 'running', createdAt: now - 900_000, updatedAt: now }}
+          onBack={() => undefined}
+        />,
+      )
+
+      const liveBadge = screen.getByTestId('subagent-anomaly-slow-step')
+      expect(liveBadge).toHaveAttribute('data-live', 'true')
+      expect(liveBadge).toHaveTextContent('3m 30s')
+      expect(liveBadge).not.toHaveTextContent('10m')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

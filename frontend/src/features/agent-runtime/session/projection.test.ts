@@ -611,8 +611,52 @@ describe('projectConversation', () => {
 
         const projected = projectConversation(entries)
         expect(projected).toHaveLength(1)
-        // completedAt must be 63000 (incorporating tool duration), not 3000!
+        // completedAt must be 63000 (incorporating tool duration), while assistantCompletedAt preserves 3000.
         expect((projected[0] as any).completedAt).toBe(63000)
+        expect((projected[0] as any).assistantCompletedAt).toBe(3000)
+    })
+
+    it('projects finite non-negative toolResult.durationMs onto tool_call display parts', () => {
+        const entries: ConversationEntry[] = [
+            {
+                id: 'a-dur',
+                sessionId: 's1',
+                createdAt: 1000,
+                completedAt: 2000,
+                kind: 'assistant',
+                content: [
+                    {
+                        type: 'toolCall',
+                        id: 'call-dur',
+                        name: 'bash',
+                        arguments: { command: 'pnpm test' },
+                    },
+                ],
+                status: 'done',
+                stopReason: 'toolUse',
+            },
+            {
+                id: 'tr-dur',
+                sessionId: 's1',
+                createdAt: 20500,
+                kind: 'toolResult',
+                toolCallId: 'call-dur',
+                toolName: 'bash',
+                content: [{ type: 'text', text: 'ok' }],
+                isError: false,
+                durationMs: 18500,
+            },
+        ]
+
+        const projected = projectConversation(entries)
+        expect(projected).toHaveLength(1)
+        const parts = (projected[0] as any).parts
+        expect(parts[0]).toMatchObject({
+            type: 'tool_call',
+            id: 'call-dur',
+            status: 'done',
+            durationMs: 18500,
+        })
     })
 
     it('extracts memory citations and strips XML from assistant text in projection', () => {
