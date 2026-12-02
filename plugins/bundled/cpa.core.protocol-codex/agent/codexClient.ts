@@ -26,8 +26,8 @@ import type {
     NativeBridge,
 } from './types.js'
 
-/** Default wait before the first substantive stream event arrives (5 minutes for xhigh reasoning). */
-export const DEFAULT_FIRST_EVENT_TIMEOUT_MS = 300_000
+/** Default wait before the first substantive stream event arrives (15 minutes for xhigh reasoning). */
+export const DEFAULT_FIRST_EVENT_TIMEOUT_MS = 900_000
 /** Default maximum idle gap between subsequent protocol events once streaming starts (2 minutes). */
 export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 120_000
 /** Periodic wall-clock check interval to catch OS sleep/wake timer pauses promptly. */

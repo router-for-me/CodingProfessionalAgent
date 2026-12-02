@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AssistantEntry, ModelCatalogEntry } from '@cpa/plugin-api'
-import { CodexClient } from './codexClient.js'
+import { CodexClient, DEFAULT_FIRST_EVENT_TIMEOUT_MS } from './codexClient.js'
 import { CodexConnectionManager } from './codexConnectionManager.js'
 import { FakeNativeBridge } from './testUtils.js'
 
@@ -59,6 +59,70 @@ async function drainStream(
 describe('CodexClient stream stall watchdog', () => {
     afterEach(() => {
         vi.useRealTimers()
+    })
+
+    it('defaults firstEventTimeoutMs to 15 minutes (900000ms)', async () => {
+        expect(DEFAULT_FIRST_EVENT_TIMEOUT_MS).toBe(900_000)
+
+        vi.useFakeTimers()
+        const bridge = new FakeNativeBridge()
+        const manager = new CodexConnectionManager(bridge, {
+            generateRequestId: () => 'op-default-first-timeout',
+        })
+        const client = new CodexClient({
+            bridge,
+            apiKey: 'k',
+            baseUrl: 'http://127.0.0.1:8317/v1',
+            sessionId: 'sess-default-first-timeout',
+            connectionManager: manager,
+        })
+
+        bridge.queueWebSocket({
+            frames: [
+                { kind: 'websocket-open' },
+                {
+                    kind: 'websocket-text',
+                    data: JSON.stringify({
+                        type: 'response.created',
+                        response: { id: 'resp_default_timeout', status: 'in_progress' },
+                    }),
+                },
+            ],
+        })
+
+        let settled = false
+        const streamPromise = drainStream(
+            client.stream(
+                {
+                    model,
+                    systemPrompt: 'sys',
+                    entries: makeUserEntries('sess-default-first-timeout'),
+                    seed: seedAssistant(),
+                },
+                new AbortController().signal,
+                { connectionMode: 'session' },
+            ),
+        ).then((res) => {
+            settled = true
+            return res
+        })
+
+        // 5 minutes elapsed: must NOT stall under the 15-minute default.
+        await vi.advanceTimersByTimeAsync(300_000)
+        expect(settled).toBe(false)
+
+        // Reaching 15 minutes (900000ms) triggers STREAM_STALLED.
+        await vi.advanceTimersByTimeAsync(600_000)
+        const outcome = await streamPromise
+        expect(settled).toBe(true)
+        expect(outcome.error).toBeInstanceOf(Error)
+        expect((outcome.error as Error & { code?: string }).code).toBe('STREAM_STALLED')
+        expect((outcome.error as Error).message).toBe(
+            'Stream stalled: no initial events received for 900000ms',
+        )
+        expect(manager.cachedSessionCount).toBe(0)
+        expect(vi.getTimerCount()).toBe(0)
+        await manager.dispose()
     })
 
     it('triggers STREAM_STALLED and evicts socket when no initial protocol frame arrives', async () => {
