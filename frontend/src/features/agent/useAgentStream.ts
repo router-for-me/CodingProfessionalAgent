@@ -163,21 +163,6 @@ type ServiceRuntime = {
     pendingSteers: Map<string, UserEntry[]>
     sessionQueues: Map<string, Array<{ entry: UserEntry; payload: AgentSendPayload; options?: AgentSendOptions }>>
     pendingDelegateRuns: SessionDelegateRunRequest[]
-    delegatedDrafts: Map<
-        string,
-        {
-            userEntryId: string
-            requestId?: string
-            sessionId: string
-            runId?: string
-            text: string
-            skillReferences?: readonly { start: number; name: string }[]
-            images: readonly ComposerImage[]
-            awaitingDelegateSettlement?: boolean
-            enhancementFailure?: Extract<AgentRunEvent, { type: 'error' }>
-            cancelled?: boolean
-        }
-    >
     inFlightDelegateRuns: Set<string>
     completedDelegateRuns: Set<string>
     flightFinishCallbacks: Map<number, Array<(succeeded: boolean) => void>>
@@ -422,76 +407,19 @@ function bindNativeSync(service: AgentService): void {
                         ? event.sessionId
                         : parsed.sessionId
                 if (rt.deletedSessionIds.has(parsed.sessionId) || rt.deletedSessionIds.has(eventSessionId)) {
-                    for (const [key, draft] of rt.delegatedDrafts.entries()) {
-                        if (draft.sessionId === parsed.sessionId || draft.sessionId === eventSessionId) {
-                            draft.cancelled = true
-                            rt.delegatedDrafts.delete(key)
-                        }
-                    }
                     return
-                }
-                if (event.type === 'user-entry' && event.entry?.id) {
-                    const draft = rt.delegatedDrafts.get(event.entry.id)
-                    if (draft && draft.sessionId === parsed.sessionId) {
-                        draft.runId = parsed.runId
-                    }
                 }
                 if (event.type === 'error' && isEnhancementFailure(event.preflightCode)) {
                     withSuppressedPersistence(() => {
                         adapter.apply(event)
                         recordEnhancementFailure(event)
                     })
+                    const activeRun = useSessionRunStore.getState().activeRuns[parsed.sessionId]
+                    if (activeRun?.clientId === 'browser-local' && activeRun.runId.startsWith('delegated-')) {
+                        useSessionRunStore.getState().clearRun(parsed.sessionId)
+                    }
                     useUiStore.getState().pushToast(String(i18n.t(`agent.preflight.${event.preflightCode}`, { defaultValue: event.message })))
-                    const matchedDraft =
-                        (event.userEntryId ? rt.delegatedDrafts.get(event.userEntryId) : undefined) ??
-                        (event.requestId
-                            ? Array.from(rt.delegatedDrafts.values()).find(
-                                  (draft) => draft.sessionId === parsed.sessionId && draft.requestId === event.requestId,
-                              )
-                            : undefined) ??
-                        Array.from(rt.delegatedDrafts.values()).find(
-                            (draft) => draft.sessionId === parsed.sessionId && draft.runId === parsed.runId,
-                        )
-                    if (matchedDraft && matchedDraft.sessionId === parsed.sessionId) {
-                        restoreComposerDraftIfEmpty(
-                            parsed.sessionId,
-                            matchedDraft.text,
-                            matchedDraft.skillReferences,
-                            matchedDraft.images,
-                            rt,
-                        )
-                        if (matchedDraft.awaitingDelegateSettlement) {
-                            matchedDraft.enhancementFailure = event
-                        } else {
-                            rt.delegatedDrafts.delete(matchedDraft.userEntryId)
-                        }
-                    }
                     return
-                }
-                if (
-                    event.type === 'agent-end' ||
-                    event.type === 'error' ||
-                    event.type === 'aborted'
-                ) {
-                    for (const [key, draft] of rt.delegatedDrafts.entries()) {
-                        const matchesRun = Boolean(parsed.runId && draft.runId === parsed.runId)
-                        const matchesUserEntry = Boolean(
-                            'userEntryId' in event &&
-                                event.userEntryId &&
-                                draft.userEntryId === event.userEntryId,
-                        )
-                        const matchesRequest = Boolean(
-                            'requestId' in event &&
-                                event.requestId &&
-                                draft.requestId === event.requestId,
-                        )
-                        if (
-                            draft.sessionId === parsed.sessionId &&
-                            (matchesRun || matchesUserEntry || matchesRequest)
-                        ) {
-                            rt.delegatedDrafts.delete(key)
-                        }
-                    }
                 }
                 const currentSessionId = useSessionStore.getState().currentSessionId
                 const isCurrentSession = currentSessionId === parsed.sessionId
@@ -565,29 +493,7 @@ function bindNativeSync(service: AgentService): void {
                     return
                 }
 
-                for (const [key, draft] of rt.delegatedDrafts.entries()) {
-                    if (draft.sessionId === parsed.sessionId) {
-                        rt.delegatedDrafts.delete(key)
-                    }
-                }
                 handleSessionAbort(rt, service, parsed.sessionId)
-            } catch {
-                // Ignore JSON parse error
-            }
-        } else if (nativeEvent.kind === 'session:run-status') {
-            try {
-                const parsed = JSON.parse(nativeEvent.data) as {
-                    sessionId?: string
-                    status?: string
-                    runId?: string
-                }
-                if (parsed.sessionId && parsed.status === 'idle' && parsed.runId) {
-                    for (const [key, draft] of rt.delegatedDrafts.entries()) {
-                        if (draft.sessionId === parsed.sessionId && draft.runId === parsed.runId) {
-                            rt.delegatedDrafts.delete(key)
-                        }
-                    }
-                }
             } catch {
                 // Ignore JSON parse error
             }
@@ -597,12 +503,6 @@ function bindNativeSync(service: AgentService): void {
                     sessionId?: string
                 }
                 if (parsed.sessionId) {
-                    for (const [key, draft] of rt.delegatedDrafts.entries()) {
-                        if (draft.sessionId === parsed.sessionId) {
-                            draft.cancelled = true
-                            rt.delegatedDrafts.delete(key)
-                        }
-                    }
                     handleSessionDeleted(rt, service, parsed.sessionId)
                 }
             } catch {
@@ -831,7 +731,6 @@ function createRuntime(): ServiceRuntime {
         pendingSteers: new Map(),
         sessionQueues: new Map(),
         pendingDelegateRuns: [],
-        delegatedDrafts: new Map(),
         inFlightDelegateRuns: new Set(),
         completedDelegateRuns: new Set(),
         flightFinishCallbacks: new Map(),
@@ -1108,12 +1007,6 @@ function handleSessionDeleted(
 ): void {
     if (!sessionId) return
     rt.deletedSessionIds.add(sessionId)
-    for (const [key, draft] of rt.delegatedDrafts.entries()) {
-        if (draft.sessionId === sessionId) {
-            draft.cancelled = true
-            rt.delegatedDrafts.delete(key)
-        }
-    }
     while (rt.deletedSessionIds.size > 1000) {
         const oldest = rt.deletedSessionIds.values().next().value
         if (oldest) rt.deletedSessionIds.delete(oldest)
@@ -2081,29 +1974,6 @@ function recordEnhancementFailure(event: Extract<AgentRunEvent, { type: 'error' 
         id, sessionId: event.sessionId, createdAt: Date.now(), kind: 'assistant',
         content: [], status: 'error', stopReason: 'error', errorMessage: event.message,
     })
-}
-
-function restoreComposerDraftIfEmpty(
-    sessionId: string | null,
-    text: string,
-    skillReferences?: readonly { start: number; name: string }[],
-    images?: readonly ComposerImage[],
-    rt?: ServiceRuntime,
-): void {
-    if (!sessionId) return
-    if (rt?.deletedSessionIds.has(sessionId)) return
-    if (!useSessionStore.getState().sessions.some((s) => s.id === sessionId)) return
-    const uiState = useUiStore.getState()
-    const key = `session:${sessionId}`
-    if (
-        uiState.composerDrafts[key] ||
-        (uiState.composerDraftAttachments[key]?.length ?? 0) > 0 ||
-        (uiState.composerRestoredAttachments[key]?.length ?? 0) > 0
-    ) {
-        return
-    }
-    uiState.setComposerDraftForSession(sessionId, text, skillReferences, { preserveLegacyDraft: true })
-    if (images?.length) uiState.setComposerRestoredAttachments(sessionId, images)
 }
 
 function buildUserEntry(
@@ -3815,19 +3685,6 @@ export function useAgentStream(
                                       ? `${i18n.t('composer.sendFailed', { defaultValue: 'Send failed' })}: ${message}`
                                       : i18n.t('composer.sendFailed', { defaultValue: 'Send failed' })
                             useUiStore.getState().pushToast(errorToast)
-                            if (
-                                error instanceof AgentPreflightError &&
-                                (error.code === 'system_prompt_enhancement_failed' ||
-                                    error.code === 'system_prompt_enhancement_no_model')
-                            ) {
-                                restoreComposerDraftIfEmpty(
-                                    boundSessionId,
-                                    trimmed,
-                                    payload.skillReferences,
-                                    images,
-                                    rt,
-                                )
-                            }
                         }
                     } finally {
                         const isDeleted = Boolean(boundSessionId && rt.deletedSessionIds.has(boundSessionId))
@@ -3983,16 +3840,10 @@ export function useAgentStream(
                     !isDeleted &&
                     boundSessionId &&
                     error instanceof AgentPreflightError &&
-                    (error.code === 'system_prompt_enhancement_failed' ||
-                        error.code === 'system_prompt_enhancement_no_model')
+                    isEnhancementFailure(error.code)
                 ) {
-                    restoreComposerDraftIfEmpty(
-                        boundSessionId,
-                        trimmed,
-                        payload.skillReferences,
-                        images,
-                        rt,
-                    )
+                    // Session already accepted with a retryable error card; let Composer clear the draft.
+                    return boundSessionId
                 }
                 // Reject so Composer retains draft on preflight/abort failure.
                 throw error
@@ -4244,25 +4095,12 @@ export function useAgentStream(
                 const stableRequestId = payload.requestId || (userEntry.id ? `req-${userEntry.id}` : undefined)
                 const browserRuntime = service ? getRuntime(service) : undefined
                 const startEpoch = getSessionActionEpoch(sessionId)
-                const trackedDraft = {
-                    userEntryId: userEntry.id,
-                    requestId: stableRequestId,
-                    sessionId,
-                    text: trimmed,
-                    skillReferences: payload.skillReferences,
-                    images,
-                    awaitingDelegateSettlement: Boolean(bridge?.SessionDelegateRun),
-                    enhancementFailure: undefined as Extract<AgentRunEvent, { type: 'error' }> | undefined,
-                    cancelled: false,
-                }
                 const isSessionDeletedOrCancelled = () =>
                     Boolean(
-                        trackedDraft.cancelled ||
-                            browserRuntime?.deletedSessionIds.has(sessionId) ||
+                        browserRuntime?.deletedSessionIds.has(sessionId) ||
                             !isEpochValid(sessionId, startEpoch) ||
                             !useSessionStore.getState().sessions.some((s) => s.id === sessionId),
                     )
-                browserRuntime?.delegatedDrafts.set(userEntry.id, trackedDraft)
                 const onAccepted = payload.onSessionAccepted ?? opts?.onSessionAccepted
                 onAccepted?.(sessionId)
 
@@ -4296,9 +4134,6 @@ export function useAgentStream(
                             followUpMode: payload.followUpMode,
                         })
                     } catch (error) {
-                        trackedDraft.awaitingDelegateSettlement = false
-                        const earlyFailure = trackedDraft.enhancementFailure
-                        browserRuntime?.delegatedDrafts.delete(userEntry.id)
                         if (!isAlreadyRunning) {
                             const current = useSessionRunStore.getState().activeRuns[sessionId]
                             if (current?.runId === optimisticRunId) {
@@ -4308,20 +4143,9 @@ export function useAgentStream(
                         if (isSessionDeletedOrCancelled()) {
                             return null
                         }
-                        if (earlyFailure) {
-                            restoreComposerDraftIfEmpty(
-                                sessionId,
-                                trackedDraft.text,
-                                trackedDraft.skillReferences,
-                                trackedDraft.images,
-                                browserRuntime,
-                            )
-                        }
                         throw error
                     }
-                    trackedDraft.awaitingDelegateSettlement = false
                     if (isSessionDeletedOrCancelled()) {
-                        browserRuntime?.delegatedDrafts.delete(userEntry.id)
                         if (!isAlreadyRunning) {
                             const current = useSessionRunStore.getState().activeRuns[sessionId]
                             if (current?.runId === optimisticRunId) {
@@ -4329,32 +4153,6 @@ export function useAgentStream(
                             }
                         }
                         return null
-                    }
-                    if (trackedDraft.enhancementFailure) {
-                        const failure = trackedDraft.enhancementFailure
-                        browserRuntime?.delegatedDrafts.delete(userEntry.id)
-                        if (!isAlreadyRunning) {
-                            const current = useSessionRunStore.getState().activeRuns[sessionId]
-                            if (current?.runId === optimisticRunId) {
-                                useSessionRunStore.getState().clearRun(sessionId)
-                            }
-                        }
-                        restoreComposerDraftIfEmpty(
-                            sessionId,
-                            trackedDraft.text,
-                            trackedDraft.skillReferences,
-                            trackedDraft.images,
-                            browserRuntime,
-                        )
-                        const code =
-                            failure.preflightCode === 'system_prompt_enhancement_no_model'
-                                ? 'system_prompt_enhancement_no_model'
-                                : 'system_prompt_enhancement_failed'
-                        throw new AgentPreflightError(
-                            code,
-                            String(i18n.t(`agent.preflight.${code}`, { defaultValue: failure.message })),
-                            `agent.preflight.${code}`,
-                        )
                     }
                 }
 

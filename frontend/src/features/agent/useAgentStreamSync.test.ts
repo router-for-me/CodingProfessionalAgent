@@ -328,7 +328,7 @@ describe('useAgentStreamSync', () => {
         })).toBe(true))
     })
 
-    it.each([false, true])('recovers originating browser draft, references and attachments after switching sessions without overwriting new input (%s)', async (newDraft) => {
+    it.each([false, true])('records retryable error and toast without restoring originating browser draft, references, or attachments (%s)', async (newDraft) => {
         Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36', configurable: true })
         const id = useSessionStore.getState().createSession({ id: `browser-failure-${newDraft}` })
         const { result } = renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
@@ -336,7 +336,7 @@ describe('useAgentStreamSync', () => {
         const refs = [{ start: 0, name: 'review' }]
         await act(async () => {
             await result.current.send({ sessionId: id, text: 'original prompt', images: [image], skillReferences: refs,
-                onSessionAccepted: () => useUiStore.getState().setComposerDraftForSession(id, '') })
+                onSessionAccepted: () => useUiStore.getState().setComposerDraftForSession(id, '', []) })
             useSessionStore.getState().createSession({ id: 'other-session' })
             if (newDraft) useUiStore.getState().setComposerDraftForSession(id, 'new input')
             for (const listener of nativeEventListeners) listener({ kind: 'session:stream-event', data: JSON.stringify({
@@ -344,12 +344,10 @@ describe('useAgentStreamSync', () => {
                     preflightCode: 'system_prompt_enhancement_failed', userEntryId: delegateRunMock.mock.calls[0][0].userEntryId },
             }) })
         })
-        expect(useUiStore.getState().composerDrafts[`session:${id}`]).toBe(newDraft ? 'new input' : 'original prompt')
+        expect(useUiStore.getState().composerDrafts[`session:${id}`]).toBe(newDraft ? 'new input' : '')
         expect(useUiStore.getState().composerDraft).toBe('')
-        if (!newDraft) {
-            expect(useUiStore.getState().composerDraftReferences[`session:${id}`]).toEqual(refs)
-            expect((useUiStore.getState() as any).composerRestoredAttachments[`session:${id}`]).toEqual([image])
-        } else expect((useUiStore.getState() as any).composerRestoredAttachments?.[`session:${id}`]).toBeUndefined()
+        expect(useUiStore.getState().composerDraftReferences[`session:${id}`]).toEqual([])
+        expect((useUiStore.getState() as any).composerRestoredAttachments?.[`session:${id}`]).toBeUndefined()
         expect(useUiStore.getState().toasts.length).toBeGreaterThan(0)
         expect(useMessageStore.getState().getEntries(id).some((entry) => entry.kind === 'assistant' && entry.status === 'error')).toBe(true)
     })
@@ -379,7 +377,7 @@ describe('useAgentStreamSync', () => {
         expect(delegateRunMock).toHaveBeenCalledTimes(1)
     })
 
-    it('keeps the latest delegated draft recoverable when an older queued run completes', async () => {
+    it('records retryable error without restoring delegated draft when an older queued run completes before enhancement failure', async () => {
         Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 Chrome/120 Safari/537.36', configurable: true })
         const id = useSessionStore.getState().createSession({ id: 'queued-origin' })
         const { result } = renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
@@ -393,150 +391,8 @@ describe('useAgentStreamSync', () => {
                 sessionId: id, runId: 'newer-run', event: { type: 'error', sessionId: id, runId: 'newer-run', message: 'Build failed', preflightCode: 'system_prompt_enhancement_failed', userEntryId: delegateRunMock.mock.calls[0][0].userEntryId },
             }) })
         })
-        expect(useUiStore.getState().composerDrafts[`session:${id}`]).toBe('queued prompt')
-    })
-
-    it('cleans up browser delegatedDrafts image payloads on terminal run completion without deleting newer queued drafts', async () => {
-        Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 Chrome/120 Safari/537.36', configurable: true })
-        const id = useSessionStore.getState().createSession({ id: 'browser-cleanup' })
-        const otherId = useSessionStore.getState().createSession({ id: 'other-view' })
-        const { result } = renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
-        const img1 = { id: 'img-1', name: 'a.png', data: 'BASE64_PAYLOAD_1', mimeType: 'image/png', width: 10, height: 10 }
-        const img2 = { id: 'img-2', name: 'b.png', data: 'BASE64_PAYLOAD_2', mimeType: 'image/png', width: 10, height: 10 }
-
-        await act(async () => {
-            await result.current.send({ sessionId: id, text: 'first prompt', images: [img1] })
-            await result.current.send({ sessionId: id, text: 'second queued prompt', images: [img2] })
-            // Switch to a different session so background cleanup must still occur
-            useSessionStore.getState().setCurrentSession(otherId)
-        })
-
-        const firstUserEntryId = delegateRunMock.mock.calls[0][0].userEntryId
-        const secondUserEntryId = delegateRunMock.mock.calls[1][0].userEntryId
-        expect(getRuntime(service).delegatedDrafts.size).toBe(2)
-
-        await act(async () => {
-            // Host starts run-1 with first userEntryId
-            for (const listener of nativeEventListeners) {
-                listener({
-                    kind: 'session:stream-event',
-                    data: JSON.stringify({
-                        sessionId: id,
-                        runId: 'run-1',
-                        event: {
-                            type: 'user-entry',
-                            sessionId: id,
-                            runId: 'run-1',
-                            entry: { id: firstUserEntryId, sessionId: id, kind: 'user', createdAt: 1, content: [] },
-                        },
-                    }),
-                })
-            }
-            // run-1 reaches terminal agent-end
-            for (const listener of nativeEventListeners) {
-                listener({
-                    kind: 'session:stream-event',
-                    data: JSON.stringify({
-                        sessionId: id,
-                        runId: 'run-1',
-                        event: { type: 'agent-end', sessionId: id, runId: 'run-1' },
-                    }),
-                })
-            }
-        })
-
-        // First draft is freed while second queued draft remains recoverable
-        expect(getRuntime(service).delegatedDrafts.size).toBe(1)
-
-        await act(async () => {
-            for (const listener of nativeEventListeners) {
-                listener({
-                    kind: 'session:stream-event',
-                    data: JSON.stringify({
-                        sessionId: id,
-                        runId: 'run-2',
-                        event: {
-                            type: 'user-entry',
-                            sessionId: id,
-                            runId: 'run-2',
-                            entry: { id: secondUserEntryId, sessionId: id, kind: 'user', createdAt: 2, content: [] },
-                        },
-                    }),
-                })
-            }
-            for (const listener of nativeEventListeners) {
-                listener({
-                    kind: 'session:run-status',
-                    data: JSON.stringify({ sessionId: id, status: 'idle', runId: 'run-2' }),
-                })
-            }
-        })
-
-        expect(getRuntime(service).delegatedDrafts.size).toBe(0)
-    })
-
-    it('evicts delegatedDrafts on non-enhancement preflight failure and pre-start abort without clobbering newer queued drafts', async () => {
-        Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 Chrome/120 Safari/537.36', configurable: true })
-        const id = useSessionStore.getState().createSession({ id: 'browser-preflight-evict' })
-        const { result } = renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
-        const img1 = { id: 'img-pf-1', name: 'a.png', data: 'BASE64_PF_1', mimeType: 'image/png', width: 10, height: 10 }
-        const img2 = { id: 'img-pf-2', name: 'b.png', data: 'BASE64_PF_2', mimeType: 'image/png', width: 10, height: 10 }
-
-        await act(async () => {
-            await result.current.send({ sessionId: id, text: 'first failing prompt', images: [img1] })
-            await result.current.send({ sessionId: id, text: 'second queued prompt', images: [img2] })
-        })
-
-        const firstReq = delegateRunMock.mock.calls[0][0]
-        const secondReq = delegateRunMock.mock.calls[1][0]
-        expect(getRuntime(service).delegatedDrafts.size).toBe(2)
-
-        // 1. Non-enhancement preflight error emitted before user-entry
-        await act(async () => {
-            for (const listener of nativeEventListeners) {
-                listener({
-                    kind: 'session:stream-event',
-                    data: JSON.stringify({
-                        sessionId: id,
-                        runId: 'preflight-err-run-1',
-                        event: {
-                            type: 'error',
-                            sessionId: id,
-                            runId: 'preflight-err-run-1',
-                            message: 'Missing API key',
-                            preflightCode: 'missing_api_key',
-                            userEntryId: firstReq.userEntryId,
-                            requestId: firstReq.requestId,
-                        },
-                    }),
-                })
-            }
-        })
-
-        expect(getRuntime(service).delegatedDrafts.size).toBe(1)
-        expect(getRuntime(service).delegatedDrafts.has(secondReq.userEntryId)).toBe(true)
-
-        // 2. Pre-start cancellation (aborted event before user-entry) on second draft
-        await act(async () => {
-            for (const listener of nativeEventListeners) {
-                listener({
-                    kind: 'session:stream-event',
-                    data: JSON.stringify({
-                        sessionId: id,
-                        runId: 'preflight-abort-run-2',
-                        event: {
-                            type: 'aborted',
-                            sessionId: id,
-                            runId: 'preflight-abort-run-2',
-                            userEntryId: secondReq.userEntryId,
-                            requestId: secondReq.requestId,
-                        },
-                    }),
-                })
-            }
-        })
-
-        expect(getRuntime(service).delegatedDrafts.size).toBe(0)
+        expect(useUiStore.getState().composerDrafts[`session:${id}`]).toBe('')
+        expect(useMessageStore.getState().getEntries(id).some((entry) => entry.kind === 'assistant' && entry.status === 'error')).toBe(true)
     })
 
     it('Desktop broadcasts request-scoped stream event on non-enhancement delegated preflight failure before user-entry', async () => {
@@ -7038,7 +6894,6 @@ describe('useAgentStreamSync', () => {
         })
 
         const req = delegateRunMock.mock.calls[0][0]
-        expect(getRuntime(service).delegatedDrafts.size).toBe(1)
 
         // Delete session and clear its message cache as application deletion handling does
         act(() => {
@@ -7052,7 +6907,6 @@ describe('useAgentStreamSync', () => {
         })
 
         expect(getRuntime(service).deletedSessionIds.has(id)).toBe(true)
-        expect(getRuntime(service).delegatedDrafts.size).toBe(0)
         expect(useMessageStore.getState().getEntries(id)).toEqual([])
         expect(useUiStore.getState().toasts).toEqual([])
 
@@ -7080,7 +6934,6 @@ describe('useAgentStreamSync', () => {
 
         expect(useMessageStore.getState().getEntries(id)).toEqual([])
         expect(useUiStore.getState().toasts).toEqual([])
-        expect(getRuntime(service).delegatedDrafts.size).toBe(0)
         expect(useUiStore.getState().composerDrafts[`session:${id}`]).toBeUndefined()
         expect(useUiStore.getState().composerDraftReferences[`session:${id}`]).toBeUndefined()
         expect(useUiStore.getState().composerRestoredAttachments[`session:${id}`]).toBeUndefined()
@@ -7088,7 +6941,7 @@ describe('useAgentStreamSync', () => {
         unmount()
     })
 
-    it('preserves browser draft, skillReferences, and attachments when early enhancement failure arrives before SessionDelegateRun settles', async () => {
+    it('clears optimistic run and does not restore or retain browser draft when early enhancement failure arrives before SessionDelegateRun settles', async () => {
         Object.defineProperty(navigator, 'userAgent', {
             value: 'Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36',
             configurable: true,
@@ -7126,7 +6979,7 @@ describe('useAgentStreamSync', () => {
             wrapper: createWrapper(service),
         })
 
-        // Simulate Composer clearing draft only if send() resolves without rejecting
+        // Simulate Composer clearing draft when send() resolves without rejecting
         let sendSettledRejected = false
         let sendPromise!: Promise<string | null>
         act(() => {
@@ -7152,6 +7005,7 @@ describe('useAgentStreamSync', () => {
             expect(delegateRunMock).toHaveBeenCalledTimes(1)
         })
         const req = delegateRunMock.mock.calls[0][0]
+        expect(useSessionRunStore.getState().activeRuns[id]?.clientId).toBe('browser-local')
 
         // Host emits enhancement failure BEFORE SessionDelegateRun settles
         act(() => {
@@ -7175,99 +7029,26 @@ describe('useAgentStreamSync', () => {
             }
         })
 
+        expect(useSessionRunStore.getState().activeRuns[id]).toBeUndefined()
+        expect(
+            useMessageStore
+                .getState()
+                .getEntries(id)
+                .some((entry) => entry.kind === 'assistant' && entry.status === 'error'),
+        ).toBe(true)
+
         // Now SessionDelegateRun settles
         await act(async () => {
             releaseDelegate(id)
-            try {
-                await sendPromise
-            } catch {
-                // Expected when send rejects with AgentPreflightError
-            }
+            await sendPromise
         })
 
-        expect(sendSettledRejected).toBe(true)
-        expect(useUiStore.getState().composerDrafts[`session:${id}`]).toBe('original prompt')
-        expect(useUiStore.getState().composerDraftReferences[`session:${id}`]).toEqual(refs)
-        expect(
-            (useUiStore.getState().composerDraftAttachments[`session:${id}`]?.length ?? 0) > 0 ||
-                (useUiStore.getState().composerRestoredAttachments[`session:${id}`]?.length ?? 0) > 0,
-        ).toBe(true)
-        expect(getRuntime(service).delegatedDrafts.size).toBe(0)
-
-        // Also verify case where onSessionAccepted cleared the draft asynchronously while SessionDelegateRun was pending after early failure
-        const id2 = useSessionStore.getState().createSession({ id: 'early-enh-failure-accepted' })
-        useUiStore.getState().setComposerDraftForSession(id2, 'accepted prompt', refs)
-        useUiStore.getState().setComposerDraftAttachments(`session:${id2}`, [
-            {
-                id: image.id,
-                name: image.name,
-                kind: 'image',
-                mimeType: image.mimeType,
-                data: image.data,
-                width: image.width,
-                height: image.height,
-            },
-        ])
-        let releaseDelegate2!: (sid: string) => void
-        delegateRunMock.mockImplementationOnce(
-            async () =>
-                new Promise<string>((resolve) => {
-                    releaseDelegate2 = resolve
-                }),
-        )
-        let sendPromise2!: Promise<string | null>
-        act(() => {
-            sendPromise2 = result.current.send({
-                sessionId: id2,
-                text: 'accepted prompt',
-                images: [image],
-                skillReferences: refs,
-            })
-        })
-        await waitFor(() => {
-            expect(delegateRunMock).toHaveBeenCalledTimes(2)
-        })
-        const req2 = delegateRunMock.mock.calls[1][0]
-
-        // 1. Early enhancement failure arrives while original draft is still present
-        act(() => {
-            for (const listener of nativeEventListeners) {
-                listener({
-                    kind: 'session:stream-event',
-                    data: JSON.stringify({
-                        sessionId: id2,
-                        runId: 'early-host-run-2',
-                        event: {
-                            type: 'error',
-                            sessionId: id2,
-                            runId: 'early-host-run-2',
-                            message: 'Build failed',
-                            preflightCode: 'system_prompt_enhancement_failed',
-                            userEntryId: req2.userEntryId,
-                            requestId: req2.requestId,
-                        },
-                    }),
-                })
-            }
-        })
-        // 2. Composer clears the draft (simulating onSessionAccepted clearing before SessionDelegateRun returns)
-        act(() => {
-            useUiStore.getState().setComposerDraftForSession(id2, '', [])
-            useUiStore.getState().setComposerDraftAttachments(`session:${id2}`, [])
-        })
-        // 3. SessionDelegateRun finally resolves -> draft, references, and attachments must be restored
-        await act(async () => {
-            releaseDelegate2(id2)
-            try {
-                await sendPromise2
-            } catch {
-                // Expected
-            }
-        })
-        expect(useUiStore.getState().composerDrafts[`session:${id2}`]).toBe('accepted prompt')
-        expect(useUiStore.getState().composerDraftReferences[`session:${id2}`]).toEqual(refs)
-        expect(useUiStore.getState().composerRestoredAttachments[`session:${id2}`]).toEqual([image])
-        expect(getRuntime(service).delegatedDrafts.size).toBe(0)
+        expect(sendSettledRejected).toBe(false)
+        expect(useUiStore.getState().composerDrafts[`session:${id}`]).toBe('')
+        expect(useUiStore.getState().composerDraftReferences[`session:${id}`]).toEqual([])
+        expect(useUiStore.getState().composerDraftAttachments[`session:${id}`]).toBeUndefined()
+        expect(useUiStore.getState().composerRestoredAttachments[`session:${id}`]).toBeUndefined()
+        expect(useSessionRunStore.getState().activeRuns[id]).toBeUndefined()
 
         unmount()
     })
@@ -7717,7 +7498,6 @@ describe('useAgentStreamSync', () => {
             expect(useUiStore.getState().composerDraftAttachments[`session:${id}`]).toBeUndefined()
             expect(useUiStore.getState().composerRestoredAttachments[`session:${id}`]).toBeUndefined()
             expect(useUiStore.getState().toasts).toEqual([])
-            expect(getRuntime(service).delegatedDrafts.size).toBe(0)
 
             unmount()
         },

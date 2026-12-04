@@ -3447,41 +3447,127 @@ describe('useAgentStream', () => {
         expect((entries[2] as any)?.content?.[0]?.text).toBe('Second follow-up prompt')
     })
 
-    it('restores composer draft when streamChat fails with system_prompt_enhancement_failed after session acceptance without overwriting newer user input', async () => {
-        service.streamImpl = async function* () {
-            throw new AgentPreflightError(
-                'system_prompt_enhancement_failed',
-                'Synthesis failed after 3 attempts',
-                'agent.preflight.system_prompt_enhancement_failed',
-            )
+    it.each([
+        ['system_prompt_enhancement_failed', 'Synthesis failed after 3 attempts'],
+        ['system_prompt_enhancement_no_model', 'No available model to build enhanced system prompt'],
+    ] as const)(
+        'records a retryable error entry without restoring composer draft, references, or attachments when streamChat fails with %s',
+        async (code, message) => {
+            service.streamImpl = async function* () {
+                throw new AgentPreflightError(code, message, `agent.preflight.${code}`)
+            }
+
+            const { result } = renderHook(() => useAgentStream(), {
+                wrapper: wrapperFor(service),
+            })
+
+            const image = {
+                id: 'img-enh-1',
+                name: 'shot.png',
+                data: 'YWJj',
+                mimeType: 'image/png',
+                width: 10,
+                height: 20,
+            }
+
+            let acceptedSid: string | null = null
+            await act(async () => {
+                await result.current.send({
+                    text: 'Important prompt already in chat',
+                    sessionId: '',
+                    images: [image],
+                    skillReferences: [{ start: 0, name: 'brainstorming' }],
+                    onSessionAccepted: (sid) => {
+                        acceptedSid = sid
+                        // Simulate Composer clearing draft when onSessionAccepted resolves
+                        useUiStore.getState().setComposerDraftForSession(sid, '', [])
+                    },
+                })
+            })
+
+            await waitFor(() => expect(result.current.isStreaming).toBe(false))
+            expect(acceptedSid).toBeTruthy()
+            expect(
+                useMessageStore
+                    .getState()
+                    .getEntries(acceptedSid!)
+                    .some((entry) => entry.kind === 'assistant' && entry.status === 'error'),
+            ).toBe(true)
+            expect(useUiStore.getState().toasts.length).toBeGreaterThan(0)
+            expect(useUiStore.getState().composerDrafts[`session:${acceptedSid}`]).toBe('')
+            expect(useUiStore.getState().composerDraftReferences[`session:${acceptedSid}`]).toEqual([])
+            expect(useUiStore.getState().composerRestoredAttachments[`session:${acceptedSid}`]).toBeUndefined()
+        },
+    )
+
+    it('resolves without restoring draft when post-accept worktree prepare fails with enhancement error, while pre-accept Home prepare still rejects', async () => {
+        const sid = seedReadyWorktreeSession({
+            sourceTreePath: '/projects/repo',
+            includeProject: true,
+        })
+        const origPrepare = service.prepare.bind(service)
+        let prepareCalls = 0
+        service.prepare = async (input) => {
+            prepareCalls += 1
+            if (prepareCalls === 2) {
+                throw new AgentPreflightError(
+                    'system_prompt_enhancement_no_model',
+                    'No available model to build enhanced system prompt',
+                    'agent.preflight.system_prompt_enhancement_no_model',
+                )
+            }
+            return origPrepare(input)
         }
 
         const { result } = renderHook(() => useAgentStream(), {
             wrapper: wrapperFor(service),
         })
 
-        let acceptedSid: string | null = null
+        let returnedSid: string | null = null
         await act(async () => {
-            await result.current.send({
-                text: 'Important unsent prompt',
-                sessionId: '',
+            returnedSid = await result.current.send({
+                text: 'Worktree prompt already in chat',
+                sessionId: sid,
                 skillReferences: [{ start: 0, name: 'brainstorming' }],
-                onSessionAccepted: (sid) => {
-                    acceptedSid = sid
-                    // Simulate Composer clearing draft when onSessionAccepted resolves
-                    useUiStore.getState().setComposerDraftForSession(sid, '')
+                onSessionAccepted: (accepted) => {
+                    useUiStore.getState().setComposerDraftForSession(accepted, '', [])
                 },
             })
         })
 
-        await waitFor(() => expect(result.current.isStreaming).toBe(false))
-        expect(acceptedSid).toBeTruthy()
-        expect(useUiStore.getState().composerDrafts[`session:${acceptedSid}`]).toBe(
-            'Important unsent prompt',
-        )
-        expect(useUiStore.getState().composerDraftReferences[`session:${acceptedSid}`]).toEqual([
-            { start: 0, name: 'brainstorming' },
-        ])
+        expect(returnedSid).toBe(sid)
+        expect(
+            useMessageStore
+                .getState()
+                .getEntries(sid)
+                .some((entry) => entry.kind === 'assistant' && entry.status === 'error'),
+        ).toBe(true)
+        expect(useUiStore.getState().composerDrafts[`session:${sid}`]).toBe('')
+        expect(useUiStore.getState().composerDraftReferences[`session:${sid}`]).toEqual([])
+        expect(useUiStore.getState().composerRestoredAttachments[`session:${sid}`]).toBeUndefined()
+
+        // Pre-accept Home prepare failure (no session created / no retry card) must still reject
+        const preAcceptService = new FakeService()
+        preAcceptService.prepare = async () => {
+            throw new AgentPreflightError(
+                'system_prompt_enhancement_no_model',
+                'No available model to build enhanced system prompt',
+                'agent.preflight.system_prompt_enhancement_no_model',
+            )
+        }
+        const { result: homeResult } = renderHook(() => useAgentStream(), {
+            wrapper: wrapperFor(preAcceptService),
+        })
+        const sessionsBefore = useSessionStore.getState().sessions.length
+        await expect(
+            act(async () => {
+                await homeResult.current.send({
+                    text: 'Home unsent prompt',
+                    sessionId: '',
+                })
+            }),
+        ).rejects.toMatchObject({ code: 'system_prompt_enhancement_no_model' })
+        expect(useSessionStore.getState().sessions.length).toBe(sessionsBefore)
     })
 
     it('passes isNewSession=false to prepare and streamChat when editing the first message or sending in a turn-1 forked session', async () => {
