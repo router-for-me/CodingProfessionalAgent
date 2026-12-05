@@ -26,6 +26,11 @@ export {
     DirectoryBrowserModal,
     type DirectoryBrowserModalProps,
 } from './DirectoryBrowserModal.js'
+export {
+    ImagePreviewOverlay,
+    type ImagePreviewOverlayProps,
+    type PreviewImageItem,
+} from './ImagePreviewOverlay.js'
 export * from 'lucide-react'
 export { default as ReactMarkdown, type Components } from 'react-markdown'
 export { default as remarkGfm } from 'remark-gfm'

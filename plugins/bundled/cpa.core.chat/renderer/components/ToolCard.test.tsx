@@ -88,23 +88,105 @@ describe('ToolCard', () => {
     expect(screen.getByTestId('tool-diff')).toHaveTextContent('+new')
   })
 
-  it('renders read image results as data-url previews with alt text', () => {
+  it('renders read image results as clickable data-url previews that open an enlarged overlay', () => {
     render(
       <ToolCard
-        part={part({ name: 'read', status: 'done' })}
+        part={part({ name: 'read', args: { path: '/repo/photo.bmp' }, status: 'done' })}
         resultImages={[
           {
             mimeType: 'image/png',
             data: 'iVBORw0KGgo=',
             alt: 'diagram.png',
           },
+          {
+            mimeType: 'image/bmp',
+            data: 'Qk0=',
+          },
+          {
+            mimeType: 'image/png',
+            data: 'data:text/html;base64,PHNjcmlwdD4=',
+          },
         ]}
         onApprove={() => undefined}
         onReject={() => undefined}
       />,
     )
+    const triggers = screen.getAllByTestId('tool-result-image')
+    expect(triggers).toHaveLength(2)
     const image = screen.getByRole('img', { name: 'diagram.png' })
     expect(image).toHaveAttribute('src', 'data:image/png;base64,iVBORw0KGgo=')
+
+    fireEvent.click(triggers[0]!)
+    const preview = screen.getByTestId('tool-image-preview')
+    expect(preview.parentElement).toBe(document.body)
+    expect(preview.querySelector('img')).toHaveAttribute('src', 'data:image/png;base64,iVBORw0KGgo=')
+    expect(screen.getByTestId('image-preview-counter')).toHaveTextContent('1 / 2')
+
+    fireEvent.click(screen.getByTestId('image-preview-next'))
+    expect(preview.querySelector('img')).toHaveAttribute('src', 'data:image/bmp;base64,Qk0=')
+    expect(screen.getByTestId('image-preview-counter')).toHaveTextContent('2 / 2')
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByTestId('tool-image-preview')).not.toBeInTheDocument()
+  })
+
+  it('surfaces clickable read images from nested code-mode tool details', () => {
+    render(
+      <ToolCard
+        part={part({ name: 'exec', args: { source: 'await tools.read({ path: "shot.png" })' }, status: 'done' })}
+        details={{
+          nestedTools: [
+            {
+              id: 'nested-1',
+              name: 'read',
+              args: { path: '/workspace/shot.png' },
+              resultImages: [{ mimeType: 'image/png', data: 'c2hvdA==' }],
+            },
+          ],
+        } as any}
+        onApprove={() => undefined}
+        onReject={() => undefined}
+      />,
+    )
+
+    const trigger = screen.getByTestId('tool-result-image')
+    expect(screen.getByRole('img', { name: 'shot.png' })).toHaveAttribute('src', 'data:image/png;base64,c2hvdA==')
+    fireEvent.click(trigger)
+    expect(screen.getByTestId('tool-image-preview')).toBeInTheDocument()
+  })
+
+  it('clears preview selection when images shrink and does not reopen when images return', () => {
+    const { rerender } = render(
+      <ToolCard
+        part={part({ name: 'read', status: 'done' })}
+        resultImages={[{ mimeType: 'image/png', data: 'aW1nMQ==', alt: 'first.png' }]}
+        onApprove={() => undefined}
+        onReject={() => undefined}
+      />,
+    )
+
+    fireEvent.click(screen.getByTestId('tool-result-image'))
+    expect(screen.getByTestId('tool-image-preview')).toBeInTheDocument()
+
+    rerender(
+      <ToolCard
+        part={part({ name: 'read', status: 'done' })}
+        resultImages={[]}
+        onApprove={() => undefined}
+        onReject={() => undefined}
+      />,
+    )
+    expect(screen.queryByTestId('tool-image-preview')).not.toBeInTheDocument()
+
+    rerender(
+      <ToolCard
+        part={part({ name: 'read', status: 'done' })}
+        resultImages={[{ mimeType: 'image/png', data: 'aW1nMg==', alt: 'second.png' }]}
+        onApprove={() => undefined}
+        onReject={() => undefined}
+      />,
+    )
+    expect(screen.queryByTestId('tool-image-preview')).not.toBeInTheDocument()
   })
 
   it('shows text tool results and approval actions', () => {
@@ -190,5 +272,79 @@ describe('ToolCard', () => {
     expect(container.querySelector('[dangerouslysetinnerhtml]')).toBeNull()
     expect(container.querySelectorAll('img, script')).toHaveLength(0)
     expect(screen.getByTestId('tool-result').textContent).toContain('<script>')
+  })
+
+  it('tracks active gallery image after navigation when trailing images are removed and distinguishes duplicate srcs', () => {
+    const imgA = { mimeType: 'image/png', data: 'aW1nQQ==', alt: 'first.png' }
+    const imgB = { mimeType: 'image/png', data: 'aW1nQg==', alt: 'second.png' }
+    const { rerender } = render(
+      <ToolCard
+        part={part({ name: 'read', status: 'done' })}
+        resultImages={[imgA, imgB]}
+        onApprove={() => undefined}
+        onReject={() => undefined}
+      />,
+    )
+
+    // Open on the last image, navigate back to the first image, then remove the last image.
+    const thumbs = screen.getAllByTestId('tool-result-image')
+    fireEvent.click(thumbs[1]!)
+    expect(screen.getByTestId('image-preview-counter')).toHaveTextContent('2 / 2')
+
+    fireEvent.click(screen.getByTestId('image-preview-prev'))
+    expect(screen.getByTestId('image-preview-counter')).toHaveTextContent('1 / 2')
+
+    rerender(
+      <ToolCard
+        part={part({ name: 'read', status: 'done' })}
+        resultImages={[imgA]}
+        onApprove={() => undefined}
+        onReject={() => undefined}
+      />,
+    )
+    expect(screen.getByTestId('tool-image-preview')).toBeInTheDocument()
+    expect(screen.getByTestId('tool-image-preview').querySelector('img')).toHaveAttribute('alt', 'first.png')
+
+    // Duplicate direct images with identical bytes but different labels must both remain clickable.
+    fireEvent.keyDown(window, { key: 'Escape' })
+    rerender(
+      <ToolCard
+        part={part({ name: 'read', status: 'done' })}
+        resultImages={[
+          { mimeType: 'image/png', data: 'aW1nQQ==', alt: 'copy-1.png' },
+          { mimeType: 'image/png', data: 'aW1nQQ==', alt: 'copy-2.png' },
+        ]}
+        onApprove={() => undefined}
+        onReject={() => undefined}
+      />,
+    )
+    const dupThumbs = screen.getAllByTestId('tool-result-image')
+    expect(dupThumbs).toHaveLength(2)
+    fireEvent.click(dupThumbs[1]!)
+    expect(screen.getByTestId('image-preview-counter')).toHaveTextContent('2 / 2')
+    expect(screen.getByTestId('tool-image-preview').querySelector('img')).toHaveAttribute('alt', 'copy-2.png')
+
+    // Removing copy-1.png while viewing copy-2.png must keep copy-2.png open,
+    // and nested data-URL copy of the same direct base64 image must be deduplicated.
+    rerender(
+      <ToolCard
+        part={part({ name: 'read', status: 'done' })}
+        resultImages={[{ mimeType: 'image/png', data: 'aW1nQQ==', alt: 'copy-2.png' }]}
+        details={{
+          nestedTools: [
+            {
+              id: 'nested-1',
+              name: 'read',
+              resultImages: [{ mimeType: 'image/png', data: 'data:image/png;base64,aW1nQQ==', alt: 'copy-2.png' }],
+            },
+          ],
+        }}
+        onApprove={() => undefined}
+        onReject={() => undefined}
+      />,
+    )
+    expect(screen.getAllByTestId('tool-result-image')).toHaveLength(1)
+    expect(screen.getByTestId('tool-image-preview')).toBeInTheDocument()
+    expect(screen.getByTestId('tool-image-preview').querySelector('img')).toHaveAttribute('alt', 'copy-2.png')
   })
 })

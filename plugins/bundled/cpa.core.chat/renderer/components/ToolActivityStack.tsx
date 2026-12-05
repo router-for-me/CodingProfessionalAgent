@@ -61,13 +61,13 @@ export const ToolActivityStack = memo(function ToolActivityStack({
     streaming ||
     header.running ||
     parts.some((part) => {
-      const overlay = toolOverlays?.[normalizeToolCallId(part.id)]
+      const overlay = findActivityOverlay(toolOverlays, part.id)
       const status = resolveToolStatus(part.status, overlay?.status)
       return isToolRunning(status)
     })
 
   const awaiting = parts.filter((part) => {
-    const overlay = toolOverlays?.[normalizeToolCallId(part.id)]
+    const overlay = findActivityOverlay(toolOverlays, part.id)
     const status = resolveToolStatus(part.status, overlay?.status)
     return status === 'awaiting_approval'
   })
@@ -149,7 +149,7 @@ export const ToolActivityStack = memo(function ToolActivityStack({
       {!canExpandHistory && detailId === latest.id ? (
         <ToolDetails
           part={latest}
-          overlay={toolOverlays?.[normalizeToolCallId(latest.id)]}
+          overlay={findActivityOverlay(toolOverlays, latest.id)}
           onApproveTool={onApproveTool}
           onRejectTool={onRejectTool}
         />
@@ -161,7 +161,7 @@ export const ToolActivityStack = memo(function ToolActivityStack({
           data-testid="tool-activity-history"
         >
           {parts.map((part, index) => {
-            const overlay = toolOverlays?.[normalizeToolCallId(part.id)]
+            const overlay = findActivityOverlay(toolOverlays, part.id)
             const status = resolveToolStatus(part.status, overlay?.status)
             const summary = summarizeToolActivity(
               toActivityPart(part, status),
@@ -211,7 +211,7 @@ export const ToolActivityStack = memo(function ToolActivityStack({
 
       {awaiting.map((part) => {
         if (detailId === part.id) return null
-        const overlay = toolOverlays?.[normalizeToolCallId(part.id)]
+        const overlay = findActivityOverlay(toolOverlays, part.id)
         return (
           <ToolCard
             key={`approve-${part.id}`}
@@ -246,6 +246,16 @@ function ToolDetails({
   onApproveTool: (toolId: string) => void
   onRejectTool: (toolId: string) => void
 }) {
+  const resolvedDetails = mergeToolDetails(
+    part.details as ToolCardDetails | undefined,
+    overlay?.details as ToolCardDetails | undefined,
+  )
+  const resolvedResultImages = (
+    overlay?.resultImages && overlay.resultImages.length > 0
+      ? overlay.resultImages
+      : part.resultImages
+  ) as readonly ToolCardImage[] | undefined
+
   return (
     <ToolCard
       part={{
@@ -259,12 +269,48 @@ function ToolDetails({
       }}
       statusOverride={resolveToolStatus(part.status, overlay?.status)}
       partialOutput={overlay?.partialOutput}
-      details={overlay?.details as ToolCardDetails | undefined}
-      resultImages={overlay?.resultImages as readonly ToolCardImage[] | undefined}
+      details={resolvedDetails}
+      resultImages={resolvedResultImages}
       onApprove={onApproveTool}
       onReject={onRejectTool}
       className="mt-1"
     />
+  )
+}
+
+function mergeToolDetails(
+  canonical: ToolCardDetails | undefined,
+  live: ToolCardDetails | undefined,
+): ToolCardDetails | undefined {
+  if (!canonical && !live) return undefined
+  if (!live) return canonical
+  if (!canonical) return live
+  const liveNested = (live as { nestedTools?: unknown }).nestedTools
+  const canonicalNested = (canonical as { nestedTools?: unknown }).nestedTools
+  return {
+    ...canonical,
+    ...live,
+    ...(Array.isArray(liveNested) && liveNested.length > 0
+      ? { nestedTools: liveNested }
+      : Array.isArray(canonicalNested)
+        ? { nestedTools: canonicalNested }
+        : {}),
+  }
+}
+
+function findActivityOverlay(
+  toolOverlays: Readonly<Record<string, ToolLiveOverlay>> | undefined,
+  id?: string,
+): ToolLiveOverlay | undefined {
+  if (!toolOverlays || !id) return undefined
+  const normalized = normalizeToolCallId(id)
+  return (
+    toolOverlays[id] ??
+    toolOverlays[normalized] ??
+    toolOverlays[`call_${normalized}`] ??
+    Object.values(toolOverlays).find(
+      (overlay) => normalizeToolCallId(overlay?.toolCallId || '') === normalized,
+    )
   )
 }
 
@@ -277,7 +323,7 @@ function stackHeader(
   if (!latest) {
     return { kind: 'other', running: false, text: '' }
   }
-  const overlay = toolOverlays?.[normalizeToolCallId(latest.id)]
+  const overlay = findActivityOverlay(toolOverlays, latest.id)
   const status = resolveToolStatus(latest.status, overlay?.status)
   return summarizeToolActivity(toActivityPart(latest, status), t)
 }

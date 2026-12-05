@@ -348,4 +348,68 @@ describe('ToolActivityStack', () => {
     expect(screen.getByTestId('tool-activity-history')).toHaveTextContent('已写入记忆')
     expect(screen.queryByText(/memories_read|memories_add/)).not.toBeInTheDocument()
   })
+
+  it('preserves canonical part.resultImages in expanded ToolDetails and opens enlarged preview on click', () => {
+    render(
+      <ToolActivityStack
+        parts={[
+          {
+            ...readPart('t-img', '/workspace/preview.png', 'done'),
+            resultImages: [{ mimeType: 'image/png', data: 'aW1hZ2U=' }],
+          },
+        ]}
+        onApproveTool={() => undefined}
+        onRejectTool={() => undefined}
+      />,
+    )
+
+    fireEvent.click(screen.getByTestId('tool-activity-summary'))
+    const thumb = screen.getByTestId('tool-result-image')
+    expect(screen.getByRole('img', { name: 'preview.png' })).toHaveAttribute(
+      'src',
+      'data:image/png;base64,aW1hZ2U=',
+    )
+
+    fireEvent.click(thumb)
+    const preview = screen.getByTestId('tool-image-preview')
+    expect(preview.parentElement).toBe(document.body)
+    expect(preview.querySelector('img')).toHaveAttribute('src', 'data:image/png;base64,aW1hZ2U=')
+  })
+
+  it('merges live overlay details without dropping persisted nestedTools read images', () => {
+    render(
+      <ToolActivityStack
+        parts={[
+          {
+            ...namedToolPart('t-exec', 'exec', { source: 'await tools.read({ path: "shot.png" })' }, 'done'),
+            details: {
+              nestedTools: [
+                {
+                  id: 'nested-read',
+                  name: 'read',
+                  args: { path: '/workspace/shot.png' },
+                  resultImages: [{ mimeType: 'image/png', data: 'c2hvdA==' }],
+                },
+              ],
+            },
+          },
+        ]}
+        toolOverlays={{
+          't-exec': {
+            toolCallId: 't-exec',
+            status: 'done',
+            details: { cellId: 'cell-1' } as any,
+          },
+        }}
+        onApproveTool={() => undefined}
+        onRejectTool={() => undefined}
+      />,
+    )
+
+    fireEvent.click(screen.getByTestId('tool-activity-summary'))
+    const thumb = screen.getByTestId('tool-result-image')
+    expect(screen.getByRole('img', { name: 'shot.png' })).toHaveAttribute('src', 'data:image/png;base64,c2hvdA==')
+    fireEvent.click(thumb)
+    expect(screen.getByTestId('tool-image-preview')).toBeInTheDocument()
+  })
 })

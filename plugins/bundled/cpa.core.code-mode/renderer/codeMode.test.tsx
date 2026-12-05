@@ -55,4 +55,23 @@ describe('Code Mode settings and cards', () => {
         expect(screen.getByText('Terminated')).toBeInTheDocument()
         expect(screen.getByText(/cell-2 Terminate requested/)).toBeInTheDocument()
     })
+    it('opens enlarged image preview overlay when clicking exec result images', async () => {
+        await i18n.changeLanguage('en')
+        render(
+            <HostServicesProvider services={services()}>
+                <ExecToolCard
+                    value={{ type: 'tool_call', id: 'exec-img', name: 'exec', args: { source: 'image(img)' }, status: 'done' }}
+                    resultImages={[{ mimeType: 'image/png', data: 'aW1nMQ==' }, { mimeType: 'image/bmp', data: 'Qk0=' }]}
+                />
+            </HostServicesProvider>,
+        )
+        const triggers = screen.getAllByTestId('exec-result-image')
+        expect(triggers).toHaveLength(2)
+        fireEvent.click(triggers[0]!)
+        const preview = screen.getByTestId('tool-image-preview')
+        expect(preview.parentElement).toBe(document.body)
+        expect(preview.querySelector('img')).toHaveAttribute('src', 'data:image/png;base64,aW1nMQ==')
+        fireEvent.keyDown(window, { key: 'Escape' })
+        expect(screen.queryByTestId('tool-image-preview')).not.toBeInTheDocument()
+    })
 })

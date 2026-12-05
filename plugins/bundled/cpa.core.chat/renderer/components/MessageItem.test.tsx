@@ -568,12 +568,22 @@ describe('MessageItem user actions', () => {
     const closeButton = screen.getByRole('button', { name: 'Close preview' })
     expect(closeButton).toHaveFocus()
 
-    // Tab and Shift+Tab stay on the preview instead of reaching the UI behind it.
+    // Focus attempts outside the dialog and Tab/Shift+Tab stay trapped inside the preview.
     thumbnails[0].focus()
+    expect(closeButton).toHaveFocus()
     fireEvent.keyDown(window, { key: 'Tab' })
-    expect(closeButton).toHaveFocus()
+    expect(preview.contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).not.toBe(thumbnails[0])
     fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
-    expect(closeButton).toHaveFocus()
+    expect(preview.contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).not.toBe(thumbnails[0])
+
+    // Supports switching between prompt images and zooming inside the overlay.
+    expect(screen.getByTestId('image-preview-counter')).toHaveTextContent('2 / 2')
+    fireEvent.click(screen.getByTestId('image-preview-prev'))
+    expect(preview.querySelector('img')).toHaveAttribute('src', 'data:image/png;base64,aW1nMQ==')
+    fireEvent.click(screen.getByTestId('image-preview-zoom-in'))
+    expect(screen.getByTestId('image-preview-zoom-reset')).toHaveTextContent('125%')
 
     fireEvent.keyDown(window, { key: 'Escape' })
     expect(screen.queryByTestId('user-image-preview')).not.toBeInTheDocument()
@@ -635,6 +645,29 @@ describe('MessageItem user actions', () => {
     expect(screen.getByTestId('user-image-preview')).toBeInTheDocument()
     unmount()
     expect(document.querySelector('[data-testid="user-image-preview"]')).toBeNull()
+  })
+
+  it('opens on the clicked occurrence when duplicate user images share the same src', () => {
+    const duplicateImages: DisplayChatMessage = {
+      ...message,
+      images: [
+        { data: 'aW1nMQ==', mimeType: 'image/png' },
+        { data: 'aW1nMQ==', mimeType: 'image/png' },
+      ],
+    }
+
+    render(
+      <MessageItem
+        message={duplicateImages}
+        onApproveTool={() => undefined}
+        onRejectTool={() => undefined}
+      />,
+    )
+
+    const thumbs = screen.getAllByTestId('user-message-image')
+    expect(thumbs).toHaveLength(2)
+    fireEvent.click(thumbs[1]!)
+    expect(screen.getByTestId('image-preview-counter')).toHaveTextContent('2 / 2')
   })
 })
 

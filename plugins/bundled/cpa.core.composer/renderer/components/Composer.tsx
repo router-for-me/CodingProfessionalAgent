@@ -23,6 +23,7 @@ import {
     FileText,
     Folder,
     getSkillQuery,
+    ImagePreviewOverlay,
     insertSkillInParts,
     normalizeSkillDraft,
     readSkillDraftParts,
@@ -406,11 +407,17 @@ const BaseComposer = memo(function BaseComposer({
         },
         [hostServices],
     )
-    const attachments: ComposerAttachment[] = useHostDraftAttachments
+    const rawAttachments: ComposerAttachment[] = useHostDraftAttachments
         ? ([...(uiState?.composerDraftAttachments?.[composerDraftKey] ??
               hostServices?.ui?.getComposerDraftAttachments?.(composerDraftKey) ??
               [])] as ComposerAttachment[])
         : (localAttachmentsByKey[composerDraftKey] ?? [])
+    // Derive UI, validation, and send payloads from one validated attachment list so unsafe MIME images cannot leak.
+    const attachments: ComposerAttachment[] = rawAttachments.filter(
+        (attachment) =>
+            attachment.kind !== 'image' ||
+            Boolean(toSafeComposerImageSrc(attachment.mimeType, attachment.data)),
+    )
     const setAttachmentsForKey = useCallback(
         (
             targetKey: string,
@@ -454,13 +461,15 @@ const BaseComposer = memo(function BaseComposer({
                         width: number
                         height: number
                         mimeType: string
-                    } => a.kind === 'image' && Boolean(a.data),
+                    } =>
+                        a.kind === 'image' &&
+                        Boolean(toSafeComposerImageSrc(a.mimeType, a.data)),
                 )
                 .map((a) => ({
                     id: a.id,
                     name: a.name,
-                    mimeType: a.mimeType || 'image/jpeg',
-                    data: a.data || '',
+                    mimeType: a.mimeType,
+                    data: a.data,
                     width: a.width || 0,
                     height: a.height || 0,
                     kind: 'image',
@@ -469,6 +478,34 @@ const BaseComposer = memo(function BaseComposer({
         [attachments],
     )
     const [imageError, setImageError] = useState<string | null>(null)
+    const [previewAttachmentId, setPreviewAttachmentId] = useState<string | null>(null)
+    const composerPreviewImages = useMemo(
+        () =>
+            images.flatMap((image) => {
+                const safeSrc = toSafeComposerImageSrc(image.mimeType, image.data)
+                if (!safeSrc) return []
+                return [
+                    {
+                        id: image.id,
+                        src: safeSrc,
+                        alt: image.name,
+                        caption: image.name,
+                    },
+                ]
+            }),
+        [images],
+    )
+    const previewImageIndex = previewAttachmentId
+        ? composerPreviewImages.findIndex((item) => item.id === previewAttachmentId)
+        : -1
+    useEffect(() => {
+        setPreviewAttachmentId(null)
+    }, [composerDraftKey])
+    useEffect(() => {
+        if (previewAttachmentId !== null && previewImageIndex === -1) {
+            setPreviewAttachmentId(null)
+        }
+    }, [previewAttachmentId, previewImageIndex])
     const [sending, setSending] = useState(false)
     const [processingCount, setProcessingCount] = useState(0)
     const [slashActiveIndex, setSlashActiveIndex] = useState(0)
@@ -706,10 +743,13 @@ const BaseComposer = memo(function BaseComposer({
         const pending = uiState?.composerRestoredAttachments?.[composerDraftKey] as readonly ComposerImage[] | undefined
         if (!pending?.length || attachments.length > 0) return
         const restored = hostServices?.ui?.consumeComposerRestoredAttachments?.(composerDraftKey)
-        if (!restored?.length) return
+        const validRestored = restored?.filter((img) =>
+            Boolean(toSafeComposerImageSrc(img.mimeType, img.data)),
+        )
+        if (!validRestored?.length) return
         setAttachmentsForKey(
             composerDraftKey,
-            restored.map((img) => ({
+            validRestored.map((img) => ({
                 id: img.id,
                 name: img.name || 'image.png',
                 kind: 'image' as const,
@@ -1948,6 +1988,11 @@ const BaseComposer = memo(function BaseComposer({
                                     attachment.kind === 'image' &&
                                     attachment.data
                                 ) {
+                                    const safeImageSrc = toSafeComposerImageSrc(
+                                        attachment.mimeType,
+                                        attachment.data,
+                                    )
+                                    if (!safeImageSrc) return null
                                     return (
                                         <div
                                             key={attachment.id}
@@ -1959,18 +2004,28 @@ const BaseComposer = memo(function BaseComposer({
                                             )}
                                             title={attachment.name}
                                         >
-                                            <img
-                                                src={`data:${attachment.mimeType};base64,${attachment.data}`}
-                                                alt={attachment.name}
-                                                className="h-full w-full object-cover object-center select-none"
-                                            />
+                                            <button
+                                                type="button"
+                                                data-testid="composer-image-attachment"
+                                                title={t('message.previewImage', { defaultValue: 'View image' })}
+                                                aria-label={t('message.previewImage', { defaultValue: 'View image' })}
+                                                onClick={() => setPreviewAttachmentId(attachment.id)}
+                                                className="block h-full w-full cursor-zoom-in transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-blue)]/40"
+                                            >
+                                                <img
+                                                    src={safeImageSrc}
+                                                    alt={attachment.name}
+                                                    draggable={false}
+                                                    className="h-full w-full object-cover object-center select-none"
+                                                />
+                                            </button>
                                             <span className="truncate sr-only">
                                                 {attachment.name}
                                             </span>
                                             {imagesBlocked ? (
                                                 <span
                                                     data-testid="image-unsupported"
-                                                    className="absolute inset-x-0 bottom-0 bg-[var(--accent-orange)]/90 px-1 py-0.5 text-center text-[9px] font-medium text-white backdrop-blur-xs"
+                                                    className="pointer-events-none absolute inset-x-0 bottom-0 bg-[var(--accent-orange)]/90 px-1 py-0.5 text-center text-[9px] font-medium text-white backdrop-blur-xs"
                                                     title={t(
                                                         'composer.imageUnsupportedModel',
                                                         { defaultValue: 'Current model does not support images' },
@@ -1984,7 +2039,7 @@ const BaseComposer = memo(function BaseComposer({
                                             ) : null}
                                             <button
                                                 type="button"
-                                                className="absolute top-1 right-1 flex size-4.5 items-center justify-center rounded-full bg-[var(--bg-card)] text-[var(--text-primary)] shadow-sm transition-transform hover:scale-110 active:scale-95 disabled:pointer-events-none cursor-pointer"
+                                                className="absolute top-1 right-1 z-10 flex size-4.5 items-center justify-center rounded-full bg-[var(--bg-card)] text-[var(--text-primary)] shadow-sm transition-transform hover:scale-110 active:scale-95 disabled:pointer-events-none cursor-pointer"
                                                 aria-label={t(
                                                     'composer.removeAttachment',
                                                     {
@@ -1992,11 +2047,15 @@ const BaseComposer = memo(function BaseComposer({
                                                         defaultValue: `Remove ${attachment.name}`,
                                                     },
                                                 )}
-                                                onClick={() =>
+                                                onClick={(event) => {
+                                                    event.stopPropagation()
+                                                    if (previewAttachmentId === attachment.id) {
+                                                        setPreviewAttachmentId(null)
+                                                    }
                                                     removeAttachment(
                                                         attachment.id,
                                                     )
-                                                }
+                                                }}
                                                 disabled={sending}
                                             >
                                                 <X className="size-3 stroke-[2.5]" />
@@ -2347,12 +2406,41 @@ const BaseComposer = memo(function BaseComposer({
                     </div>
                 </div>
             </div>
+            {previewImageIndex >= 0 ? (
+                <ImagePreviewOverlay
+                    images={composerPreviewImages}
+                    initialIndex={previewImageIndex}
+                    onIndexChange={(nextIndex) =>
+                        setPreviewAttachmentId(composerPreviewImages[nextIndex]?.id ?? null)
+                    }
+                    onClose={() => setPreviewAttachmentId(null)}
+                    testId="composer-image-preview"
+                />
+            ) : null}
         </div>
     )
 })
 
 export const Composer = createExtensibleComponent('Composer', BaseComposer)
 export { BaseComposer }
+
+const SAFE_COMPOSER_IMAGE_MIME = /^image\/(png|jpe?g|gif|webp|bmp|avif)$/i
+
+function toSafeComposerImageSrc(
+    mimeType: string | undefined,
+    data: string | undefined,
+): string | null {
+    if (
+        typeof data !== 'string' ||
+        data.length === 0 ||
+        data.startsWith('data:') ||
+        typeof mimeType !== 'string' ||
+        !SAFE_COMPOSER_IMAGE_MIME.test(mimeType)
+    ) {
+        return null
+    }
+    return `data:${mimeType};base64,${data}`
+}
 
 function isPositiveInt(value: unknown): value is number {
     return typeof value === 'number' && Number.isFinite(value) && value > 0

@@ -1590,10 +1590,130 @@ describe('Composer attachments', () => {
         const img = screen.getByRole('img', { name: 'test.jpg' })
         expect(img).toHaveClass('object-cover')
 
+        const thumbBtn = screen.getByTestId('composer-image-attachment')
+        await user.click(thumbBtn)
+        const preview = screen.getByTestId('composer-image-preview')
+        expect(preview.parentElement).toBe(document.body)
+        expect(preview.querySelector('img')).toHaveAttribute('alt', 'test.jpg')
+        fireEvent.keyDown(window, { key: 'Escape' })
+        expect(screen.queryByTestId('composer-image-preview')).not.toBeInTheDocument()
+
         const removeBtn = screen.getByRole('button', { name: /Remove test.jpg/i })
         await user.click(removeBtn)
 
         expect(screen.queryByRole('img', { name: 'test.jpg' })).not.toBeInTheDocument()
+    })
+
+    it('does not reopen composer image preview after switching sessions and rejects non-image MIME recovered attachments', async () => {
+        const user = userEvent.setup()
+        const restored = [
+            { id: 'safe-1', name: 'safe.png', mimeType: 'image/png', data: 'YWJj', width: 10, height: 20 },
+            { id: 'bad-1', name: 'bad.html', mimeType: 'text/html', data: 'PHNjcmlwdD4=', width: 10, height: 20 },
+        ]
+        const pending: Record<string, any[]> = { 'session:session-a': restored }
+        mockServices.ui.consumeComposerRestoredAttachments = vi.fn((key: string) => {
+            const value = pending[key] ?? []
+            delete pending[key]
+            return value
+        })
+        cachedUiSnapshot = { ...cachedUiSnapshot, composerRestoredAttachments: pending }
+
+        const onSend = vi.fn()
+        const { rerender } = render(<Composer onSend={onSend} sessionId="session-a" />)
+
+        await waitFor(() => {
+            expect(screen.getAllByTestId('composer-image-attachment')).toHaveLength(1)
+        })
+        expect(screen.queryByAltText('bad.html')).not.toBeInTheDocument()
+
+        await user.click(screen.getByTestId('composer-image-attachment'))
+        expect(screen.getByTestId('composer-image-preview')).toBeInTheDocument()
+
+        // Switch to session-b and back to session-a: old preview must remain closed.
+        rerender(<Composer onSend={onSend} sessionId="session-b" />)
+        expect(screen.queryByTestId('composer-image-preview')).not.toBeInTheDocument()
+
+        rerender(<Composer onSend={onSend} sessionId="session-a" />)
+        expect(screen.queryByTestId('composer-image-preview')).not.toBeInTheDocument()
+
+        // Sending must only include the valid restored image, never the rejected text/html entry.
+        await user.click(screen.getByRole('button', { name: 'Send' }))
+        expect(onSend).toHaveBeenCalledTimes(1)
+        expect(onSend.mock.calls[0]?.[0].images).toEqual([
+            expect.objectContaining({ id: 'safe-1', name: 'safe.png', mimeType: 'image/png' }),
+        ])
+    })
+
+    it('drops invalid-only restored attachments without blocking non-vision models and syncs gallery navigation on removal', async () => {
+        const user = userEvent.setup()
+        const onSend = vi.fn()
+        const pending: Record<string, any[]> = {
+            'session:session-bad': [
+                { id: 'bad-only', name: 'bad.html', mimeType: 'text/html', data: 'PHNjcmlwdD4=', width: 10, height: 20 },
+            ],
+            'session:session-nav': [
+                { id: 'img-a', name: 'a.png', mimeType: 'image/png', data: 'QQ==', width: 10, height: 10 },
+                { id: 'img-b', name: 'b.png', mimeType: 'image/png', data: 'Qg==', width: 10, height: 10 },
+            ],
+        }
+        mockServices.ui.consumeComposerRestoredAttachments = vi.fn((key: string) => {
+            const value = pending[key] ?? []
+            delete pending[key]
+            return value
+        })
+        cachedUiSnapshot = { ...cachedUiSnapshot, composerRestoredAttachments: pending }
+
+        // Even on a text-only model, a rejected text/html restored entry must not block sending text.
+        settingsState = { ...settingsState, modelId: textModel.id }
+        notifySettings()
+
+        const { rerender } = render(
+            <Composer onSend={onSend} sessionId="session-bad" supportsImages={false} />,
+        )
+        const input = screen.getByTestId('composer-input')
+        await user.type(input, 'hello')
+        expect(screen.queryByTestId('image-unsupported')).not.toBeInTheDocument()
+        await user.click(screen.getByRole('button', { name: 'Send' }))
+        expect(onSend).toHaveBeenCalledTimes(1)
+        expect(onSend.mock.calls[0]?.[0].images).toEqual([])
+
+        // Navigate from A -> B in gallery, then remove A: preview must stay open on B.
+        cachedUiSnapshot = { ...cachedUiSnapshot, composerRestoredAttachments: pending }
+        rerender(<Composer onSend={onSend} sessionId="session-nav" supportsImages={true} />)
+        await waitFor(() => {
+            expect(screen.getAllByTestId('composer-image-attachment')).toHaveLength(2)
+        })
+        await user.click(screen.getAllByTestId('composer-image-attachment')[0]!)
+        expect(screen.getByTestId('image-preview-counter')).toHaveTextContent('1 / 2')
+        await user.click(screen.getByTestId('image-preview-next'))
+        expect(screen.getByTestId('image-preview-counter')).toHaveTextContent('2 / 2')
+        expect(screen.getByTestId('composer-image-preview').querySelector('img')).toHaveAttribute('alt', 'b.png')
+
+        fireEvent.click(screen.getByRole('button', { name: /Remove a.png/i }))
+        expect(screen.getByTestId('composer-image-preview')).toBeInTheDocument()
+        expect(screen.getByTestId('composer-image-preview').querySelector('img')).toHaveAttribute('alt', 'b.png')
+
+        // Direct draft attachments containing a non-image MIME image entry must also be excluded from both payload.images and payload.attachments, while preserving valid non-image files.
+        fireEvent.keyDown(window, { key: 'Escape' })
+        const draftAttachmentsByKey: Record<string, any[]> = {
+            'session:session-draft-bad': [
+                { id: 'bad-draft', name: 'bad.html', kind: 'image', mimeType: 'text/html', data: 'PHNjcmlwdD4=', width: 10, height: 10 },
+                { id: 'doc-1', name: 'notes.txt', kind: 'file', path: '/tmp/notes.txt' },
+            ],
+        }
+        mockServices.ui.setComposerDraftAttachments = vi.fn()
+        mockServices.ui.getComposerDraftAttachments = vi.fn((key: string) => draftAttachmentsByKey[key] ?? [])
+        cachedUiSnapshot = {
+            ...cachedUiSnapshot,
+            composerDraftAttachments: draftAttachmentsByKey,
+        }
+        rerender(<Composer onSend={onSend} sessionId="session-draft-bad" supportsImages={false} />)
+        await user.click(screen.getByRole('button', { name: 'Send' }))
+        expect(onSend).toHaveBeenCalledTimes(2)
+        expect(onSend.mock.calls[1]?.[0].images).toEqual([])
+        expect(onSend.mock.calls[1]?.[0].attachments).toEqual([
+            expect.objectContaining({ id: 'doc-1', name: 'notes.txt', kind: 'file' }),
+        ])
     })
 
     it('rejects pseudo-extension non-image bytes via magic detection', async () => {

@@ -1,12 +1,12 @@
-import { memo, useMemo, useState } from 'react'
-import { Terminal, cn, useTranslation } from '@cpa/plugin-ui'
+import { memo, useEffect, useMemo, useState } from 'react'
+import { ImagePreviewOverlay, Terminal, cn, useTranslation, type PreviewImageItem } from '@cpa/plugin-ui'
 import type {
   ToolCardDetails,
   ToolCardImage,
   ToolCardPart,
   ToolCardStatus,
 } from '../types.js'
-import { toolDisplayName } from '../utils/toolActivity.js'
+import { fileNameFromArgs, toolDisplayName } from '../utils/toolActivity.js'
 
 export type { ToolCardDetails, ToolCardImage, ToolCardPart, ToolCardStatus }
 
@@ -87,18 +87,44 @@ export const ToolCard = memo(function ToolCard(props: ToolCardProps) {
   const awaiting = status === 'awaiting_approval'
   const [argsExpanded, setArgsExpanded] = useState(false)
   const [resultExpanded, setResultExpanded] = useState(false)
+  const [previewImageId, setPreviewImageId] = useState<string | null>(null)
 
   const argsText = useMemo(() => safeJson(part.args), [part.args])
   const resultText = part.result ?? ''
   const diffText = details?.diff ?? details?.patch ?? ''
-  // Only render image/* mime types as data URLs; never invent previews for others.
-  const visibleResultImages = useMemo(
-    () =>
-      (resultImages ?? []).filter((image) =>
-        isRenderImageMime(image.mimeType),
-      ),
-    [resultImages],
+  const fallbackFileName = useMemo(
+    () => (part.args && typeof part.args === 'object' ? fileNameFromArgs(part.args) : undefined),
+    [part.args],
   )
+  // Only render safe image/* mime types as data URLs; never invent previews for others.
+  const visibleResultImages = useMemo(
+    () => collectRenderableImages(resultImages, details),
+    [resultImages, details],
+  )
+  const previewItems = useMemo<PreviewImageItem[]>(() => {
+    const seen = new Map<string, number>()
+    return visibleResultImages.map((image) => {
+      const label = image.alt ?? fallbackFileName ?? part.name ?? ''
+      const src = toDataUrl(image.mimeType, image.data)
+      const baseKey = `${src}|${label}`
+      const count = seen.get(baseKey) ?? 0
+      seen.set(baseKey, count + 1)
+      return {
+        id: `${baseKey}#${count}`,
+        src,
+        alt: label,
+        caption: label || undefined,
+      }
+    })
+  }, [visibleResultImages, fallbackFileName, part.name])
+  const previewIndex = previewImageId
+    ? previewItems.findIndex((item) => item.id === previewImageId)
+    : -1
+  useEffect(() => {
+    if (previewImageId !== null && previewIndex === -1) {
+      setPreviewImageId(null)
+    }
+  }, [previewImageId, previewIndex])
   const needsArgsCollapse = argsText.length > collapseThreshold
   const needsResultCollapse = resultText.length > collapseThreshold
 
@@ -187,17 +213,41 @@ export const ToolCard = memo(function ToolCard(props: ToolCardProps) {
         </pre>
       ) : null}
 
-      {visibleResultImages.length > 0 ? (
+      {previewItems.length > 0 ? (
         <div className="mt-2 flex flex-wrap gap-2" data-testid="tool-result-images">
-          {visibleResultImages.map((image, index) => (
-            <img
+          {previewItems.map((item, index) => (
+            <button
               key={`${part.id}-img-${index}`}
-              src={toDataUrl(image.mimeType, image.data)}
-              alt={image.alt ?? part.name}
-              className="max-h-40 max-w-full rounded-md border border-[var(--border-subtle)] object-contain"
-            />
+              type="button"
+              title={t('message.previewImage', { defaultValue: 'View image' })}
+              aria-label={t('message.previewImage', { defaultValue: 'View image' })}
+              onClick={() => setPreviewImageId(item.id ?? null)}
+              data-testid="tool-result-image"
+              className={cn(
+                'block max-w-full shrink-0 cursor-zoom-in overflow-hidden rounded-md',
+                'border border-[var(--border-subtle)] bg-[var(--bg-elevated)]',
+                'transition-opacity hover:opacity-90',
+                'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-blue)]/40',
+              )}
+            >
+              <img
+                src={item.src}
+                alt={item.alt}
+                draggable={false}
+                className="block max-h-40 max-w-full object-contain select-none"
+              />
+            </button>
           ))}
         </div>
+      ) : null}
+      {previewIndex >= 0 ? (
+        <ImagePreviewOverlay
+          images={previewItems}
+          initialIndex={previewIndex}
+          onIndexChange={(nextIndex) => setPreviewImageId(previewItems[nextIndex]?.id ?? null)}
+          onClose={() => setPreviewImageId(null)}
+          testId="tool-image-preview"
+        />
       ) : null}
 
       {resultText ? (
@@ -306,8 +356,57 @@ export function safeJson(value: unknown): string {
   }
 }
 
-function isRenderImageMime(mimeType: string): boolean {
-  return /^image\/(png|jpeg|webp|gif|svg\+xml)$/i.test(mimeType)
+const SAFE_TOOL_IMAGE_MIME = /^image\/(png|jpe?g|webp|gif|bmp|avif|svg\+xml)$/i
+const SAFE_TOOL_IMAGE_DATA_URL = /^data:image\/(png|jpe?g|webp|gif|bmp|avif|svg\+xml);base64,/i
+
+function collectRenderableImages(
+  directImages: readonly ToolCardImage[] | undefined,
+  details: ToolCardDetails | undefined,
+): ToolCardImage[] {
+  const collected: ToolCardImage[] = []
+  const directCounts = new Map<string, number>()
+  for (const image of directImages ?? []) {
+    if (!isRenderableImage(image)) continue
+    const key = toDataUrl(image!.mimeType, image!.data)
+    directCounts.set(key, (directCounts.get(key) ?? 0) + 1)
+    collected.push(image!)
+  }
+  const nestedTools = (details as { nestedTools?: unknown } | undefined)?.nestedTools
+  if (Array.isArray(nestedTools)) {
+    for (const nested of nestedTools) {
+      if (!nested || typeof nested !== 'object') continue
+      const record = nested as {
+        name?: unknown
+        args?: Record<string, unknown>
+        resultImages?: readonly ToolCardImage[]
+      }
+      if (!Array.isArray(record.resultImages)) continue
+      const nestedAlt =
+        (record.args && typeof record.args === 'object' ? fileNameFromArgs(record.args) : undefined) ??
+        (typeof record.name === 'string' ? record.name : undefined)
+      for (const image of record.resultImages) {
+        if (!isRenderableImage(image)) continue
+        const key = toDataUrl(image!.mimeType, image!.data)
+        const alreadyDirect = directCounts.get(key) ?? 0
+        if (alreadyDirect > 0) {
+          directCounts.set(key, alreadyDirect - 1)
+          continue
+        }
+        collected.push(
+          !image!.alt && nestedAlt ? { ...image!, alt: nestedAlt } : image!,
+        )
+      }
+    }
+  }
+  return collected
+}
+
+function isRenderableImage(image: ToolCardImage | undefined): boolean {
+  if (!image || typeof image.data !== 'string' || image.data.length === 0) return false
+  if (image.data.startsWith('data:')) {
+    return SAFE_TOOL_IMAGE_DATA_URL.test(image.data)
+  }
+  return typeof image.mimeType === 'string' && SAFE_TOOL_IMAGE_MIME.test(image.mimeType)
 }
 
 function toDataUrl(mimeType: string, data: string): string {
