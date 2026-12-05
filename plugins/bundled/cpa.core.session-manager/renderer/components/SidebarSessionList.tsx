@@ -374,37 +374,47 @@ function ProjectGroup({
     const [menuPosition, setMenuPosition] = useState({ left: 0, top: 0 })
     const [visibleCount, setVisibleCount] = useState(SESSIONS_PER_PAGE)
     const hasSessions = sessions.length > 0
+    const isUncategorized = !project && groupKey === UNCATEGORIZED_KEY
+    const hasContextMenu = Boolean(project) || isUncategorized
     const projectPaths = project ? getProjectPaths(project) : []
     const primaryPath = projectPaths[0]
 
-    // All active (non-archived) sessions belonging to this project, including pinned ones.
+    // All active (non-archived) sessions belonging to this group, including pinned ones.
     const allSessions = useSessions()
-    const projectSessions = useMemo(
+    const groupSessions = useMemo(
         () =>
             project
                 ? allSessions.filter(
                       (session: SessionItem) =>
                           session.projectId === project.id && session.archivedAt === undefined,
                   )
-                : [],
-        [allSessions, project],
+                : isUncategorized
+                  ? allSessions.filter(
+                        (session: SessionItem) =>
+                            !session.projectId && session.archivedAt === undefined,
+                    )
+                  : [],
+        [allSessions, project, isUncategorized],
     )
 
     const handleArchiveAllCompleted = async () => {
         closeMenu()
         if (!sessionService?.update) return
+        const emptyToastKey = project
+            ? 'project.archiveAllCompleted.none'
+            : 'project.archiveAllCompleted.noneUncategorized'
         // Capture the currently viewed session before archiving starts. The
         // session store reassigns the current ID as soon as an archived session
         // was the active one, so reading it afterwards would be meaningless.
         const viewedSessionId = sessionService.getCurrentSessionId?.() ?? null
         // Evaluate run state at click time so sessions that started or finished
         // running after the menu opened are classified correctly.
-        const targets = projectSessions.filter((session: SessionItem) => {
+        const targets = groupSessions.filter((session: SessionItem) => {
             const runState = sessionService.getActiveRun?.(session.id)
             return !(runState && runState.status !== 'idle')
         })
         if (targets.length === 0) {
-            uiService?.pushToast(t('project.archiveAllCompleted.none'), 'info')
+            uiService?.pushToast(t(emptyToastKey), 'info')
             return
         }
         const archivedAt = Date.now()
@@ -415,7 +425,7 @@ function ProjectGroup({
             .filter((_: SessionItem, index: number) => results[index]?.status === 'fulfilled')
             .map((session: SessionItem) => session.id)
         if (succeededIds.length === 0) {
-            uiService?.pushToast(t('project.archiveAllCompleted.none'), 'info')
+            uiService?.pushToast(t(emptyToastKey), 'info')
             return
         }
         uiService?.pushToast(
@@ -468,11 +478,11 @@ function ProjectGroup({
     const closeMenu = () => setMenuOpen(false)
 
     const openMenuAt = (left: number, top: number) => {
-        if (!project) return
+        if (!hasContextMenu) return
 
         const margin = 8
         const menuWidth = 192
-        const menuHeight = 176
+        const menuHeight = project ? 176 : 44
         setMenuPosition({
             left: Math.min(
                 Math.max(margin, left),
@@ -487,7 +497,7 @@ function ProjectGroup({
     }
 
     const handleContextMenu = (event: ReactMouseEvent<HTMLButtonElement>) => {
-        if (!project) return
+        if (!hasContextMenu) return
         event.preventDefault()
         event.stopPropagation()
         openMenuAt(event.clientX, event.clientY)
@@ -538,8 +548,8 @@ function ProjectGroup({
                     type="button"
                     className="flex w-full items-center gap-2 rounded-md py-1.5 pl-2 pr-9 text-left text-[13px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)]"
                     aria-expanded={!collapsed}
-                    aria-haspopup={project ? 'menu' : undefined}
-                    aria-controls={menuOpen && project ? menuId : undefined}
+                    aria-haspopup={hasContextMenu ? 'menu' : undefined}
+                    aria-controls={menuOpen && hasContextMenu ? menuId : undefined}
                     onClick={() => {
                         closeMenu()
                         onToggle()
@@ -547,8 +557,9 @@ function ProjectGroup({
                     onContextMenu={handleContextMenu}
                     onKeyDown={(event) => {
                         if (
-                            event.key === 'ContextMenu' ||
-                            (event.shiftKey && event.key === 'F10')
+                            hasContextMenu &&
+                            (event.key === 'ContextMenu' ||
+                                (event.shiftKey && event.key === 'F10'))
                         ) {
                             event.preventDefault()
                             const rect = event.currentTarget.getBoundingClientRect()
@@ -612,56 +623,62 @@ function ProjectGroup({
                 )
             ) : null}
 
-            {menuOpen && workspaceVisible && project && typeof document !== 'undefined'
+            {menuOpen && workspaceVisible && hasContextMenu && typeof document !== 'undefined'
                 ? createPortal(
                     <div
                         ref={menuRef}
                         id={menuId}
                         role="menu"
-                        aria-label={project.name}
-                        className="fixed z-50 w-48 overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1 shadow-2xl"
+                        aria-label={project?.name ?? name}
+                        className="fixed z-[70] w-48 overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1 shadow-2xl"
                         style={menuPosition}
                     >
-                        <ProjectMenuItem
-                            icon={project.pinned ? PinOff : Pin}
-                            label={
-                                project.pinned ? t('project.unpin') : t('project.pin')
-                            }
-                            onClick={() => {
-                                closeMenu()
-                                onTogglePin?.()
-                            }}
-                        />
+                        {project ? (
+                            <ProjectMenuItem
+                                icon={project.pinned ? PinOff : Pin}
+                                label={
+                                    project.pinned ? t('project.unpin') : t('project.pin')
+                                }
+                                onClick={() => {
+                                    closeMenu()
+                                    onTogglePin?.()
+                                }}
+                            />
+                        ) : null}
                         <ProjectMenuItem
                             icon={Archive}
                             label={t('project.archiveAllCompleted')}
-                            disabled={projectSessions.length === 0}
+                            disabled={groupSessions.length === 0}
                             onClick={() => {
                                 void handleArchiveAllCompleted()
                             }}
                         />
-                        <ProjectMenuItem
-                            icon={FolderSearch}
-                            label={t('project.showInFinder')}
-                            disabled={!primaryPath}
-                            onClick={handleReveal}
-                        />
-                        <ProjectMenuItem
-                            icon={Settings}
-                            label={t('project.edit')}
-                            onClick={() => {
-                                closeMenu()
-                                onEdit?.()
-                            }}
-                        />
-                        <ProjectMenuItem
-                            icon={X}
-                            label={t('project.remove')}
-                            onClick={() => {
-                                closeMenu()
-                                onRemove?.()
-                            }}
-                        />
+                        {project ? (
+                            <>
+                                <ProjectMenuItem
+                                    icon={FolderSearch}
+                                    label={t('project.showInFinder')}
+                                    disabled={!primaryPath}
+                                    onClick={handleReveal}
+                                />
+                                <ProjectMenuItem
+                                    icon={Settings}
+                                    label={t('project.edit')}
+                                    onClick={() => {
+                                        closeMenu()
+                                        onEdit?.()
+                                    }}
+                                />
+                                <ProjectMenuItem
+                                    icon={X}
+                                    label={t('project.remove')}
+                                    onClick={() => {
+                                        closeMenu()
+                                        onRemove?.()
+                                    }}
+                                />
+                            </>
+                        ) : null}
                     </div>,
                     document.body,
                 )

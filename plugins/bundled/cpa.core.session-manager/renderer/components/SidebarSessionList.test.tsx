@@ -1,5 +1,5 @@
 import i18n from '@/i18n'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useMessageStore } from '@/stores/messageStore'
 import { useProjectStore } from '@/stores/projectStore'
@@ -849,6 +849,286 @@ describe('SidebarSessionList sorting by first prompt time', () => {
             expect(state.sessions.find((s) => s.id === 'sess-busy')?.archivedAt).toBeUndefined()
 
             useSessionRunStore.setState({ activeRuns: {} })
+        })
+    })
+
+    describe('archive all completed uncategorized chats', () => {
+        const openUncategorizedMenu = () => {
+            const uncategorizedToggleBtn = screen.getByRole('button', { name: 'Uncategorized' })
+            fireEvent.contextMenu(uncategorizedToggleBtn)
+        }
+
+        it('opens a context menu on the Uncategorized group with only the batch archive action', async () => {
+            useSessionStore.setState({
+                sessions: [
+                    {
+                        id: 'sess-uncat-menu',
+                        title: 'Uncategorized Chat',
+                        pinned: false,
+                        createdAt: 1000,
+                        updatedAt: 1000,
+                    },
+                ],
+                currentSessionId: null,
+            })
+            useUiStore.setState({ collapsedGroups: {} })
+
+            render(<SidebarSessionList />)
+            const uncategorizedBtn = screen.getByRole('button', { name: 'Uncategorized' })
+            expect(uncategorizedBtn).toHaveAttribute('aria-haspopup', 'menu')
+
+            fireEvent.contextMenu(uncategorizedBtn)
+            const menu = await screen.findByRole('menu', { name: 'Uncategorized' })
+            expect(
+                within(menu).getByRole('menuitem', { name: 'Archive all completed chats' }),
+            ).toBeInTheDocument()
+            expect(within(menu).queryByRole('menuitem', { name: 'Pin project' })).toBeNull()
+            expect(within(menu).queryByRole('menuitem', { name: 'Show in Finder' })).toBeNull()
+            expect(within(menu).queryByRole('menuitem', { name: 'Edit project' })).toBeNull()
+            expect(within(menu).queryByRole('menuitem', { name: 'Remove project' })).toBeNull()
+
+            // Close and reopen via keyboard Shift+F10.
+            fireEvent.keyDown(document, { key: 'Escape' })
+            expect(screen.queryByRole('menu', { name: 'Uncategorized' })).toBeNull()
+
+            fireEvent.keyDown(uncategorizedBtn, { key: 'F10', shiftKey: true })
+            expect(await screen.findByRole('menu', { name: 'Uncategorized' })).toBeInTheDocument()
+        })
+
+        it('archives non-running uncategorized sessions including pinned ones without affecting running or project sessions', async () => {
+            useProjectStore.setState({
+                projects: [
+                    {
+                        id: 'proj-keep',
+                        name: 'Keep Project',
+                        pinned: false,
+                        createdAt: 1000,
+                        updatedAt: 1000,
+                    },
+                ],
+            })
+            useSessionStore.setState({
+                sessions: [
+                    {
+                        id: 'sess-uncat-plain',
+                        title: 'Uncategorized Plain',
+                        pinned: false,
+                        createdAt: 1000,
+                        updatedAt: 1000,
+                    },
+                    {
+                        id: 'sess-uncat-pinned',
+                        title: 'Uncategorized Pinned',
+                        pinned: true,
+                        createdAt: 1100,
+                        updatedAt: 1100,
+                    },
+                    {
+                        id: 'sess-uncat-running',
+                        title: 'Uncategorized Running',
+                        pinned: false,
+                        createdAt: 1200,
+                        updatedAt: 1200,
+                    },
+                    {
+                        id: 'sess-project-untouched',
+                        projectId: 'proj-keep',
+                        title: 'Project Session',
+                        pinned: false,
+                        createdAt: 1300,
+                        updatedAt: 1300,
+                    },
+                ],
+                currentSessionId: null,
+            })
+            useUiStore.setState({ collapsedGroups: {} })
+            useSessionRunStore.setState({
+                activeRuns: {
+                    'sess-uncat-running': {
+                        sessionId: 'sess-uncat-running',
+                        runId: 'run-uncat-1',
+                        clientId: 'c1',
+                        status: 'running',
+                        updatedAt: Date.now(),
+                    },
+                },
+            })
+
+            const pushToastSpy = vi.spyOn(getHostServices().ui, 'pushToast')
+            try {
+                render(<SidebarSessionList />)
+                openUncategorizedMenu()
+
+                const archiveItem = await screen.findByRole('menuitem', {
+                    name: 'Archive all completed chats',
+                })
+                fireEvent.click(archiveItem)
+
+                await vi.waitFor(() => {
+                    const state = useSessionStore.getState()
+                    expect(state.sessions.find((s) => s.id === 'sess-uncat-plain')?.archivedAt).toBeDefined()
+                    expect(state.sessions.find((s) => s.id === 'sess-uncat-pinned')?.archivedAt).toBeDefined()
+                    expect(state.sessions.find((s) => s.id === 'sess-uncat-running')?.archivedAt).toBeUndefined()
+                    expect(state.sessions.find((s) => s.id === 'sess-project-untouched')?.archivedAt).toBeUndefined()
+                    expect(pushToastSpy).toHaveBeenCalledWith('Archived 2 chat(s)', 'success')
+                })
+            } finally {
+                pushToastSpy.mockRestore()
+                useSessionRunStore.setState({ activeRuns: {} })
+            }
+        })
+
+        it('navigates to a remaining session when the viewed uncategorized session is archived and the group unmounts', async () => {
+            window.location.hash = '#/chat/sess-uncat-viewed'
+            useProjectStore.setState({
+                projects: [
+                    {
+                        id: 'proj-remaining',
+                        name: 'Remaining Project',
+                        pinned: false,
+                        createdAt: 1000,
+                        updatedAt: 1000,
+                    },
+                ],
+            })
+            useSessionStore.setState({
+                sessions: [
+                    {
+                        id: 'sess-uncat-viewed',
+                        title: 'Viewed Uncategorized',
+                        pinned: false,
+                        createdAt: 1000,
+                        updatedAt: 1000,
+                    },
+                    {
+                        id: 'sess-proj-remaining',
+                        projectId: 'proj-remaining',
+                        title: 'Remaining Project Session',
+                        pinned: false,
+                        createdAt: 1100,
+                        updatedAt: 1100,
+                    },
+                ],
+                currentSessionId: 'sess-uncat-viewed',
+            })
+            useUiStore.setState({ collapsedGroups: {} })
+
+            const navigationService = getHostServices().navigation
+            const navigateSpy = vi
+                .spyOn(navigationService, 'navigate')
+                .mockResolvedValue(undefined)
+
+            try {
+                render(<SidebarSessionList />)
+                openUncategorizedMenu()
+
+                const archiveItem = await screen.findByRole('menuitem', {
+                    name: 'Archive all completed chats',
+                })
+                fireEvent.click(archiveItem)
+
+                await vi.waitFor(() => {
+                    const state = useSessionStore.getState()
+                    expect(state.sessions.find((s) => s.id === 'sess-uncat-viewed')?.archivedAt).toBeDefined()
+                    expect(navigateSpy).toHaveBeenCalledWith({
+                        to: '/chat/$sessionId',
+                        params: { sessionId: 'sess-proj-remaining' },
+                    })
+                })
+                expect(useSessionStore.getState().currentSessionId).toBe('sess-proj-remaining')
+                expect(screen.queryByRole('button', { name: 'Uncategorized' })).toBeNull()
+            } finally {
+                navigateSpy.mockRestore()
+                window.location.hash = ''
+            }
+        })
+
+        it('navigates to home when archiving the only uncategorized session', async () => {
+            window.location.hash = '#/chat/sess-uncat-only'
+            useSessionStore.setState({
+                sessions: [
+                    {
+                        id: 'sess-uncat-only',
+                        title: 'Only Uncategorized Session',
+                        pinned: false,
+                        createdAt: 1000,
+                        updatedAt: 1000,
+                    },
+                ],
+                currentSessionId: 'sess-uncat-only',
+            })
+            useUiStore.setState({ collapsedGroups: {} })
+
+            const navigationService = getHostServices().navigation
+            const navigateSpy = vi
+                .spyOn(navigationService, 'navigate')
+                .mockResolvedValue(undefined)
+
+            try {
+                render(<SidebarSessionList />)
+                openUncategorizedMenu()
+
+                const archiveItem = await screen.findByRole('menuitem', {
+                    name: 'Archive all completed chats',
+                })
+                fireEvent.click(archiveItem)
+
+                await vi.waitFor(() => {
+                    const state = useSessionStore.getState()
+                    expect(state.sessions.find((s) => s.id === 'sess-uncat-only')?.archivedAt).toBeDefined()
+                    expect(navigateSpy).toHaveBeenCalledWith('/')
+                })
+                expect(useSessionStore.getState().currentSessionId).toBeNull()
+            } finally {
+                navigateSpy.mockRestore()
+                window.location.hash = ''
+            }
+        })
+
+        it('shows uncategorized empty toast and skips archiving when all uncategorized sessions are running', async () => {
+            useSessionStore.setState({
+                sessions: [
+                    {
+                        id: 'sess-uncat-busy',
+                        title: 'Busy Uncategorized Session',
+                        pinned: false,
+                        createdAt: 1000,
+                        updatedAt: 1000,
+                    },
+                ],
+                currentSessionId: null,
+            })
+            useUiStore.setState({ collapsedGroups: {} })
+            useSessionRunStore.setState({
+                activeRuns: {
+                    'sess-uncat-busy': {
+                        sessionId: 'sess-uncat-busy',
+                        runId: 'run-uncat-busy',
+                        clientId: 'c1',
+                        status: 'running',
+                        updatedAt: Date.now(),
+                    },
+                },
+            })
+
+            const pushToastSpy = vi.spyOn(getHostServices().ui, 'pushToast')
+            try {
+                render(<SidebarSessionList />)
+                openUncategorizedMenu()
+
+                const archiveItem = await screen.findByRole('menuitem', {
+                    name: 'Archive all completed chats',
+                })
+                fireEvent.click(archiveItem)
+
+                await new Promise((resolve) => setTimeout(resolve, 50))
+                const state = useSessionStore.getState()
+                expect(state.sessions.find((s) => s.id === 'sess-uncat-busy')?.archivedAt).toBeUndefined()
+                expect(pushToastSpy).toHaveBeenCalledWith('No uncategorized chats to archive', 'info')
+            } finally {
+                pushToastSpy.mockRestore()
+                useSessionRunStore.setState({ activeRuns: {} })
+            }
         })
     })
 })

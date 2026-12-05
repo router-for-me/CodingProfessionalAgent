@@ -418,6 +418,7 @@
   "project.unpin": "取消置顶项目",
   "project.archiveAllCompleted": "存档所有已完成会话",
   "project.archiveAllCompleted.none": "该项目下没有可存档的会话",
+  "project.archiveAllCompleted.noneUncategorized": "没有可存档的未分类会话",
   "project.archiveAllCompleted.success": "已存档 {{count}} 个会话",
   "project.showInFinder": "在 Finder 中显示",
   "project.revealFailed": "无法在 Finder 中显示项目",
