@@ -459,13 +459,21 @@ describe('SessionDatabaseService', () => {
           UPDATE sessions SET updated_at = 9007199254740993 WHERE id = new.id;
         END;
       `)
-      await service.set('unsafe-save', {
-        title: 'Conversation', entries: [{ id: 'unsafe-save-entry', kind: 'assistant', text: 'unsafekeyword' }],
-      })
-      expect(db.prepare(`
+      const entries = [{ id: 'unsafe-save-entry', kind: 'assistant', text: 'unsafekeyword' }]
+      const revision = await service.set('unsafe-save', { title: 'Conversation', entries })
+      const getTimestamp = db.prepare(`
         SELECT s.updated_at = d.updated_at AS synchronized, CAST(d.updated_at AS TEXT) AS timestamp
         FROM sessions s JOIN session_search_docs d ON d.session_id = s.id WHERE s.id = ?
-      `).get('unsafe-save')).toEqual({ synchronized: 1, timestamp: '9007199254740993' })
+      `)
+      expect(getTimestamp.get('unsafe-save')).toEqual({ synchronized: 1, timestamp: '9007199254740993' })
+
+      db.exec(`
+        CREATE TRIGGER unsafe_session_timestamp_update AFTER UPDATE ON sessions BEGIN
+          UPDATE sessions SET updated_at = 9007199254740995 WHERE id = new.id;
+        END;
+      `)
+      await service.set('unsafe-save', { entries, expectedEntriesRevision: revision, title: 'Updated' })
+      expect(getTimestamp.get('unsafe-save')).toEqual({ synchronized: 1, timestamp: '9007199254740995' })
     })
 
     it.each([9007199254740993n, 9223372036854775807n])
@@ -677,6 +685,187 @@ describe('SessionDatabaseService', () => {
     })
   })
 
+  describe('incremental session persistence', () => {
+    function auditWrites() {
+      const db = service.getDb()
+      db.exec('CREATE TEMP TABLE session_writes (target TEXT, action TEXT, id TEXT)')
+      for (const [table, key] of [
+        ['session_entries', 'id'],
+        ['conversation_turns', 'id'],
+        ['skill_invocations', 'id'],
+        ['isolated_model_invocations', 'invocation_id'],
+      ]) {
+        for (const action of ['INSERT', 'UPDATE', 'DELETE']) {
+          db.exec(`CREATE TEMP TRIGGER audit_${table}_${action} AFTER ${action} ON ${table}
+            BEGIN
+              INSERT INTO session_writes VALUES ('${table}', '${action}', ${action === 'DELETE' ? 'old' : 'new'}.${key});
+            END`)
+        }
+      }
+      db.exec(`CREATE TEMP TRIGGER audit_search_text AFTER UPDATE OF content_text ON session_search_docs
+        BEGIN
+          INSERT INTO session_writes VALUES ('search_text', 'UPDATE', new.session_id);
+        END`)
+      return () => {
+        const writes = db.prepare('SELECT target, action, id FROM session_writes').all()
+        db.exec('DELETE FROM session_writes')
+        return writes
+      }
+    }
+
+    it('only inserts new tool results across four long sessions, with no historical rewrites', async () => {
+      const sessions = await Promise.all(Array.from({ length: 4 }, async (_, index) => {
+        const id = `long-${index}`
+        const entries = [
+          { id: `${id}-prompt`, kind: 'user', text: 'remember $historical', createdAt: 100 },
+          { id: `${id}-answer`, kind: 'assistant', text: 'durable search phrase', createdAt: 101 },
+          ...Array.from({ length: 16 }, (_, i) => ({
+            id: `${id}-prior-${i}`, kind: 'toolResult', text: 'x'.repeat(65000), createdAt: 102 + i,
+          })),
+        ]
+        const revision = await service.set(id, { entries, updatedAt: 200 })
+        return { id, entries, revision }
+      }))
+      const takeWrites = auditWrites()
+
+      await Promise.all(sessions.map(async ({ id, entries, revision }) => {
+        const appended = [...entries, { id: `${id}-latest`, kind: 'toolResult', text: 'not indexed', createdAt: 201 }]
+        const latest = await service.set(id, { entries: appended, expectedEntriesRevision: revision, updatedAt: 202 })
+        expect(await service.get(id)).toMatchObject({ entries: appended, entriesRevision: latest })
+        expect(await service.set(id, {
+          entries: appended, expectedEntriesRevision: latest, title: 'Renamed', updatedAt: 203,
+        })).toBe(latest)
+      }))
+
+      expect(takeWrites()).toEqual(sessions.map(({ id }) => ({ target: 'session_entries', action: 'INSERT', id: `${id}-latest` })))
+      expect(await service.search('durable search phrase')).toHaveLength(4)
+      expect(await service.search('not indexed')).toEqual([])
+      expect(service.getDb().prepare('SELECT DISTINCT updated_at FROM session_search_docs').all())
+        .toEqual([{ updated_at: 203 }])
+    })
+
+    it('updates only affected rows and removes derived data for an explicit truncation', async () => {
+      const id = 'editable'
+      const first = { id: 'first', kind: 'user', text: '$keep', createdAt: 100 }
+      const second = { id: 'second', kind: 'user', text: '$remove', createdAt: 200 }
+      const response = { id: 'reply', kind: 'assistant', text: 'obsolete phrase', createdAt: 101, usage: { input: 2 } }
+      const isolatedTool = {
+        id: 'isolated-tool', kind: 'toolResult', toolCallId: 'call', createdAt: 201,
+        isolatedModelInvocations: [{
+          id: 'invocation', model: 'model-x', parentToolCallId: 'call',
+          usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
+        }],
+      }
+      const baseline = await service.set(id, { entries: [first, response, second, isolatedTool], speed: 'fast', updatedAt: 300 })
+      const takeWrites = auditWrites()
+      const edited = [first, { ...response, text: 'replacement phrase', usage: { input: 3 } }]
+      const revision = await service.set(id, {
+        entries: edited, expectedEntriesRevision: baseline, removedEntryIds: ['second', 'isolated-tool'],
+        speed: 'standard', updatedAt: 301,
+      })
+      const writes = takeWrites()
+      expect(writes).toHaveLength(8)
+      expect(writes).toEqual(expect.arrayContaining([
+        { target: 'search_text', action: 'UPDATE', id },
+        { target: 'session_entries', action: 'UPDATE', id: 'reply' },
+        { target: 'session_entries', action: 'DELETE', id: 'second' },
+        { target: 'session_entries', action: 'DELETE', id: 'isolated-tool' },
+        { target: 'conversation_turns', action: 'UPDATE', id: 'first' },
+        { target: 'conversation_turns', action: 'DELETE', id: 'second' },
+        { target: 'skill_invocations', action: 'DELETE', id: 'second-skill-0' },
+        { target: 'isolated_model_invocations', action: 'DELETE', id: 'invocation' },
+      ]))
+      expect(await service.get(id)).toMatchObject({ entries: edited, entriesRevision: revision })
+      expect(service.getDb().prepare('SELECT id, speed, tokens_input FROM conversation_turns').all())
+        .toEqual([{ id: 'first', speed: 'fast', tokens_input: 3 }])
+      expect(service.getDb().prepare('SELECT skill_name FROM skill_invocations').all()).toEqual([{ skill_name: 'keep' }])
+      expect(service.getDb().prepare('SELECT 1 FROM isolated_model_invocations').all()).toEqual([])
+      expect(await service.search('obsolete phrase')).toEqual([])
+      expect(await service.search('replacement phrase')).toHaveLength(1)
+    })
+
+    it.each(['1', '1.0'])('rejects a numeric entry ID paired with the string %s before saving', async (id) => {
+      const sessionId = 'mixed-entry-ids'
+      const entries = [{ id, kind: 'assistant', text: 'original', createdAt: 100 }]
+      const revision = await service.set(sessionId, { entries, title: 'Original' })
+      await expect(service.set(sessionId, {
+        entries: [{ id: 1, kind: 'assistant', text: 'invalid', createdAt: 101 }, ...entries],
+        title: 'Invalid', expectedEntriesRevision: revision,
+      })).rejects.toThrow('Invalid session entry ID: expected a string')
+      expect(await service.get(sessionId)).toMatchObject({ entries, entriesRevision: revision })
+      expect((await service.getMeta(sessionId))?.title).toBe('Original')
+      expect(await service.search('invalid')).toEqual([])
+    })
+
+    it('indexes the surviving entry and repairs legacy search text left by duplicate IDs', async () => {
+      const id = 'duplicate-entry-session'
+      const overwritten = { id: 'duplicate', kind: 'assistant', text: 'obsolete phrase', createdAt: 100 }
+      const visible = { ...overwritten, text: 'visible phrase', createdAt: 101 }
+      const revision = await service.set(id, { entries: [overwritten, visible], updatedAt: 200 })
+      expect(await service.get(id)).toMatchObject({ entries: [visible], entriesRevision: revision })
+      expect(await service.search('obsolete phrase')).toEqual([])
+      expect(await service.search('visible phrase')).toHaveLength(1)
+
+      // Simulate a legacy search document that still indexed both copies.
+      const db = service.getDb()
+      db.prepare('UPDATE session_search_docs SET content_text = ? WHERE session_id = ?')
+        .run('obsolete phrase\nvisible phrase', id)
+      expect(await service.search('obsolete phrase')).toHaveLength(1)
+      const baseline = await service.get(id)
+      const entries = [...baseline!.entries, { id: 'new-tool', kind: 'toolResult', text: 'not indexed', createdAt: 201 }]
+      const latest = await service.set(id, { entries, expectedEntriesRevision: baseline!.entriesRevision, updatedAt: 202 })
+      expect(await service.get(id)).toMatchObject({ entries, entriesRevision: latest })
+      expect(await service.search('obsolete phrase')).toEqual([])
+      expect(await service.search('visible phrase')).toHaveLength(1)
+    })
+
+    it('invalidates the source search document on cross-session moves and repairs legacy stale text', async () => {
+      const sourceId = 'search-source'
+      const entry = { id: 'shared-entry', kind: 'assistant', text: 'old keyword', createdAt: 100 }
+      await service.set(sourceId, { entries: [entry], updatedAt: 200 })
+      const db = service.getDb()
+      const getDocument = db.prepare(`
+        SELECT session_id, updated_at, content_text, has_unicode_case FROM session_search_docs WHERE session_id = ?
+      `)
+      const oldDocument = getDocument.get(sourceId)
+      await service.set('search-destination', { entries: [{ ...entry, text: 'new keyword' }], updatedAt: 201 })
+      expect(getDocument.get(sourceId)).toBeUndefined()
+
+      // Legacy databases could keep a document after its last entry moved away.
+      db.prepare(`
+        INSERT INTO session_search_docs (session_id, updated_at, content_text, has_unicode_case)
+        VALUES (@session_id, @updated_at, @content_text, @has_unicode_case)
+      `).run(oldDocument)
+      expect(await service.search('old keyword')).toHaveLength(1)
+      const source = await service.get(sourceId)
+      expect(source?.entries).toEqual([])
+      await service.set(sourceId, { entries: [], expectedEntriesRevision: source!.entriesRevision, updatedAt: 202 })
+      expect(await service.search('old keyword')).toEqual([])
+      expect(await service.search('new keyword')).toEqual([expect.objectContaining({ sessionId: 'search-destination' })])
+    })
+
+    it('moves unchanged entries without rewriting their payload and refreshes search order', async () => {
+      const id = 'reordered'
+      const first = { id: 'first', kind: 'assistant', text: 'alpha', createdAt: 100 }
+      const second = { id: 'second', kind: 'assistant', text: 'beta', createdAt: 101 }
+      const baseline = await service.set(id, { entries: [first, second], updatedAt: 200 })
+      const db = service.getDb()
+      db.exec(`CREATE TEMP TRIGGER do_not_replace_payload BEFORE UPDATE OF payload_json ON session_entries
+        BEGIN SELECT RAISE(ABORT, 'unchanged payload was rewritten'); END`)
+      const takeWrites = auditWrites()
+      const entries = [second, first]
+      const revision = await service.set(id, { entries, expectedEntriesRevision: baseline, updatedAt: 201 })
+      expect(takeWrites()).toEqual([
+        { target: 'search_text', action: 'UPDATE', id },
+        { target: 'session_entries', action: 'UPDATE', id: 'second' },
+        { target: 'session_entries', action: 'UPDATE', id: 'first' },
+      ])
+      expect(await service.get(id)).toMatchObject({ entries, entriesRevision: revision })
+      expect(db.prepare('SELECT content_text FROM session_search_docs WHERE session_id = ?').get(id))
+        .toEqual({ content_text: 'beta\nalpha' })
+    })
+  })
+
   it('rejects partial snapshots before changing history, metadata, or derived turns', async () => {
     const entries = [
       { id: 'prefix-user', kind: 'user', createdAt: 1, content: [{ type: 'text', text: 'Keep this prompt' }] },
@@ -815,7 +1004,7 @@ describe('SessionDatabaseService', () => {
       .all()
       .map((r: any) => r.name)
 
-    expect(indexes).toHaveLength(14)
+    expect(indexes).toHaveLength(16)
     expect(indexes).toContain('idx_session_search_docs_unicode_case')
     expect(indexes).toContain('idx_isolated_model_usage_session')
     expect(indexes).toContain('idx_isolated_model_usage_parent')
@@ -827,7 +1016,9 @@ describe('SessionDatabaseService', () => {
     expect(indexes).toContain('idx_subagents_parent')
     expect(indexes).toContain('idx_turns_stats_agg')
     expect(indexes).toContain('idx_turns_parent_stats')
+    expect(indexes).toContain('idx_turns_session')
     expect(indexes).toContain('idx_skills_stats')
+    expect(indexes).toContain('idx_skills_session')
     expect(indexes).toContain('idx_isolated_model_usage_stats')
     expect(indexes).toContain('idx_plugin_storage_lookup')
   })

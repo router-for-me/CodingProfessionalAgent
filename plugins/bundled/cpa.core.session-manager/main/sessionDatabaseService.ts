@@ -75,6 +75,15 @@ export interface SessionFilePayload {
   model?: string
 }
 
+interface StoredEntry {
+  id: string
+  entry_index: number
+  payload_json: string
+}
+
+type MetricTable = 'conversation_turns' | 'skill_invocations' | 'isolated_model_invocations'
+type MetricRow = Record<string, string | number | null>
+
 function entriesRevision(payloads: string[]): string {
   return crypto.createHash('sha256').update(JSON.stringify(payloads)).digest('hex')
 }
@@ -567,10 +576,11 @@ export class SessionDatabaseService {
     `)
 
     const getSessionMetaStmt = this.getStatement(`
-      SELECT project_id, parent_session_id, is_subagent, updated_at FROM sessions WHERE id = ?
+      SELECT project_id, parent_session_id, is_subagent FROM sessions WHERE id = ?
     `)
 
-    const deleteEntriesStmt = this.getStatement(`DELETE FROM session_entries WHERE session_id = ?`)
+    const deleteEntryStmt = this.getStatement('DELETE FROM session_entries WHERE session_id = ? AND id = ?')
+    const moveEntryStmt = this.getStatement('UPDATE session_entries SET entry_index = ? WHERE id = ?')
 
     const insertEntryStmt = this.getStatement(`
       INSERT INTO session_entries (
@@ -630,12 +640,14 @@ export class SessionDatabaseService {
       UPDATE conversation_turns
       SET is_subagent = 1, parent_session_id = @parentId, project_id = COALESCE(@projectId, project_id)
       WHERE session_id = @childSessionId
+        AND (is_subagent IS NOT 1 OR parent_session_id IS NOT @parentId
+          OR project_id IS NOT COALESCE(@projectId, project_id))
     `)
 
     const updateChildSkillsStmt = this.getStatement(`
       UPDATE skill_invocations
       SET project_id = COALESCE(@projectId, project_id)
-      WHERE session_id = @childSessionId
+      WHERE session_id = @childSessionId AND project_id IS NOT COALESCE(@projectId, project_id)
     `)
 
     const updateChildIsolatedUsageStmt = this.getStatement(`
@@ -643,56 +655,20 @@ export class SessionDatabaseService {
       SET parent_session_id = @parentId, is_subagent = 1,
           project_id = COALESCE(@projectId, project_id)
       WHERE session_id = @childSessionId
+        AND (is_subagent IS NOT 1 OR parent_session_id IS NOT @parentId
+          OR project_id IS NOT COALESCE(@projectId, project_id))
     `)
 
-    const deleteTurnsStmt = this.getStatement(`DELETE FROM conversation_turns WHERE session_id = ?`)
-    const deleteSkillsStmt = this.getStatement(`DELETE FROM skill_invocations WHERE session_id = ?`)
-    const deleteIsolatedUsageStmt = this.getStatement(
-      `DELETE FROM isolated_model_invocations WHERE session_id = ?`,
-    )
-
-    const insertTurnStmt = this.getStatement(`
-      INSERT INTO conversation_turns (
-        id, session_id, project_id, parent_session_id, is_subagent,
-        model_id, speed, reasoning_effort, started_at, completed_at,
-        duration_ms, tokens_input, tokens_output, tokens_cache_read,
-        tokens_cache_write, tokens_reasoning, tokens_total,
-        cost_input, cost_output, cost_cache_read, cost_cache_write, cost_total,
-        status
-      ) VALUES (
-        @id, @session_id, @project_id, @parent_session_id, @is_subagent,
-        @model_id, @speed, @reasoning_effort, @started_at, @completed_at,
-        @duration_ms, @tokens_input, @tokens_output, @tokens_cache_read,
-        @tokens_cache_write, @tokens_reasoning, @tokens_total,
-        @cost_input, @cost_output, @cost_cache_read, @cost_cache_write, @cost_total,
-        @status
-      )
-    `)
-
-    const insertSkillStmt = this.getStatement(`
-      INSERT INTO skill_invocations (
-        id, turn_id, session_id, project_id, model_id, skill_name, invoked_at
-      ) VALUES (
-        @id, @turn_id, @session_id, @project_id, @model_id, @skill_name, @invoked_at
-      )
-    `)
-
-    const insertIsolatedUsageStmt = this.getStatement(`
-      INSERT OR IGNORE INTO isolated_model_invocations (
-        invocation_id, turn_id, session_id, project_id, parent_session_id,
-        is_subagent, parent_tool_call_id, model_id, invoked_at,
-        tokens_input, tokens_output, tokens_cache_read, tokens_cache_write,
-        tokens_reasoning, tokens_total, cost_input, cost_output,
-        cost_cache_read, cost_cache_write, cost_total
-      ) VALUES (
-        @invocation_id, @turn_id, @session_id, @project_id, @parent_session_id,
-        @is_subagent, @parent_tool_call_id, @model_id, @invoked_at,
-        @tokens_input, @tokens_output, @tokens_cache_read, @tokens_cache_write,
-        @tokens_reasoning, @tokens_total, @cost_input, @cost_output,
-        @cost_cache_read, @cost_cache_write, @cost_total
-      )
-    `)
-
+    const entryIds = entries.map((entry, index): string => {
+      const id = entry?.id
+      if (id != null && typeof id !== 'string') {
+        throw new Error('Invalid session entry ID: expected a string')
+      }
+      return id || `${sessionId}-entry-${index}-${now}-${Math.random().toString(36).slice(2, 6)}`
+    })
+    const lastIndexById = new Map(entryIds.map((id, index) => [id, index]))
+    const hasDuplicateEntryIds = lastIndexById.size < entryIds.length
+    const isLastOccurrence = (index: number) => lastIndexById.get(entryIds[index]) === index
     const incomingPayloads = entries.map((entry) => JSON.stringify(entry))
     const guard = data && !Array.isArray(data) && typeof data === 'object'
       ? data as { expectedEntriesRevision?: string; removedEntryIds?: string[] }
@@ -700,21 +676,23 @@ export class SessionDatabaseService {
     const saveTransaction = db.transaction(() => {
       this.assertSessionWritable(sessionId, parentSessionId)
       const existing = this.getStatement(
-        'SELECT id, payload_json FROM session_entries WHERE session_id = ? ORDER BY entry_index ASC',
-      ).all(sessionId) as Array<{ id: string; payload_json: string }>
-      const currentRevision = entriesRevision(existing.map((row) => row.payload_json))
+        'SELECT id, entry_index, payload_json FROM session_entries WHERE session_id = ? ORDER BY entry_index ASC',
+      ).all(sessionId) as StoredEntry[]
+      const historyUnchanged = existing.length === incomingPayloads.length &&
+        existing.every((row, index) => row.payload_json === incomingPayloads[index])
+      const currentRevision = guard.expectedEntriesRevision !== undefined
+        ? entriesRevision(existing.map((row) => row.payload_json))
+        : undefined
       if (guard.expectedEntriesRevision !== undefined) {
         if (guard.expectedEntriesRevision !== currentRevision) {
           throw new Error('SESSION_HISTORY_CONFLICT: Session history changed; reload before saving')
         }
-      } else if (existing.length > 0 && (existing.length !== incomingPayloads.length ||
-        existing.some((row, index) => row.payload_json !== incomingPayloads[index]))) {
+      } else if (existing.length > 0 && !historyUnchanged) {
         // Legacy writers may repeat an identical snapshot, but cannot replace unread history.
         throw new Error('SESSION_HISTORY_CONFLICT: A complete history baseline is required')
       }
-      const incomingIds = new Set(entries.map((entry) => entry?.id))
       const removedIds = new Set(guard.expectedEntriesRevision !== undefined ? guard.removedEntryIds : [])
-      if (existing.some((row) => !incomingIds.has(row.id) && !removedIds.has(row.id))) {
+      if (existing.some((row) => !lastIndexById.has(row.id) && !removedIds.has(row.id))) {
         throw new Error('SESSION_HISTORY_CONFLICT: Session history removal was not explicit')
       }
 
@@ -781,7 +759,6 @@ export class SessionDatabaseService {
             project_id: string | null
             parent_session_id: string | null
             is_subagent: number
-            updated_at: number
           }
         | undefined
 
@@ -790,38 +767,48 @@ export class SessionDatabaseService {
       const effectiveIsSubagent = sessionMeta?.is_subagent ?? isSubagent ?? 0
 
       if (effectiveIsSubagent === 0 && effectiveParentSessionId === null) {
-        const searchText = extractSearchableSessionText(entries)
-        this.getStatement(`
+        const searchableEntries = hasDuplicateEntryIds ? entries.filter((_, index) => isLastOccurrence(index)) : entries
+        const searchText = extractSearchableSessionText(searchableEntries)
+        const change = this.getStatement(`
           INSERT INTO session_search_docs (session_id, updated_at, content_text, has_unicode_case)
           VALUES (?, COALESCE((SELECT updated_at FROM sessions WHERE id = ?), ?), ?, ?)
           ON CONFLICT(session_id) DO UPDATE SET
             updated_at = excluded.updated_at,
             content_text = excluded.content_text,
             has_unicode_case = excluded.has_unicode_case
+          WHERE session_search_docs.content_text IS NOT excluded.content_text
+             OR session_search_docs.has_unicode_case IS NOT excluded.has_unicode_case
         `).run(sessionId, sessionId, updatedAt ?? now, searchText, hasNonAsciiCasedChars(searchText))
+        if (change.changes === 0) {
+          // Keep recency current without touching the indexed columns when the document is unchanged.
+          this.getStatement(`
+            UPDATE session_search_docs SET updated_at = (SELECT updated_at FROM sessions WHERE id = @id)
+            WHERE session_id = @id AND updated_at IS NOT (SELECT updated_at FROM sessions WHERE id = @id)
+          `).run({ id: sessionId })
+        }
       } else {
         this.getStatement('DELETE FROM session_search_docs WHERE session_id = ?').run(sessionId)
       }
 
-      // 2. Refresh session entries
-      deleteEntriesStmt.run(sessionId)
+      // 2. Apply only validated removals and changed entries.
+      const existingById = new Map(existing.map((row) => [row.id, row]))
+      for (const row of existing) {
+        if (!lastIndexById.has(row.id)) deleteEntryStmt.run(sessionId, row.id)
+      }
       for (let i = 0; i < entries.length; i++) {
+        if (hasDuplicateEntryIds && !isLastOccurrence(i)) continue
         const entry = entries[i]
-        const entryId =
-          entry?.id ||
-          `${sessionId}-entry-${i}-${now}-${Math.random().toString(36).slice(2, 6)}`
-        const kind = entry?.kind || entry?.type || 'unknown'
-        const version = typeof entry?.version === 'number' ? entry.version : 1
-        const entryCreatedAt = entry?.createdAt || entry?.timestamp || now
-        insertEntryStmt.run(
-          entryId,
-          sessionId,
-          kind,
-          version,
-          entryCreatedAt,
-          i,
-          JSON.stringify(entry),
-        )
+        const entryId = entryIds[i]
+        const payload = incomingPayloads[i]
+        const previous = existingById.get(entryId)
+        if (previous && previous.payload_json === payload) {
+          if (previous.entry_index !== i) moveEntryStmt.run(i, entryId)
+        } else {
+          const kind = entry?.kind || entry?.type || 'unknown'
+          const version = typeof entry?.version === 'number' ? entry.version : 1
+          const entryCreatedAt = entry?.createdAt || entry?.timestamp || now
+          insertEntryStmt.run(entryId, sessionId, kind, version, entryCreatedAt, i, payload)
+        }
       }
 
       // 3. Upsert subagents if provided
@@ -951,29 +938,17 @@ export class SessionDatabaseService {
         }
       }
 
-      // Query existing turns before deleting to preserve per-turn historical speed and reasoning_effort
-      const existingTurnRows = this.getStatement(
-        'SELECT id, speed, reasoning_effort FROM conversation_turns WHERE session_id = ?',
-      ).all(sessionId) as Array<{ id: string; speed: string; reasoning_effort: string | null }>
-      const existingTurnMap = new Map<string, { speed: string; reasoning_effort: string | null }>()
-      for (const row of existingTurnRows) {
-        existingTurnMap.set(row.id, {
-          speed: row.speed,
-          reasoning_effort: row.reasoning_effort,
-        })
-      }
-
-      // 4. Refresh conversation turns, isolated usage, and skill invocations.
-      deleteSkillsStmt.run(sessionId)
-      deleteIsolatedUsageStmt.run(sessionId)
-      deleteTurnsStmt.run(sessionId)
-
+      // 4. Reconcile derived rows without rewriting unchanged historical metrics.
+      const turnRows = this.reconcileMetricRows('conversation_turns', sessionId)
+      const skillRows = this.reconcileMetricRows('skill_invocations', sessionId)
+      const isolatedRows = this.reconcileMetricRows('isolated_model_invocations', sessionId)
+      const seenInvocationIds = new Set<string>()
       const turns = this.extractTurnsFromEntries(entries)
       for (let tIdx = 0; tIdx < turns.length; tIdx++) {
         const turn = turns[tIdx]
         const userEntry = turn.userEntry
         const turnId = userEntry?.id || `${sessionId}-turn-${tIdx}`
-        const existingTurn = existingTurnMap.get(turnId)
+        const existingTurn = turnRows.previous(turnId)
 
         const assistantEntries = turn.entries.filter(
           (e) => e && (e.kind === 'assistant' || e.type === 'assistant'),
@@ -1000,7 +975,9 @@ export class SessionDatabaseService {
             ? userEntry.createdAt
             : typeof userEntry?.timestamp === 'number'
               ? userEntry.timestamp
-              : now
+              : typeof existingTurn?.started_at === 'number'
+                ? existingTurn.started_at
+                : now
 
         let completedAt = startedAt
         for (const entry of turn.entries) {
@@ -1093,7 +1070,7 @@ export class SessionDatabaseService {
           }
         }
 
-        insertTurnStmt.run({
+        turnRows.save({
           id: turnId,
           session_id: sessionId,
           project_id: effectiveProjectId,
@@ -1121,7 +1098,6 @@ export class SessionDatabaseService {
 
         // Persist isolated calls as accounting records, not synthetic chat turns.
         // Runtime IDs are globally unique; first valid occurrence wins per save.
-        const seenInvocationIds = new Set<string>()
         for (const entry of turn.entries) {
           const isCanonicalToolResult =
             entry &&
@@ -1134,7 +1110,7 @@ export class SessionDatabaseService {
             const parsed = parseIsolatedModelInvocation(invocation, entry.toolCallId)
             if (!parsed || seenInvocationIds.has(parsed.id)) continue
             seenInvocationIds.add(parsed.id)
-            insertIsolatedUsageStmt.run({
+            isolatedRows.save({
               invocation_id: parsed.id,
               turn_id: turnId,
               session_id: sessionId,
@@ -1156,7 +1132,7 @@ export class SessionDatabaseService {
         const turnSkills = this.extractSkillsFromTurn(userEntry, turn.entries)
         for (let sIdx = 0; sIdx < turnSkills.length; sIdx++) {
           const skillName = turnSkills[sIdx]
-          insertSkillStmt.run({
+          skillRows.save({
             id: `${turnId}-skill-${sIdx}`,
             turn_id: turnId,
             session_id: sessionId,
@@ -1167,10 +1143,55 @@ export class SessionDatabaseService {
           })
         }
       }
+      turnRows.prune()
+      skillRows.prune()
+      isolatedRows.prune()
+      if (hasDuplicateEntryIds) {
+        return entriesRevision(incomingPayloads.filter((_, index) => isLastOccurrence(index)))
+      }
+      return historyUnchanged && currentRevision !== undefined
+        ? currentRevision
+        : entriesRevision(incomingPayloads)
     })
 
-    saveTransaction()
-    return entriesRevision(incomingPayloads)
+    return saveTransaction()
+  }
+
+  private reconcileMetricRows(table: MetricTable, sessionId: string) {
+    const key = table === 'isolated_model_invocations' ? 'invocation_id' : 'id'
+    const rows = this.getStatement(`SELECT * FROM ${table} WHERE session_id = ?`).all(sessionId) as MetricRow[]
+    const pending = new Map(rows.map((row) => [String(row[key]), row]))
+    let insert: Statement | undefined
+    let update: Statement | undefined
+    return {
+      previous: (id: string) => pending.get(id),
+      save: (row: MetricRow) => {
+        const id = String(row[key])
+        const previous = pending.get(id)
+        pending.delete(id)
+        if (previous) {
+          if (Object.keys(row).every((column) => previous[column] === row[column])) return
+          if (!update) {
+            const assignments = Object.keys(row).filter((column) => column !== key && column !== 'session_id')
+              .map((column) => `${column} = @${column}`)
+            update = this.getStatement(`UPDATE ${table} SET ${assignments.join(', ')} WHERE ${key} = @${key}`)
+          }
+          update.run(row)
+        } else {
+          if (!insert) {
+            const columns = Object.keys(row)
+            const insertMode = table === 'isolated_model_invocations' ? 'INSERT OR IGNORE' : 'INSERT'
+            insert = this.getStatement(`${insertMode} INTO ${table} (${columns.join(', ')}) VALUES (${columns.map((column) => `@${column}`).join(', ')})`)
+          }
+          insert.run(row)
+        }
+      },
+      prune: () => {
+        if (pending.size === 0) return
+        const remove = this.getStatement(`DELETE FROM ${table} WHERE session_id = ? AND ${key} = ?`)
+        for (const id of pending.keys()) remove.run(sessionId, id)
+      },
+    }
   }
 
   private assertSessionWritable(sessionId: string, parentSessionId?: string | null): void {

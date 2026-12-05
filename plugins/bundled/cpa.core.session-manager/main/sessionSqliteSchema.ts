@@ -147,6 +147,11 @@ WHEN old.content_text IS NOT new.content_text BEGIN
     INSERT INTO session_search_fts(session_search_fts, rowid, content_text) VALUES('delete', old.rowid, old.content_text);
     INSERT INTO session_search_fts(rowid, content_text) VALUES (new.rowid, new.content_text);
 END;
+
+CREATE TRIGGER IF NOT EXISTS trg_session_entries_move_search_doc AFTER UPDATE OF session_id ON session_entries
+WHEN old.session_id IS NOT new.session_id BEGIN
+    DELETE FROM session_search_docs WHERE session_id = old.session_id;
+END;
 `
 
 export const SUBAGENTS_TABLE_SQL = `
@@ -292,8 +297,10 @@ CREATE INDEX IF NOT EXISTS idx_subagents_parent ON subagents(parent_session_id);
 
 CREATE INDEX IF NOT EXISTS idx_turns_stats_agg ON conversation_turns(started_at, project_id, model_id, is_subagent);
 CREATE INDEX IF NOT EXISTS idx_turns_parent_stats ON conversation_turns(parent_session_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_turns_session ON conversation_turns(session_id);
 
 CREATE INDEX IF NOT EXISTS idx_skills_stats ON skill_invocations(invoked_at, skill_name, project_id, model_id);
+CREATE INDEX IF NOT EXISTS idx_skills_session ON skill_invocations(session_id);
 CREATE INDEX IF NOT EXISTS idx_isolated_model_usage_stats ON isolated_model_invocations(invoked_at, project_id, model_id, is_subagent, session_id);
 CREATE INDEX IF NOT EXISTS idx_isolated_model_usage_session ON isolated_model_invocations(session_id, turn_id);
 CREATE INDEX IF NOT EXISTS idx_isolated_model_usage_parent ON isolated_model_invocations(parent_session_id, invoked_at);
