@@ -5,6 +5,7 @@ import type { EventEmitter } from './processService.js'
 import { getUserAgent } from '../utils/version.js'
 
 export const DEFAULT_RESUME_PING_TIMEOUT_MS = 5_000
+export const DEFAULT_GRACEFUL_CLOSE_TIMEOUT_MS = 2_000
 export const RESUME_STALLED_ERROR = 'websocket error: connection stalled after system resume'
 
 export interface PowerMonitorLike {
@@ -16,6 +17,7 @@ export interface PowerMonitorLike {
 export interface WebSocketServiceOptions {
     powerMonitor?: PowerMonitorLike | null
     resumePingTimeoutMs?: number
+    gracefulCloseTimeoutMs?: number
 }
 
 interface WebSocketOperation {
@@ -25,6 +27,12 @@ interface WebSocketOperation {
     terminated: boolean
     connectTimer?: NodeJS.Timeout
     resumeProbeTimer?: NodeJS.Timeout
+}
+
+interface ClosingWebSocket {
+    ws: WebSocket
+    timer?: NodeJS.Timeout
+    cleanup: () => void
 }
 
 function resolveDefaultPowerMonitor(): PowerMonitorLike | undefined {
@@ -41,8 +49,10 @@ function resolveDefaultPowerMonitor(): PowerMonitorLike | undefined {
 
 export class WebSocketService {
     private readonly operations = new Map<string, WebSocketOperation>()
+    private readonly closingSockets = new Set<ClosingWebSocket>()
     private readonly powerMonitor: PowerMonitorLike | undefined
     private readonly resumePingTimeoutMs: number
+    private readonly gracefulCloseTimeoutMs: number
     private resumeListenerAttached = false
     private readonly onSystemResume = (): void => {
         this.probeActiveOperationsAfterResume()
@@ -55,6 +65,10 @@ export class WebSocketService {
         this.resumePingTimeoutMs = Math.max(
             0,
             options?.resumePingTimeoutMs ?? DEFAULT_RESUME_PING_TIMEOUT_MS,
+        )
+        this.gracefulCloseTimeoutMs = Math.max(
+            0,
+            options?.gracefulCloseTimeoutMs ?? DEFAULT_GRACEFUL_CLOSE_TIMEOUT_MS,
         )
         this.powerMonitor =
             options && 'powerMonitor' in options
@@ -278,17 +292,75 @@ export class WebSocketService {
         })
     }
 
+    private closeGracefullyOrTerminate(ws: WebSocket): void {
+        if (ws.readyState === WebSocket.CLOSED) {
+            return
+        }
+
+        if (
+            ws.readyState === WebSocket.CONNECTING ||
+            this.gracefulCloseTimeoutMs <= 0
+        ) {
+            try {
+                ws.terminate()
+            } catch {
+                // Ignore
+            }
+            return
+        }
+
+        // Send a standard RFC 6455 Normal Closure (1000) frame when the socket is open
+        // so servers do not observe an abnormal 1006 unexpected EOF on isolated/normal close.
+        // Fall back to terminate() if the peer does not complete the close handshake in time.
+        const onFinished = (): void => {
+            entry.cleanup()
+        }
+        const entry: ClosingWebSocket = {
+            ws,
+            cleanup: () => {
+                if (entry.timer) {
+                    clearTimeout(entry.timer)
+                    entry.timer = undefined
+                }
+                ws.off('close', onFinished)
+                ws.off('error', onFinished)
+                this.closingSockets.delete(entry)
+            },
+        }
+        this.closingSockets.add(entry)
+        ws.once('close', onFinished)
+        ws.once('error', onFinished)
+        entry.timer = setTimeout(() => {
+            entry.cleanup()
+            try {
+                ws.terminate()
+            } catch {
+                // Ignore
+            }
+        }, this.gracefulCloseTimeoutMs)
+        entry.timer.unref?.()
+
+        if (ws.readyState === WebSocket.OPEN) {
+            try {
+                ws.close(1000)
+            } catch {
+                entry.cleanup()
+                try {
+                    ws.terminate()
+                } catch {
+                    // Ignore
+                }
+            }
+        }
+    }
+
     cancelOperation(operationId: string): void {
         const op = this.operations.get(operationId)
         if (!op || op.terminated) return
         op.terminated = true
         this.clearOperationTimers(op)
 
-        try {
-            op.ws.terminate()
-        } catch {
-            // Ignore
-        }
+        this.closeGracefullyOrTerminate(op.ws)
 
         const seq = op.sequence++
         this.emitEvent({
@@ -312,6 +384,16 @@ export class WebSocketService {
             }
         }
         this.operations.clear()
+
+        for (const entry of [...this.closingSockets]) {
+            entry.cleanup()
+            try {
+                entry.ws.terminate()
+            } catch {
+                // Ignore
+            }
+        }
+        this.closingSockets.clear()
     }
 
     dispose(): void {

@@ -79,6 +79,93 @@ describe('WebSocketService', () => {
         expect(emittedEvents.some((e) => e.kind === 'cancelled')).toBe(true)
     })
 
+    it('sends a clean WebSocket close frame (1000) instead of abnormal EOF (1006) when cancelling an open connection', async () => {
+        let serverCloseCode: number | undefined
+        wss.on('connection', (ws) => {
+            ws.on('message', (msg) => {
+                ws.send(`echo:${msg.toString()}`)
+            })
+            ws.on('close', (code) => {
+                serverCloseCode = code
+            })
+        })
+
+        await service.openWebSocket({
+            operationId: 'ws-graceful-close',
+            url: `ws://127.0.0.1:${port}`,
+            headers: null,
+            connectTimeoutMs: 2000,
+        })
+
+        await waitFor(() => emittedEvents.some((e) => e.kind === 'websocket-open'))
+        await service.sendWebSocket('ws-graceful-close', 'done')
+        await waitFor(() => emittedEvents.some((e) => e.kind === 'websocket-text'))
+
+        service.cancelOperation('ws-graceful-close')
+
+        expect(emittedEvents.some((e) => e.kind === 'cancelled')).toBe(true)
+        await waitFor(() => serverCloseCode !== undefined)
+        expect(serverCloseCode).toBe(1000)
+        // Must not emit duplicate done/error events after cancelled.
+        expect(emittedEvents.some((e) => e.kind === 'done' || e.kind === 'error')).toBe(false)
+    })
+
+    it('force-terminates an unresponsive peer after gracefulCloseTimeoutMs without blocking cancel', async () => {
+        const closeEvents: NativeEvent[] = []
+        const boundedService = new WebSocketService(
+            (event) => {
+                closeEvents.push(event)
+            },
+            {
+                powerMonitor: null,
+                gracefulCloseTimeoutMs: 60,
+            },
+        )
+
+        let serverSocket: WsSocket | undefined
+        let serverClosed = false
+        wss.on('connection', (ws) => {
+            serverSocket = ws
+            ws.on('close', () => {
+                serverClosed = true
+            })
+        })
+
+        try {
+            await boundedService.openWebSocket({
+                operationId: 'ws-unresponsive-close',
+                url: `ws://127.0.0.1:${port}`,
+                headers: null,
+                connectTimeoutMs: 2000,
+            })
+
+            await waitFor(
+                () =>
+                    closeEvents.some((e) => e.kind === 'websocket-open') &&
+                    Boolean(serverSocket),
+            )
+
+            // Pause server reads so the peer never echoes the WebSocket Close frame.
+            ;(serverSocket as unknown as { _socket?: { pause: () => void } })._socket?.pause()
+
+            boundedService.cancelOperation('ws-unresponsive-close')
+            expect(closeEvents.some((e) => e.kind === 'cancelled')).toBe(true)
+
+            // Wait past gracefulCloseTimeoutMs for the fallback terminate() to tear down the socket.
+            await waitFor(
+                () =>
+                    (boundedService as unknown as { closingSockets: Set<unknown> }).closingSockets
+                        .size === 0,
+            )
+            ;(serverSocket as unknown as { _socket?: { resume: () => void } })._socket?.resume()
+            await waitFor(() => serverClosed)
+            expect(closeEvents.some((e) => e.kind === 'done' || e.kind === 'error')).toBe(false)
+        } finally {
+            ;(serverSocket as unknown as { _socket?: { resume: () => void } } | undefined)?._socket?.resume()
+            boundedService.dispose()
+        }
+    })
+
     it('keeps active connection alive when pong responds before resume probe deadline', async () => {
         const fakePowerMonitor = new NodeEventEmitter() as unknown as PowerMonitorLike &
             NodeEventEmitter
