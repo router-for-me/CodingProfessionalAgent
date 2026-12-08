@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import { execSync } from 'node:child_process'
 
@@ -11,7 +12,7 @@ const RESOURCES_BIN = path.join(ROOT_DIR, 'resources', 'bin')
 const RG_VERSION = '15.2.0' // Latest ripgrep release
 const FD_VERSION = '10.4.2' // Latest fd release (darwin-x64 uses 10.3.0 as upstream removed x86_64 macOS runners in 10.4+)
 
-const TARGETS = {
+export const TARGETS = {
     'darwin-arm64': {
         os: 'darwin',
         arch: 'arm64',
@@ -78,7 +79,7 @@ async function downloadFile(url, destPath) {
     fs.writeFileSync(destPath, Buffer.from(arrayBuffer))
 }
 
-function findFileRecursively(dir, fileName) {
+export function findFileRecursively(dir, fileName) {
     const entries = fs.readdirSync(dir, { withFileTypes: true })
     for (const entry of entries) {
         const fullPath = path.join(dir, entry.name)
@@ -92,21 +93,173 @@ function findFileRecursively(dir, fileName) {
     return null
 }
 
-function extractArchive(archivePath, destDir) {
+function findZipEndOfCentralDirectory(buffer) {
+    const EOCD_SIGNATURE = 0x06054b50
+    const MIN_EOCD_SIZE = 22
+    const MAX_COMMENT_LENGTH = 0xffff
+
+    if (buffer.length < MIN_EOCD_SIZE) {
+        return -1
+    }
+
+    const minOffset = Math.max(0, buffer.length - MIN_EOCD_SIZE - MAX_COMMENT_LENGTH)
+    for (let offset = buffer.length - MIN_EOCD_SIZE; offset >= minOffset; offset -= 1) {
+        if (buffer.readUInt32LE(offset) !== EOCD_SIGNATURE) {
+            continue
+        }
+        const commentLength = buffer.readUInt16LE(offset + 20)
+        if (offset + MIN_EOCD_SIZE + commentLength === buffer.length) {
+            return offset
+        }
+    }
+    return -1
+}
+
+function resolveSafeZipTargetPath(resolvedDestDir, rawEntryName) {
+    const normalized = rawEntryName.replace(/\\/g, '/')
+    if (!normalized || normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized)) {
+        throw new Error(`Refusing to extract unsafe absolute ZIP entry: ${rawEntryName}`)
+    }
+
+    const targetPath = path.resolve(resolvedDestDir, normalized)
+    const destPrefix = resolvedDestDir.endsWith(path.sep) ? resolvedDestDir : `${resolvedDestDir}${path.sep}`
+    const isDirectory = normalized.endsWith('/')
+    if (targetPath !== resolvedDestDir && !targetPath.startsWith(destPrefix)) {
+        throw new Error(`Refusing to extract ZIP entry outside destination: ${rawEntryName}`)
+    }
+    if (!isDirectory && targetPath === resolvedDestDir) {
+        throw new Error(`Refusing to overwrite destination directory with ZIP entry: ${rawEntryName}`)
+    }
+
+    return {
+        targetPath,
+        isDirectory,
+    }
+}
+
+/**
+ * Extracts a standard ZIP archive using Node.js built-in zlib without shelling
+ * out to PowerShell/Expand-Archive or external unzip binaries.
+ */
+export function extractZipArchive(archivePath, destDir) {
+    const CENTRAL_DIR_SIGNATURE = 0x02014b50
+    const LOCAL_HEADER_SIGNATURE = 0x04034b50
+
+    const buffer = fs.readFileSync(archivePath)
+    const eocdOffset = findZipEndOfCentralDirectory(buffer)
+    if (eocdOffset === -1) {
+        throw new Error(`Invalid ZIP archive (missing end-of-central-directory record): ${archivePath}`)
+    }
+
+    const diskNumber = buffer.readUInt16LE(eocdOffset + 4)
+    const centralDirDisk = buffer.readUInt16LE(eocdOffset + 6)
+    const entryCount = buffer.readUInt16LE(eocdOffset + 10)
+    const centralDirSize = buffer.readUInt32LE(eocdOffset + 12)
+    const centralDirOffset = buffer.readUInt32LE(eocdOffset + 16)
+
+    if (diskNumber !== 0 || centralDirDisk !== 0) {
+        throw new Error(`Multi-disk ZIP archives are not supported: ${archivePath}`)
+    }
+    if (entryCount === 0xffff || centralDirSize === 0xffffffff || centralDirOffset === 0xffffffff) {
+        throw new Error(`ZIP64 archives are not supported: ${archivePath}`)
+    }
+    if (centralDirOffset + centralDirSize > eocdOffset) {
+        throw new Error(`Corrupt ZIP archive central directory bounds: ${archivePath}`)
+    }
+
+    const resolvedDestDir = path.resolve(destDir)
+    fs.mkdirSync(resolvedDestDir, { recursive: true })
+
+    let cursor = centralDirOffset
+    const centralDirEnd = centralDirOffset + centralDirSize
+
+    for (let i = 0; i < entryCount; i += 1) {
+        if (cursor + 46 > centralDirEnd || buffer.readUInt32LE(cursor) !== CENTRAL_DIR_SIGNATURE) {
+            throw new Error(`Corrupt ZIP central directory entry at index ${i}: ${archivePath}`)
+        }
+
+        const generalPurposeBitFlag = buffer.readUInt16LE(cursor + 8)
+        const compressionMethod = buffer.readUInt16LE(cursor + 10)
+        const expectedCrc32 = buffer.readUInt32LE(cursor + 16)
+        const compressedSize = buffer.readUInt32LE(cursor + 20)
+        const uncompressedSize = buffer.readUInt32LE(cursor + 24)
+        const fileNameLength = buffer.readUInt16LE(cursor + 28)
+        const extraFieldLength = buffer.readUInt16LE(cursor + 30)
+        const fileCommentLength = buffer.readUInt16LE(cursor + 32)
+        const localHeaderOffset = buffer.readUInt32LE(cursor + 42)
+
+        if ((generalPurposeBitFlag & 0x01) !== 0) {
+            throw new Error(`Encrypted ZIP archives are not supported: ${archivePath}`)
+        }
+        if (
+            compressedSize === 0xffffffff ||
+            uncompressedSize === 0xffffffff ||
+            localHeaderOffset === 0xffffffff
+        ) {
+            throw new Error(`ZIP64 entries are not supported: ${archivePath}`)
+        }
+
+        const nameStart = cursor + 46
+        const nameEnd = nameStart + fileNameLength
+        const nextCursor = nameEnd + extraFieldLength + fileCommentLength
+        if (nextCursor > centralDirEnd) {
+            throw new Error(`Truncated ZIP central directory entry at index ${i}: ${archivePath}`)
+        }
+
+        const entryName = buffer.subarray(nameStart, nameEnd).toString('utf8')
+        cursor = nextCursor
+
+        const { targetPath, isDirectory } = resolveSafeZipTargetPath(resolvedDestDir, entryName)
+        if (isDirectory) {
+            fs.mkdirSync(targetPath, { recursive: true })
+            continue
+        }
+
+        if (localHeaderOffset + 30 > buffer.length || buffer.readUInt32LE(localHeaderOffset) !== LOCAL_HEADER_SIGNATURE) {
+            throw new Error(`Corrupt ZIP local file header for "${entryName}": ${archivePath}`)
+        }
+
+        const localNameLength = buffer.readUInt16LE(localHeaderOffset + 26)
+        const localExtraLength = buffer.readUInt16LE(localHeaderOffset + 28)
+        const dataStart = localHeaderOffset + 30 + localNameLength + localExtraLength
+        const dataEnd = dataStart + compressedSize
+        if (dataEnd > buffer.length) {
+            throw new Error(`Truncated ZIP file payload for "${entryName}": ${archivePath}`)
+        }
+
+        const compressedPayload = buffer.subarray(dataStart, dataEnd)
+        let content
+        if (compressionMethod === 0) {
+            content = compressedPayload
+        } else if (compressionMethod === 8) {
+            content = zlib.inflateRawSync(compressedPayload)
+        } else {
+            throw new Error(`Unsupported ZIP compression method ${compressionMethod} for "${entryName}"`)
+        }
+
+        if (content.length !== uncompressedSize) {
+            throw new Error(
+                `ZIP size mismatch for "${entryName}": expected ${uncompressedSize} bytes, got ${content.length}`
+            )
+        }
+        if (typeof zlib.crc32 === 'function') {
+            const actualCrc32 = zlib.crc32(content) >>> 0
+            if (actualCrc32 !== expectedCrc32) {
+                throw new Error(`ZIP CRC32 mismatch for "${entryName}"`)
+            }
+        }
+
+        fs.mkdirSync(path.dirname(targetPath), { recursive: true })
+        fs.writeFileSync(targetPath, content)
+    }
+}
+
+export function extractArchive(archivePath, destDir) {
     fs.mkdirSync(destDir, { recursive: true })
     const isZip = archivePath.endsWith('.zip')
 
     if (isZip) {
-        if (process.platform === 'win32') {
-            execSync(`powershell -Command "Expand-Archive -Path '${archivePath}' -DestinationPath '${destDir}' -Force"`, { stdio: 'pipe' })
-        } else {
-            try {
-                execSync(`unzip -q -o "${archivePath}" -d "${destDir}"`, { stdio: 'pipe' })
-            } catch {
-                // Fallback to tar if unzip is missing (tar on macOS/Linux/BSD handles zip)
-                execSync(`tar -xf "${archivePath}" -C "${destDir}"`, { stdio: 'pipe' })
-            }
-        }
+        extractZipArchive(archivePath, destDir)
     } else {
         execSync(`tar -xzf "${archivePath}" -C "${destDir}"`, { stdio: 'pipe' })
     }
@@ -197,7 +350,19 @@ async function main() {
     }
 }
 
-main().catch((err) => {
-    console.error('[binaries] Failed to download native binaries:', err)
-    process.exit(1)
-})
+function isExecutedDirectly() {
+    if (!process.argv[1]) return false
+    const entryPath = path.resolve(process.argv[1])
+    const currentPath = path.resolve(fileURLToPath(import.meta.url))
+    if (process.platform === 'win32') {
+        return entryPath.toLowerCase() === currentPath.toLowerCase()
+    }
+    return entryPath === currentPath
+}
+
+if (isExecutedDirectly()) {
+    main().catch((err) => {
+        console.error('[binaries] Failed to download native binaries:', err)
+        process.exit(1)
+    })
+}
