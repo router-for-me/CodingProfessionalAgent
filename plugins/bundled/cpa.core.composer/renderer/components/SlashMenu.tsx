@@ -1,5 +1,12 @@
 import type { KeyboardEvent } from 'react'
-import { cn, useTranslation } from '@cpa/plugin-ui'
+import {
+    cn,
+    getSkillUsageCount,
+    Pin,
+    useTranslation,
+    type PinnedSkillsInput,
+    type SkillUsageCountsInput,
+} from '@cpa/plugin-ui'
 import type { ActionContribution } from '@cpa/plugin-api'
 import type { PromptTemplate, Skill } from '../types.js'
 import {
@@ -17,6 +24,7 @@ export interface SlashSuggestion {
     description: string
     insertText: string
     disabled?: boolean
+    pinned?: boolean
     aliases?: readonly string[]
     action?: 'compact' | 'model' | (string & {})
 }
@@ -33,6 +41,8 @@ export interface BuildSlashSuggestionsInput {
     includeSkills?: boolean
     skillsOnly?: boolean
     hideModelCommand?: boolean
+    usageCounts?: SkillUsageCountsInput
+    pinnedSkills?: PinnedSkillsInput
 }
 
 export interface BuildSlashSuggestionsResult {
@@ -214,14 +224,40 @@ export function buildSlashSuggestionsWithDiagnostics(
     }
 
     if (input.includeSkills) {
-        for (const skill of input.skills) {
+        const pinnedSet = new Set<string>()
+        if (input.pinnedSkills) {
+            for (const entry of input.pinnedSkills) {
+                const normalized = String(entry ?? '').trim().toLowerCase()
+                if (normalized) pinnedSet.add(normalized)
+            }
+        }
+        const shouldSortSkills =
+            input.pinnedSkills !== undefined || input.usageCounts !== undefined
+        const orderedSkills = shouldSortSkills
+            ? [...input.skills].sort((a, b) => {
+                  const pinnedA = pinnedSet.has(a.name.trim().toLowerCase()) ? 1 : 0
+                  const pinnedB = pinnedSet.has(b.name.trim().toLowerCase()) ? 1 : 0
+                  if (pinnedB !== pinnedA) {
+                      return pinnedB - pinnedA
+                  }
+                  const countA = getSkillUsageCount(a.name, input.usageCounts)
+                  const countB = getSkillUsageCount(b.name, input.usageCounts)
+                  if (countB !== countA) {
+                      return countB - countA
+                  }
+                  return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+              })
+            : input.skills
+        for (const skill of orderedSkills) {
             if (!matchesQuery(query, skill.name, skill.description ?? '')) continue
+            const pinned = pinnedSet.has(skill.name.trim().toLowerCase())
             items.push({
                 id: slashOptionId('skill', skill.name, optionIndex++),
                 group: 'skill',
                 command: `/${skill.name}`,
                 description: skill.description ?? '',
                 insertText: `/skill:${skill.name} `,
+                ...(pinned ? { pinned: true } : {}),
             })
         }
     }
@@ -329,6 +365,7 @@ export function SlashMenu({
                         type="button"
                         role="option"
                         aria-selected={selected}
+                        data-pinned={item.pinned ? 'true' : undefined}
                         onMouseDown={(event) => {
                             event.preventDefault()
                             onSelect(item)
@@ -343,6 +380,13 @@ export function SlashMenu({
                     >
                         <span className="shrink-0 text-[11px] text-[var(--text-muted)]">{groupLabel}</span>
                         <span className="shrink-0 font-mono text-[13px]">{item.command}</span>
+                        {item.pinned ? (
+                            <Pin
+                                className="size-3 shrink-0 fill-current text-[var(--accent-blue)]"
+                                strokeWidth={1.75}
+                                aria-hidden
+                            />
+                        ) : null}
                         {item.description ? (
                             <span className="min-w-0 flex-1 truncate text-right text-[11px] text-[var(--text-muted)]">
                                 {item.description}

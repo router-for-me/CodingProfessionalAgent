@@ -675,13 +675,73 @@ export interface SkillsSettings {
   defaultMode: SkillMode
   trigger?: SkillTrigger
   skills?: Record<string, SkillItemMode>
+  pinnedSkills?: string[]
 }
 
 export const DEFAULT_SKILLS_SETTINGS: SkillsSettings = Object.freeze({
   defaultMode: 'auto',
   trigger: '$',
   skills: Object.freeze({}),
+  pinnedSkills: Object.freeze([]) as unknown as string[],
 })
+
+export function normalizePinnedSkills(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (!trimmed) continue
+    const key = trimmed.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push(trimmed)
+  }
+  return result
+}
+
+export function normalizeSkillsSettings(raw: unknown): SkillsSettings {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return {
+      defaultMode: DEFAULT_SKILLS_SETTINGS.defaultMode,
+      trigger: DEFAULT_SKILLS_SETTINGS.trigger,
+      skills: {},
+      pinnedSkills: [],
+    }
+  }
+  const source = raw as Partial<Record<keyof SkillsSettings, unknown>>
+  const trigger: SkillTrigger =
+    source.trigger === '#' || source.trigger === '/'
+      ? source.trigger
+      : (DEFAULT_SKILLS_SETTINGS.trigger ?? '$')
+  const defaultMode: SkillMode =
+    source.defaultMode === 'explicit' || source.defaultMode === 'disabled'
+      ? source.defaultMode
+      : DEFAULT_SKILLS_SETTINGS.defaultMode
+  const skills: Record<string, SkillItemMode> = {}
+  if (
+    typeof source.skills === 'object' &&
+    source.skills !== null &&
+    !Array.isArray(source.skills)
+  ) {
+    for (const [key, val] of Object.entries(source.skills as Record<string, unknown>)) {
+      if (
+        typeof key === 'string' &&
+        key.trim().length > 0 &&
+        (val === 'default' || val === 'auto' || val === 'explicit' || val === 'disabled')
+      ) {
+        skills[key] = val
+      }
+    }
+  }
+  return {
+    trigger,
+    defaultMode,
+    skills,
+    pinnedSkills: normalizePinnedSkills(source.pinnedSkills),
+  }
+}
 
 export type EditorSendShortcut = 'enter' | 'cmdEnter'
 export type EditorFollowUpMode = 'queue' | 'steer'

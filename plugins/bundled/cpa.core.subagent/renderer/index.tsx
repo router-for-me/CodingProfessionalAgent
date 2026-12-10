@@ -264,7 +264,7 @@ export const subagentRendererEntry = definePluginEntry({
                     {
                         id: 'skillList',
                         labelKey: 'settings.skills.listSection',
-                        keywords: ['skill list', 'skills'],
+                        keywords: ['skill list', 'skills', 'pin', 'pinned', '置顶'],
                     },
                 ],
             },

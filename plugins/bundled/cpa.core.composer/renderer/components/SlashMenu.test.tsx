@@ -230,6 +230,36 @@ describe('buildSlashSuggestions', () => {
         })
         expect(matchEnModPrefixInZh.map((item) => item.command)).toEqual(['/模型'])
     })
+
+    it('pins skills to the top of the slash skill list and sorts pinned skills by usage frequency descending', () => {
+        const items = buildSlashSuggestions({
+            query: '',
+            skills: [
+                { name: 'alpha', description: 'A', disableModelInvocation: false },
+                { name: 'beta', description: 'B', disableModelInvocation: false },
+                { name: 'gamma', description: 'G', disableModelInvocation: false },
+                { name: 'delta', description: 'D', disableModelInvocation: false },
+            ] as any,
+            prompts: [],
+            includeSkills: true,
+            skillsOnly: true,
+            pinnedSkills: ['alpha', 'gamma'],
+            usageCounts: { beta: 999, delta: 500, gamma: 25, alpha: 5 },
+        })
+
+        expect(items.map((item) => item.command)).toEqual([
+            '/gamma',
+            '/alpha',
+            '/beta',
+            '/delta',
+        ])
+        expect(items.map((item) => Boolean(item.pinned))).toEqual([
+            true,
+            true,
+            false,
+            false,
+        ])
+    })
 })
 
 describe('SlashMenu', () => {

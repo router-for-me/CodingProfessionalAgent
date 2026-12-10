@@ -1442,6 +1442,83 @@ describe('Composer $ skill picker', () => {
         expect(screen.getByText('Gh Issue')).toBeInTheDocument()
         expect(screen.queryByText('Beta')).not.toBeInTheDocument()
     })
+
+    it('always pins configured skills at the top of the composer skill dropdown sorted by usage frequency descending', async () => {
+        const user = userEvent.setup()
+        const customSkills = [
+            { name: 'zeta', description: 'Z', filePath: '/skills/zeta/SKILL.md' },
+            { name: 'alpha', description: 'A', filePath: '/skills/alpha/SKILL.md' },
+            { name: 'beta', description: 'B', filePath: '/skills/beta/SKILL.md' },
+            { name: 'gamma', description: 'G', filePath: '/skills/gamma/SKILL.md' },
+        ]
+        settingsState = {
+            ...settingsState,
+            skills: {
+                defaultMode: 'auto',
+                trigger: '$',
+                pinnedSkills: ['zeta', 'alpha'],
+            },
+        }
+        const usageCounts = { beta: 200, gamma: 100, alpha: 15, zeta: 3 }
+
+        render(
+            <Composer
+                onSend={() => undefined}
+                skills={customSkills as any}
+                skillUsageCounts={usageCounts}
+            />,
+        )
+
+        const textarea = screen.getByTestId('composer-input')
+        await user.type(textarea, '$')
+
+        const options = screen.getAllByRole('option')
+        expect(options.map((o) => o.textContent)).toEqual([
+            expect.stringContaining('Alpha'),
+            expect.stringContaining('Zeta'),
+            expect.stringContaining('Beta'),
+            expect.stringContaining('Gamma'),
+        ])
+        expect(options[0]).toHaveAttribute('data-pinned', 'true')
+        expect(options[1]).toHaveAttribute('data-pinned', 'true')
+        expect(options[2]).not.toHaveAttribute('data-pinned')
+    })
+
+    it('keeps pinned skills at the top sorted by usage frequency descending when trigger is /', async () => {
+        const user = userEvent.setup()
+        const customSkills = [
+            { name: 'zeta', description: 'Z', filePath: '/skills/zeta/SKILL.md' },
+            { name: 'alpha', description: 'A', filePath: '/skills/alpha/SKILL.md' },
+            { name: 'beta', description: 'B', filePath: '/skills/beta/SKILL.md' },
+        ]
+        settingsState = {
+            ...settingsState,
+            skills: {
+                defaultMode: 'auto',
+                trigger: '/',
+                pinnedSkills: ['zeta', 'alpha'],
+            },
+        }
+        const usageCounts = { beta: 300, alpha: 20, zeta: 5 }
+
+        render(
+            <Composer
+                onSend={() => undefined}
+                skills={customSkills as any}
+                skillUsageCounts={usageCounts}
+            />,
+        )
+
+        const textarea = screen.getByTestId('composer-input')
+        await user.type(textarea, 'run /')
+
+        const options = screen.getAllByRole('option')
+        expect(options.map((o) => o.textContent)).toEqual([
+            expect.stringContaining('/alpha'),
+            expect.stringContaining('/zeta'),
+            expect.stringContaining('/beta'),
+        ])
+    })
 })
 
 describe('Composer attachments', () => {

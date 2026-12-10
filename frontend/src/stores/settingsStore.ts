@@ -9,6 +9,7 @@ import {
   DEFAULT_SUBAGENT_SETTINGS,
   DEFAULT_BOT_SETTINGS,
   DEFAULT_SKILLS_SETTINGS,
+  normalizePinnedSkills,
   DEFAULT_EDITOR_SETTINGS,
   DEFAULT_SYSTEM_PROMPT_ENHANCEMENT_SETTINGS,
   normalizeBotSettings,
@@ -446,6 +447,9 @@ export const useSettingsStore = create<SettingsState>((set) => ({
         skills: {
           ...(state.settings.skills ?? DEFAULT_SKILLS_SETTINGS),
           ...partial,
+          ...(partial.pinnedSkills !== undefined
+            ? { pinnedSkills: normalizePinnedSkills(partial.pinnedSkills) }
+            : {}),
         },
       },
     })),
@@ -624,6 +628,9 @@ export const useSettingsStore = create<SettingsState>((set) => ({
             typeof partial.skills.skills === 'object' && partial.skills.skills !== null
               ? { ...(state.settings.skills?.skills ?? {}), ...partial.skills.skills }
               : (state.settings.skills?.skills ?? DEFAULT_SKILLS_SETTINGS.skills ?? {}),
+          pinnedSkills: Array.isArray(partial.skills.pinnedSkills)
+            ? normalizePinnedSkills(partial.skills.pinnedSkills)
+            : [...(state.settings.skills?.pinnedSkills ?? DEFAULT_SKILLS_SETTINGS.pinnedSkills ?? [])],
         }
       }
       if (partial.editor) {

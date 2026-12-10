@@ -16,6 +16,7 @@ import {
     foldSkillInputPaste,
     getSkillUsageCount,
     isSkillChipSelected,
+    isSkillPinned,
     isTypingReplacementKey,
     matchPastedSkillChip,
     resolveVerticalMenuPlacement,
@@ -361,6 +362,85 @@ describe('buildSkillSuggestions', () => {
         expect(items[0]?.id).toBe(skillOptionId('alpha', 0))
         expect(items[0]?.description).toBe('first')
     })
+
+    it('always places pinned skills at the top and sorts pinned skills by usage frequency descending', () => {
+        const sampleSkills = [
+            { name: 'zeta', description: 'Z', filePath: '/skills/zeta/SKILL.md' },
+            { name: 'alpha', description: 'A', filePath: '/skills/alpha/SKILL.md' },
+            { name: 'beta', description: 'B', filePath: '/skills/beta/SKILL.md' },
+            { name: 'gamma', description: 'G', filePath: '/skills/gamma/SKILL.md' },
+            { name: 'delta', description: 'D', filePath: '/skills/delta/SKILL.md' },
+        ]
+
+        const items = buildSkillSuggestions({
+            query: '',
+            skills: sampleSkills as any,
+            pinnedSkills: ['zeta', 'delta', 'gamma'],
+            usageCounts: {
+                alpha: 500,
+                beta: 300,
+                gamma: 20,
+                zeta: 5,
+                delta: 5,
+            },
+        })
+
+        // Pinned skills always first: gamma (20), then delta (5) before zeta (5) alphabetically.
+        // Unpinned skills follow: alpha (500), beta (300).
+        expect(items.map((item) => item.name)).toEqual([
+            'gamma',
+            'delta',
+            'zeta',
+            'alpha',
+            'beta',
+        ])
+        expect(items.map((item) => Boolean(item.pinned))).toEqual([
+            true,
+            true,
+            true,
+            false,
+            false,
+        ])
+    })
+
+    it('preserves pinned-first and usage-frequency-descending order when filtering with a query', () => {
+        const sampleSkills = [
+            { name: 'issue-hot', description: 'Hot', filePath: '/skills/1/SKILL.md' },
+            { name: 'issue-low-pin', description: 'Low Pin', filePath: '/skills/2/SKILL.md' },
+            { name: 'issue-high-pin', description: 'High Pin', filePath: '/skills/3/SKILL.md' },
+            { name: 'other-pin', description: 'Other', filePath: '/skills/4/SKILL.md' },
+        ]
+
+        const items = buildSkillSuggestions({
+            query: 'issue',
+            skills: sampleSkills as any,
+            pinnedSkills: new Set(['ISSUE-LOW-PIN', 'issue-high-pin', 'other-pin']),
+            usageCounts: {
+                'issue-hot': 999,
+                'issue-high-pin': 12,
+                'issue-low-pin': 2,
+            },
+        })
+
+        expect(items.map((item) => item.name)).toEqual([
+            'issue-high-pin',
+            'issue-low-pin',
+            'issue-hot',
+        ])
+        expect(items[0]?.pinned).toBe(true)
+        expect(items[1]?.pinned).toBe(true)
+        expect(items[2]?.pinned).toBeUndefined()
+    })
+})
+
+describe('isSkillPinned', () => {
+    it('handles undefined, arrays, and sets with case-insensitivity', () => {
+        expect(isSkillPinned('gh-issue')).toBe(false)
+        expect(isSkillPinned('GH-Issue', ['gh-issue'])).toBe(true)
+        expect(isSkillPinned('gh-issue', ['  GH-ISSUE  '])).toBe(true)
+        expect(isSkillPinned('GH-Issue', new Set(['gh-issue']))).toBe(true)
+        expect(isSkillPinned('other', ['gh-issue'])).toBe(false)
+    })
 })
 
 describe('getSkillUsageCount', () => {
@@ -576,6 +656,28 @@ describe('SkillMenu', () => {
         const options = screen.getAllByRole('option')
         fireEvent.mouseEnter(options[1]!)
         expect(onActiveIndexChange).not.toHaveBeenCalled()
+    })
+
+    it('marks pinned options with data-pinned attribute', () => {
+        const pinnedSuggestions = buildSkillSuggestions({
+            query: '',
+            skills: skills as any,
+            pinnedSkills: ['zeta'],
+        })
+        render(
+            <SkillMenu
+                suggestions={pinnedSuggestions}
+                activeIndex={0}
+                onActiveIndexChange={() => undefined}
+                onSelect={() => undefined}
+                onClose={() => undefined}
+            />,
+        )
+
+        const options = screen.getAllByRole('option')
+        expect(options[0]).toHaveAttribute('data-pinned', 'true')
+        expect(options[0]?.textContent).toContain('Zeta')
+        expect(options[1]).not.toHaveAttribute('data-pinned')
     })
 })
 

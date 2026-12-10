@@ -656,7 +656,9 @@ export function ScheduledCreateDrawer({
     const navigate = useNavigate()
     const hostServices = useHostServices()
     const usageCounts = useSkillUsageCounts()
-    const trigger = useSettings().skills?.trigger ?? '$'
+    const skillsSettings = useSettings().skills
+    const trigger = skillsSettings?.trigger ?? '$'
+    const pinnedSkills = skillsSettings?.pinnedSkills
     const promptEditorRef = useRef<HTMLDivElement>(null)
     const [initialReferences, setInitialReferences] = useState<{ start: number; name: string }[] | undefined>()
     const reactId = useId()
@@ -899,11 +901,12 @@ export function ScheduledCreateDrawer({
             query: skillQuery,
             skills,
             usageCounts,
+            pinnedSkills,
         }).map((item, index) => ({
             ...item,
             id: `${skillListboxId}-opt-${index}-${item.name}`,
         }))
-    }, [skills, skillListboxId, skillQuery, usageCounts])
+    }, [pinnedSkills, skills, skillListboxId, skillQuery, usageCounts])
 
     const showSkillMenu =
         skillMenuOpen && skillQuery !== null && skillSuggestions.length > 0

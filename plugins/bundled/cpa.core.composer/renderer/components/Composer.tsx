@@ -920,6 +920,9 @@ const BaseComposer = memo(function BaseComposer({
     const isProcessingAttachments = processingCount > 0
 
     const skillTrigger = skillsSettings.trigger ?? '$'
+    const pinnedSkills = skillsSettings.pinnedSkills
+    const storeUsageCounts = useSkillUsageCounts()
+    const effectiveUsageCounts = skillUsageCountsProp ?? storeUsageCounts
     const commandQuery = getSlashQuery(draft)
     const slashQuery = commandQuery ?? (skillTrigger === '/' ? getSkillQuery(draft, draftCursor, '/') : null)
     const slashSkillsOnly = commandQuery === null
@@ -943,6 +946,8 @@ const BaseComposer = memo(function BaseComposer({
                   modelName,
                   modelDescription,
                   hideModelCommand: isBotSession,
+                  usageCounts: effectiveUsageCounts,
+                  pinnedSkills,
               })
     const previewHasMatches = previewBuild.suggestions.length > 0
     const menuActuallyOpen =
@@ -976,6 +981,8 @@ const BaseComposer = memo(function BaseComposer({
                       modelName,
                       modelDescription,
                       hideModelCommand: isBotSession,
+                      usageCounts: effectiveUsageCounts,
+                      pinnedSkills,
                   })
 
     const slashSuggestions: SlashSuggestion[] = slashBuild.suggestions.map(
@@ -1004,8 +1011,6 @@ const BaseComposer = memo(function BaseComposer({
 
     const skillQuery = showSlashMenu || skillTrigger === '/' ? null : getSkillQuery(draft, draftCursor, skillTrigger)
     const previewSkillResources = skillFrozenRef.current ?? activeSkills
-    const storeUsageCounts = useSkillUsageCounts()
-    const effectiveUsageCounts = skillUsageCountsProp ?? storeUsageCounts
 
     const previewSkillSuggestions =
         skillQuery === null
@@ -1014,6 +1019,7 @@ const BaseComposer = memo(function BaseComposer({
                   query: skillQuery,
                   skills: previewSkillResources,
                   usageCounts: effectiveUsageCounts,
+                  pinnedSkills,
               })
     const skillMenuHasMatches = previewSkillSuggestions.length > 0
     const skillMenuActuallyOpen =
@@ -1037,6 +1043,7 @@ const BaseComposer = memo(function BaseComposer({
                       query: skillQuery,
                       skills: finalSkillResources,
                       usageCounts: effectiveUsageCounts,
+                      pinnedSkills,
                   })
     const skillSuggestions: SkillSuggestion[] = skillBuild.map((item, index) => ({
         ...item,

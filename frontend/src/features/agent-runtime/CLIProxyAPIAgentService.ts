@@ -1502,6 +1502,10 @@ export class CLIProxyAPIAgentService implements AgentService {
                     ...(this.latestSnapshot?.skillsSettings?.skills ?? {}),
                     ...(input.skillsSettings?.skills ?? {}),
                 },
+                pinnedSkills:
+                    input.skillsSettings?.pinnedSkills ??
+                    this.latestSnapshot?.skillsSettings?.pinnedSkills ??
+                    DEFAULT_SKILLS_SETTINGS.pinnedSkills,
             }
 
             const gitSettings =

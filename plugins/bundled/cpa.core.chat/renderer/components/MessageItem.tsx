@@ -439,6 +439,7 @@ export const UserMessageRenderer = memo(function UserMessageRenderer(
     const usageCounts = useSkillUsageCounts()
     const settings = useSettings()
     const trigger = settings.skills?.trigger ?? '$'
+    const pinnedSkills = settings.skills?.pinnedSkills
     const sendShortcut = settings.editor?.sendShortcut ?? 'cmdEnter'
 
     const isBotSession = resolveIsBotSession(message, props.isBotSession, services)
@@ -465,11 +466,12 @@ export const UserMessageRenderer = memo(function UserMessageRenderer(
             query: skillQuery,
             skills: composerSkills,
             usageCounts,
+            pinnedSkills,
         }).map((item, index) => ({
             ...item,
             id: `${skillListboxId}-opt-${index}-${item.name}`,
         }))
-    }, [composerSkills, skillListboxId, skillQuery, usageCounts])
+    }, [composerSkills, pinnedSkills, skillListboxId, skillQuery, usageCounts])
     const showSkillMenu =
         isEditing && skillMenuOpen && skillQuery !== null && skillSuggestions.length > 0
     const activeSkillOptionId = showSkillMenu

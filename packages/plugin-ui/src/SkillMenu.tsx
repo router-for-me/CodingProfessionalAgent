@@ -5,7 +5,7 @@ import {
     type KeyboardEvent,
     type ReactElement,
 } from 'react'
-import { Box } from 'lucide-react'
+import { Box, Pin } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { cn } from './cn.js'
 import { formatSkillDisplayName } from './skillDraft.js'
@@ -19,6 +19,7 @@ export interface SkillSuggestion {
     description: string
     insertText: string
     source: SkillSource
+    pinned?: boolean
 }
 
 export interface ComposerSkillChip {
@@ -35,6 +36,8 @@ export type SkillUsageCountsInput =
     | Map<string, number>
     | readonly { name: string; count: number }[]
 
+export type PinnedSkillsInput = readonly string[] | ReadonlySet<string>
+
 export interface SkillSuggestionSkill {
     name: string
     description?: string
@@ -45,6 +48,7 @@ export interface BuildSkillSuggestionsInput {
     query: string
     skills: readonly SkillSuggestionSkill[]
     usageCounts?: SkillUsageCountsInput
+    pinnedSkills?: PinnedSkillsInput
 }
 
 export type SkillMenuPlacement = 'above' | 'below'
@@ -165,6 +169,38 @@ export function getSkillUsageCount(
     return typeof val === 'number' && !isNaN(val) ? Math.max(0, val) : 0
 }
 
+function buildPinnedSkillSet(pinnedSkills?: PinnedSkillsInput): Set<string> {
+    const pinnedSet = new Set<string>()
+    if (!pinnedSkills) return pinnedSet
+    for (const entry of pinnedSkills) {
+        const normalized = String(entry ?? '').trim().toLowerCase()
+        if (normalized) {
+            pinnedSet.add(normalized)
+        }
+    }
+    return pinnedSet
+}
+
+export function isSkillPinned(
+    name: string,
+    pinnedSkills?: PinnedSkillsInput,
+): boolean {
+    if (!pinnedSkills) return false
+    const key = String(name ?? '').trim().toLowerCase()
+    if (!key) return false
+    if (pinnedSkills instanceof Set) {
+        if (pinnedSkills.has(key) || pinnedSkills.has(name)) return true
+        for (const entry of pinnedSkills) {
+            if (String(entry ?? '').trim().toLowerCase() === key) return true
+        }
+        return false
+    }
+    for (const entry of pinnedSkills) {
+        if (String(entry ?? '').trim().toLowerCase() === key) return true
+    }
+    return false
+}
+
 function matchesSkillQuery(query: string, name: string): boolean {
     if (!query) return true
     const q = query.toLowerCase()
@@ -177,7 +213,13 @@ export function buildSkillSuggestions(
 ): SkillSuggestion[] {
     const query = (input.query ?? '').toLowerCase()
     const seen = new Set<string>()
+    const pinnedSet = buildPinnedSkillSet(input.pinnedSkills)
     const skills = [...input.skills].sort((a, b) => {
+        const pinnedA = pinnedSet.has(a.name.trim().toLowerCase()) ? 1 : 0
+        const pinnedB = pinnedSet.has(b.name.trim().toLowerCase()) ? 1 : 0
+        if (pinnedB !== pinnedA) {
+            return pinnedB - pinnedA
+        }
         const countA = getSkillUsageCount(a.name, input.usageCounts)
         const countB = getSkillUsageCount(b.name, input.usageCounts)
         if (countB !== countA) {
@@ -188,10 +230,11 @@ export function buildSkillSuggestions(
 
     const items: SkillSuggestion[] = []
     for (const skill of skills) {
-        const key = skill.name.toLowerCase()
+        const key = skill.name.trim().toLowerCase()
         if (seen.has(key)) continue
         seen.add(key)
         if (!matchesSkillQuery(query, skill.name)) continue
+        const pinned = pinnedSet.has(key)
         items.push({
             id: skillOptionId(skill.name, items.length),
             name: skill.name,
@@ -199,6 +242,7 @@ export function buildSkillSuggestions(
             description: skill.description ?? '',
             insertText: `$${skill.name} `,
             source: skillSourceFromPath(skill.filePath ?? ''),
+            ...(pinned ? { pinned: true } : {}),
         })
     }
     return items
@@ -492,6 +536,7 @@ export function SkillMenu({
                         type="button"
                         role="option"
                         aria-selected={selected}
+                        data-pinned={item.pinned ? 'true' : undefined}
                         onMouseDown={(event) => {
                             event.preventDefault()
                             onActiveIndexChange(index)
@@ -520,6 +565,13 @@ export function SkillMenu({
                                 </span>
                             ) : null}
                         </span>
+                        {item.pinned ? (
+                            <Pin
+                                className="size-3 shrink-0 fill-current text-[var(--accent-blue)]"
+                                strokeWidth={1.75}
+                                aria-hidden
+                            />
+                        ) : null}
                         <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
                             {t(`skill.source.${item.source}`, {
                                 defaultValue:

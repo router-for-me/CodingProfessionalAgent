@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
     Folder,
+    Pin,
     Search,
 } from 'lucide-react'
 import {
     cn,
     CustomSelect,
+    getSkillUsageCount,
+    isSkillPinned,
     SettingsCard,
     SettingsRow,
     SettingsSection,
@@ -18,7 +21,11 @@ import type {
     SkillsSettings,
     SkillTrigger,
 } from '@cpa/plugin-api'
-import { DEFAULT_SKILLS_SETTINGS, getAppConfigDirName } from '@cpa/plugin-api'
+import {
+    DEFAULT_SKILLS_SETTINGS,
+    getAppConfigDirName,
+    normalizePinnedSkills,
+} from '@cpa/plugin-api'
 
 export interface SkillItem {
     name: string
@@ -73,14 +80,18 @@ function base64ToUtf8(base64: string): string {
 interface SkillSettingRowProps {
     skill: SkillItem
     configuredMode: SkillItemMode
+    isPinned: boolean
     last?: boolean
+    onTogglePin: () => void
     onChangeMode: (mode: SkillItemMode) => void
 }
 
 function SkillSettingRow({
     skill,
     configuredMode,
+    isPinned,
     last = false,
+    onTogglePin,
     onChangeMode,
 }: SkillSettingRowProps) {
     const { t } = useTranslation()
@@ -153,7 +164,52 @@ function SkillSettingRow({
                 </div>
             </div>
 
-            <div className="shrink-0 self-start sm:self-center">
+            <div className="flex shrink-0 items-center gap-2 self-start sm:self-center">
+                <button
+                    type="button"
+                    aria-pressed={isPinned}
+                    aria-label={
+                        isPinned
+                            ? t('settings.skills.unpinSkill', {
+                                  defaultValue: `取消置顶 ${skill.name}`,
+                                  name: skill.name,
+                              })
+                            : t('settings.skills.pinSkill', {
+                                  defaultValue: `置顶 ${skill.name}`,
+                                  name: skill.name,
+                              })
+                    }
+                    title={
+                        isPinned
+                            ? t('settings.skills.unpinSkill', {
+                                  defaultValue: `取消置顶 ${skill.name}`,
+                                  name: skill.name,
+                              })
+                            : t('settings.skills.pinSkill', {
+                                  defaultValue: `置顶 ${skill.name}`,
+                                  name: skill.name,
+                              })
+                    }
+                    onClick={onTogglePin}
+                    className={cn(
+                        'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] font-[inherit] transition-colors outline-none',
+                        'focus-visible:ring-2 focus-visible:ring-[var(--accent-blue)]/40',
+                        isPinned
+                            ? 'border-[var(--accent-blue)]/40 bg-[var(--accent-blue)]/10 text-[var(--accent-blue)] hover:bg-[var(--accent-blue)]/15'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-sidebar-hover)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]',
+                    )}
+                >
+                    <Pin
+                        className={cn('size-3.5 shrink-0', isPinned && 'fill-current')}
+                        aria-hidden
+                    />
+                    <span>
+                        {isPinned
+                            ? t('settings.skills.pinned', '已置顶')
+                            : t('settings.skills.pin', '置顶')}
+                    </span>
+                </button>
+
                 <CustomSelect<SkillItemMode>
                     value={configuredMode}
                     onChange={onChangeMode}
@@ -180,6 +236,9 @@ export function SkillsSection() {
         const available = services?.skillUsage?.getAvailableSkills?.()
         return Array.isArray(available) ? available : []
     })
+    const [usageCounts, setUsageCounts] = useState<Record<string, number>>(
+        () => services?.skillUsage?.getSnapshot?.() ?? {},
+    )
 
     // Subscribe to settings changes
     useEffect(() => {
@@ -197,6 +256,17 @@ export function SkillsSection() {
             if (Array.isArray(available)) {
                 setSkills(available)
             }
+        })
+    }, [services?.skillUsage])
+
+    // Subscribe to skill usage frequency updates so pinned skills mirror composer ordering
+    useEffect(() => {
+        const skillUsage = services?.skillUsage
+        if (!skillUsage) return
+        void skillUsage.fetchUsageCounts?.().catch(() => {})
+        if (!skillUsage.subscribe) return
+        return skillUsage.subscribe(() => {
+            setUsageCounts(skillUsage.getSnapshot?.() ?? {})
         })
     }, [services?.skillUsage])
 
@@ -303,7 +373,10 @@ export function SkillsSection() {
 
     const updateSkillsSettings = useCallback(
         (updater: (prev: SkillsSettings) => SkillsSettings) => {
-            const current = settingsSnapshot.skills ?? DEFAULT_SKILLS_SETTINGS
+            const current =
+                services?.settings?.getSnapshot?.()?.skills ??
+                settingsSnapshot.skills ??
+                DEFAULT_SKILLS_SETTINGS
             const next = updater(current)
             if (services?.settings?.setSkillsSettings) {
                 services.settings.setSkillsSettings(next)
@@ -320,6 +393,31 @@ export function SkillsSection() {
                 ...prev,
                 defaultMode: mode,
             }))
+        },
+        [updateSkillsSettings],
+    )
+
+    const pinnedSkills = useMemo(
+        () => normalizePinnedSkills(skillsSettings.pinnedSkills),
+        [skillsSettings.pinnedSkills],
+    )
+
+    const handleTogglePinSkill = useCallback(
+        (skillName: string) => {
+            updateSkillsSettings((prev) => {
+                const currentPinned = normalizePinnedSkills(prev.pinnedSkills)
+                const key = skillName.trim().toLowerCase()
+                const alreadyPinned = currentPinned.some(
+                    (entry) => entry.toLowerCase() === key,
+                )
+                const nextPinned = alreadyPinned
+                    ? currentPinned.filter((entry) => entry.toLowerCase() !== key)
+                    : [...currentPinned, skillName]
+                return {
+                    ...prev,
+                    pinnedSkills: nextPinned,
+                }
+            })
         },
         [updateSkillsSettings],
     )
@@ -344,15 +442,34 @@ export function SkillsSection() {
 
     const filteredSkills = useMemo(() => {
         const query = searchQuery.trim().toLowerCase()
-        if (!query) return skills
-        return skills.filter(
-            (skill) =>
-                skill.name.toLowerCase().includes(query) ||
-                (skill.description && skill.description.toLowerCase().includes(query)) ||
-                (skill.baseDir && skill.baseDir.toLowerCase().includes(query)) ||
-                (skill.filePath && skill.filePath.toLowerCase().includes(query)),
-        )
-    }, [skills, searchQuery])
+        const matched = query
+            ? skills.filter(
+                  (skill) =>
+                      skill.name.toLowerCase().includes(query) ||
+                      (skill.description && skill.description.toLowerCase().includes(query)) ||
+                      (skill.baseDir && skill.baseDir.toLowerCase().includes(query)) ||
+                      (skill.filePath && skill.filePath.toLowerCase().includes(query)),
+              )
+            : [...skills]
+        if (pinnedSkills.length === 0) return matched
+        const pinnedSet = new Set(pinnedSkills.map((name) => name.toLowerCase()))
+        return matched.sort((a, b) => {
+            const pinnedA = pinnedSet.has(a.name.trim().toLowerCase()) ? 1 : 0
+            const pinnedB = pinnedSet.has(b.name.trim().toLowerCase()) ? 1 : 0
+            if (pinnedB !== pinnedA) {
+                return pinnedB - pinnedA
+            }
+            if (pinnedA === 1) {
+                const countA = getSkillUsageCount(a.name, usageCounts)
+                const countB = getSkillUsageCount(b.name, usageCounts)
+                if (countB !== countA) {
+                    return countB - countA
+                }
+                return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+            }
+            return 0
+        })
+    }, [skills, searchQuery, pinnedSkills, usageCounts])
 
     return (
         <div className="mx-auto w-full max-w-[760px] space-y-6 px-8 pt-8 pb-12">
@@ -455,13 +572,16 @@ export function SkillsSection() {
                         filteredSkills.map((skill, index) => {
                             const configuredMode =
                                 skillsSettings.skills?.[skill.name] ?? 'default'
+                            const isPinned = isSkillPinned(skill.name, pinnedSkills)
                             const isLast = index === filteredSkills.length - 1
                             return (
                                 <SkillSettingRow
                                     key={skill.name}
                                     skill={skill}
                                     configuredMode={configuredMode}
+                                    isPinned={isPinned}
                                     last={isLast}
+                                    onTogglePin={() => handleTogglePinSkill(skill.name)}
                                     onChangeMode={(mode) =>
                                         handleSkillModeChange(skill.name, mode)
                                     }

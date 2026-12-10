@@ -32,11 +32,13 @@ describe('SkillsSection', () => {
     let mockSetSkillsSettings: ReturnType<typeof vi.fn>
     let mockOpenSettings: ReturnType<typeof vi.fn>
     let mockAvailableSkills: SkillItem[]
+    let mockUsageCounts: Record<string, number>
     let listeners: Set<(settings: AppSettings) => void>
 
     beforeEach(async () => {
         await i18n.changeLanguage('zh-CN')
         listeners = new Set()
+        mockUsageCounts = {}
         mockUpdate = vi.fn((patch: Partial<AppSettings>) => {
             mockSettings = { ...mockSettings, ...patch }
             listeners.forEach((l) => l(mockSettings))
@@ -78,6 +80,9 @@ describe('SkillsSection', () => {
                 getAvailableSkills: () => mockAvailableSkills,
                 subscribeAvailableSkills: vi.fn(() => () => {}),
                 setAvailableSkills: vi.fn(),
+                getSnapshot: () => mockUsageCounts,
+                subscribe: vi.fn(() => () => {}),
+                fetchUsageCounts: vi.fn().mockResolvedValue(mockUsageCounts),
             },
             ui: {
                 openSettings: mockOpenSettings,
@@ -207,5 +212,69 @@ describe('SkillsSection', () => {
                 skills: expect.objectContaining({ 'gh-issue': 'disabled' }),
             }),
         )
+    })
+
+    it('pins and unpins a skill and moves pinned skills to the top of the settings list', () => {
+        renderComponent()
+
+        const pinCodeReviewBtn = screen.getByRole('button', { name: '置顶 code-review' })
+        expect(pinCodeReviewBtn).toHaveAttribute('aria-pressed', 'false')
+
+        fireEvent.click(pinCodeReviewBtn)
+
+        expect(mockSetSkillsSettings).toHaveBeenCalledWith(
+            expect.objectContaining({
+                pinnedSkills: ['code-review'],
+            }),
+        )
+
+        const unpinCodeReviewBtn = screen.getByRole('button', { name: '取消置顶 code-review' })
+        expect(unpinCodeReviewBtn).toHaveAttribute('aria-pressed', 'true')
+        expect(unpinCodeReviewBtn.textContent).toContain('已置顶')
+
+        // Pinned skill is rendered first in the list
+        const modeSelects = screen.getAllByRole('combobox').slice(2)
+        expect(modeSelects.map((el) => el.getAttribute('aria-label'))).toEqual([
+            '为 code-review 选择使用模式',
+            '为 gh-issue 选择使用模式',
+            '为 fix-issue 选择使用模式',
+        ])
+
+        // Clicking again unpins the skill
+        fireEvent.click(unpinCodeReviewBtn)
+        expect(mockSetSkillsSettings).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+                pinnedSkills: [],
+            }),
+        )
+        expect(screen.getByRole('button', { name: '置顶 code-review' })).toHaveAttribute(
+            'aria-pressed',
+            'false',
+        )
+    })
+
+    it('orders multiple pinned skills by usage frequency descending at the top of the settings list', () => {
+        mockUsageCounts = {
+            'gh-issue': 500,
+            'code-review': 10,
+            'fix-issue': 40,
+        }
+        mockSettings = {
+            ...mockSettings,
+            skills: {
+                defaultMode: 'auto',
+                skills: {},
+                pinnedSkills: ['code-review', 'fix-issue'],
+            },
+        }
+
+        renderComponent()
+
+        const modeSelects = screen.getAllByRole('combobox').slice(2)
+        expect(modeSelects.map((el) => el.getAttribute('aria-label'))).toEqual([
+            '为 fix-issue 选择使用模式',
+            '为 code-review 选择使用模式',
+            '为 gh-issue 选择使用模式',
+        ])
     })
 })

@@ -32,6 +32,41 @@ describe('settingsStore', () => {
     expect(useSettingsStore.getState().settings.skills?.trigger).toBe('/')
   })
 
+  it('normalizes, updates, and hydrates pinnedSkills in skills settings', () => {
+    expect(useSettingsStore.getState().settings.skills?.pinnedSkills).toEqual([])
+
+    useSettingsStore.getState().setSkillsSettings({
+      pinnedSkills: ['  gh-issue  ', 'fix-issue', 'GH-ISSUE', ''],
+    })
+    expect(useSettingsStore.getState().settings.skills?.pinnedSkills).toEqual([
+      'gh-issue',
+      'fix-issue',
+    ])
+
+    // Partial hydration without pinnedSkills preserves existing pinnedSkills
+    useSettingsStore.getState().hydrate({ skills: { defaultMode: 'explicit' } })
+    expect(useSettingsStore.getState().settings.skills?.defaultMode).toBe('explicit')
+    expect(useSettingsStore.getState().settings.skills?.pinnedSkills).toEqual([
+      'gh-issue',
+      'fix-issue',
+    ])
+
+    // Full hydration with new pinnedSkills replaces and normalizes them
+    useSettingsStore.getState().hydrate({
+      skills: {
+        defaultMode: 'auto',
+        pinnedSkills: ['code-review', 'CODE-REVIEW', '  '],
+      },
+    })
+    expect(useSettingsStore.getState().settings.skills?.pinnedSkills).toEqual(['code-review'])
+
+    // Hydrating empty array clears all pinned skills
+    useSettingsStore.getState().hydrate({
+      skills: { defaultMode: 'auto', pinnedSkills: [] },
+    })
+    expect(useSettingsStore.getState().settings.skills?.pinnedSkills).toEqual([])
+  })
+
   it('hydrates preventSleep properly', () => {
     useSettingsStore.getState().hydrate({ preventSleep: false })
     expect(useSettingsStore.getState().settings.preventSleep).toBe(false)

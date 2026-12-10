@@ -14,6 +14,7 @@ import {
   DEFAULT_EDITOR_SETTINGS,
   normalizeBotSettings,
   normalizeCompactionThresholdPercent,
+  normalizeSkillsSettings,
   normalizeSystemPromptEnhancementSettings,
   type AppSettings,
   type CacheWarmingMode,
@@ -781,6 +782,7 @@ function normalizeSettings(
     worktrees: sanitizeWorktreeSettings(next.worktrees),
     subagents: sanitizeSubagentsSettings(next.subagents),
     bot: normalizeBotSettings(next.bot),
+    skills: normalizeSkillsSettings(next.skills),
     editor: sanitizeEditorSettings(next.editor),
     systemPromptEnhancement: normalizeSystemPromptEnhancementSettings(
       next.systemPromptEnhancement,
