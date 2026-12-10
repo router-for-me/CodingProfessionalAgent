@@ -327,6 +327,162 @@ describe('settingsStore', () => {
       })
     })
   })
+
+  describe('bot independent subagent settings', () => {
+    it('initializes with the 5 protected presets and prevents deleting them while supporting custom roles', () => {
+      const initial = useSettingsStore.getState().settings.bot?.subagentRoles ?? []
+      expect(initial.map((r) => r.id)).toEqual([
+        'bot-role-explore',
+        'bot-role-debug',
+        'bot-role-architect',
+        'bot-role-review',
+        'bot-role-code',
+      ])
+      expect(initial.map((r) => r.name)).toEqual(['探索', '调试', '架构', '审查', '编码'])
+      expect(initial.every((r) => r.preset === true)).toBe(true)
+
+      // Attempt to overwrite with empty list or missing presets restores all 5 protected presets
+      useSettingsStore.getState().setBotSettings({
+        subagentRoles: [
+          {
+            id: 'bot-role-code',
+            name: '编码',
+            description: 'Custom code prompt',
+            modelId: 'gpt-6.2-sol',
+            reasoningEffort: 'xhigh',
+          },
+          {
+            id: 'bot-custom-qa',
+            name: 'QA',
+            description: 'Run verification',
+            modelId: 'claude-sonnet-4-6',
+            reasoningEffort: 'medium',
+          },
+        ],
+      })
+
+      const updated = useSettingsStore.getState().settings.bot?.subagentRoles ?? []
+      expect(updated).toHaveLength(6)
+      expect(updated.slice(0, 5).map((r) => r.id)).toEqual([
+        'bot-role-explore',
+        'bot-role-debug',
+        'bot-role-architect',
+        'bot-role-review',
+        'bot-role-code',
+      ])
+      expect(updated.find((r) => r.id === 'bot-role-code')).toMatchObject({
+        modelId: 'gpt-6.2-sol',
+        reasoningEffort: 'xhigh',
+        description: 'Custom code prompt',
+        preset: true,
+      })
+      expect(updated[5]).toMatchObject({
+        id: 'bot-custom-qa',
+        name: 'QA',
+        modelId: 'claude-sonnet-4-6',
+        reasoningEffort: 'medium',
+      })
+
+      // Hydrating with partial/empty bot roles still guarantees the 5 presets exist
+      useSettingsStore.getState().hydrate({
+        bot: { subagentRoles: [] },
+      })
+      const hydrated = useSettingsStore.getState().settings.bot?.subagentRoles ?? []
+      expect(hydrated).toHaveLength(5)
+      expect(hydrated.every((r) => r.preset === true)).toBe(true)
+    })
+
+    it('avoids ID collisions on malformed entries, canonicalizes preset IDs case-insensitively, deduplicates custom IDs case-insensitively, and preserves revision', () => {
+      useSettingsStore.getState().setBotSettings({
+        revision: 7,
+        subagentRoles: [
+          {
+            id: '',
+            name: 'Missing ID First',
+            description: 'Recovered role',
+            modelId: 'gpt-5.5',
+            reasoningEffort: 'low',
+          },
+          {
+            id: 'bot-role-custom-1',
+            name: 'Explicit Custom 1',
+            description: 'Must not be swallowed by generated ID',
+            modelId: 'claude-sonnet-4-6',
+            reasoningEffort: 'high',
+          },
+          {
+            id: 'BOT-ROLE-CODE',
+            name: '编码-大写ID',
+            description: 'Canonicalized into built-in code preset',
+            modelId: 'gpt-6.2-sol',
+            reasoningEffort: 'xhigh',
+          },
+          {
+            id: 'Custom-Alpha',
+            name: 'Alpha 1',
+            description: 'First wins',
+            modelId: '',
+            reasoningEffort: 'default',
+          },
+          {
+            id: 'custom-alpha',
+            name: 'Alpha Duplicate',
+            description: 'Case-insensitive duplicate dropped',
+            modelId: '',
+            reasoningEffort: 'default',
+          },
+        ],
+      })
+
+      const bot = useSettingsStore.getState().settings.bot!
+      expect(bot.revision).toBe(7)
+      const roles = bot.subagentRoles
+      // 5 presets + 3 distinct custom roles (Missing ID First, Explicit Custom 1, Custom-Alpha)
+      expect(roles).toHaveLength(8)
+      expect(roles.slice(0, 5).map((r) => r.id)).toEqual([
+        'bot-role-explore',
+        'bot-role-debug',
+        'bot-role-architect',
+        'bot-role-review',
+        'bot-role-code',
+      ])
+      expect(roles.find((r) => r.id === 'bot-role-code')).toMatchObject({
+        name: '编码-大写ID',
+        modelId: 'gpt-6.2-sol',
+        reasoningEffort: 'xhigh',
+        preset: true,
+      })
+      expect(roles.some((r) => r.id === 'BOT-ROLE-CODE')).toBe(false)
+      expect(roles.find((r) => r.id === 'bot-role-custom-1')).toMatchObject({
+        name: 'Explicit Custom 1',
+        modelId: 'claude-sonnet-4-6',
+      })
+      const recovered = roles.find((r) => r.name === 'Missing ID First')
+      expect(recovered).toBeDefined()
+      expect(recovered?.id).not.toBe('bot-role-custom-1')
+      expect(roles.filter((r) => r.id.toLowerCase() === 'custom-alpha')).toHaveLength(1)
+      expect(roles.find((r) => r.id === 'Custom-Alpha')?.name).toBe('Alpha 1')
+    })
+
+    it('defaults bot.enabled to true and preserves enabled=false across setBotSettings and hydrate', () => {
+      expect(useSettingsStore.getState().settings.bot?.enabled).toBe(true)
+
+      useSettingsStore.getState().setBotSettings({ enabled: false })
+      expect(useSettingsStore.getState().settings.bot?.enabled).toBe(false)
+
+      // Partial role update via setBotSettings preserves enabled=false
+      useSettingsStore.getState().setBotSettings({ revision: 2 })
+      expect(useSettingsStore.getState().settings.bot?.enabled).toBe(false)
+      expect(useSettingsStore.getState().settings.bot?.revision).toBe(2)
+
+      // Hydrating explicit enabled=false keeps it disabled while normalizing presets
+      useSettingsStore.getState().hydrate({
+        bot: { enabled: false, subagentRoles: [] },
+      })
+      expect(useSettingsStore.getState().settings.bot?.enabled).toBe(false)
+      expect(useSettingsStore.getState().settings.bot?.subagentRoles).toHaveLength(5)
+    })
+  })
 })
 
 

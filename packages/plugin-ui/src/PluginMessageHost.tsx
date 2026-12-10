@@ -17,6 +17,8 @@ export interface PluginMessageHostProps {
     compactActivity?: boolean
     collapsedText?: string
     isRunActive?: boolean
+    isBotSession?: boolean
+    suppressBotBubble?: boolean
     fallback?: ReactNode
     className?: string
     [key: string]: any

@@ -3222,4 +3222,89 @@ describe('Composer cross-session draft isolation and unmount attachment cleanup'
         expect(useUiStore.getState().composerDraftAttachments['session:sess-orig']?.[0]?.name).toBe('orig.jpg')
         expect(useUiStore.getState().composerDraftAttachments['session:sess-other']).toBeUndefined()
     })
+
+    it('always renders the Send button (never Stop, Queue/Steer, or Resume) and always submits followUpMode=queue in Bot sessions', async () => {
+        const user = userEvent.setup()
+        const onSend = vi.fn()
+        const onStop = vi.fn()
+        const onResume = vi.fn()
+
+        sessionsState = [
+            {
+                id: 'bot-sess-composer-1',
+                botId: 'bot-1',
+                title: 'Release Bot',
+                pinned: false,
+                createdAt: 1,
+                updatedAt: 1,
+            },
+        ]
+        notifySessions()
+
+        // 1. Running locally with empty input -> disabled Send button (no Stop button)
+        const { rerender } = render(
+            <Composer
+                sessionId="bot-sess-composer-1"
+                onSend={onSend}
+                onStop={onStop}
+                onResume={onResume}
+                isStreaming={true}
+                runStatus="streaming"
+                canResume={true}
+                isTurnComplete={false}
+            />,
+        )
+
+        expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: 'Resume' })).not.toBeInTheDocument()
+        const emptySendBtn = screen.getByRole('button', { name: 'Send' })
+        expect(emptySendBtn).toBeDisabled()
+
+        // 2. Running with content -> still Send button (not Steer/Queue label), submits followUpMode: 'queue'
+        const textarea = screen.getByTestId('composer-input')
+        await user.type(textarea, 'Check deployment status')
+
+        expect(screen.queryByRole('button', { name: 'Steer' })).not.toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: 'Queue' })).not.toBeInTheDocument()
+        const activeSendBtn = screen.getByRole('button', { name: 'Send' })
+        expect(activeSendBtn).toBeEnabled()
+
+        await user.click(activeSendBtn)
+        expect(onSend).toHaveBeenCalledWith(
+            expect.objectContaining({
+                text: 'Check deployment status',
+                followUpMode: 'queue',
+            }),
+        )
+        expect(onStop).not.toHaveBeenCalled()
+
+        // 3. Shift+Cmd+Enter while running must NOT reverse to steer in Bot sessions
+        await user.type(textarea, 'Second queued message')
+        fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: true, metaKey: true })
+        await waitFor(() => {
+            expect(onSend).toHaveBeenCalledTimes(2)
+        })
+        expect(onSend).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+                text: 'Second queued message',
+                followUpMode: 'queue',
+            }),
+        )
+
+        // 4. Idle with canResume=true and empty input -> still disabled Send button (never Resume)
+        rerender(
+            <Composer
+                sessionId="bot-sess-composer-1"
+                onSend={onSend}
+                onStop={onStop}
+                onResume={onResume}
+                isStreaming={false}
+                runStatus="idle"
+                canResume={true}
+                isTurnComplete={false}
+            />,
+        )
+        expect(screen.queryByRole('button', { name: 'Resume' })).not.toBeInTheDocument()
+        expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+    })
 })

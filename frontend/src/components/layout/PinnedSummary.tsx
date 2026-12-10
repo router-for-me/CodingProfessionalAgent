@@ -628,6 +628,10 @@ export function PinnedSummary({ sessionId }: { sessionId: string | null }) {
     return () => document.removeEventListener('click', onClick)
   }, [setPinnedSummaryVisible])
 
+  if (session?.botId) {
+    return null
+  }
+
   return (
     <aside
       ref={rootRef}

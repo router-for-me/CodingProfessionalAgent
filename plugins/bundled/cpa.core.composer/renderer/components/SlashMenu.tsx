@@ -32,6 +32,7 @@ export interface BuildSlashSuggestionsInput {
     actions?: readonly ActionContribution[]
     includeSkills?: boolean
     skillsOnly?: boolean
+    hideModelCommand?: boolean
 }
 
 export interface BuildSlashSuggestionsResult {
@@ -106,6 +107,9 @@ export function buildSlashSuggestionsWithDiagnostics(
         if (commandBody === 'compact') {
             hasCompact = true
         } else if (commandBody === 'model') {
+            if (input.hideModelCommand) {
+                continue
+            }
             hasModel = true
         }
 
@@ -166,7 +170,7 @@ export function buildSlashSuggestionsWithDiagnostics(
     }
 
     // 2. Register builtin Model command if not already registered via actions
-    if (!hasModel && !input.skillsOnly) {
+    if (!hasModel && !input.skillsOnly && !input.hideModelCommand) {
         const modelName = (input.modelName || 'model').trim()
         const modelDesc = input.modelDescription ?? 'Open model selector'
         const modelCmd = `/${modelName}`

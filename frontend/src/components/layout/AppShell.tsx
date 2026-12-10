@@ -49,8 +49,11 @@ export function AppShell() {
     const rightSidebarMaximized = useUiStore((s) => s.rightSidebarMaximized)
     const pinnedSummaryVisible = useUiStore((s) => s.pinnedSummaryVisible)
     const sessions = useSessionStore((s) => s.sessions)
-    const sessionTitle =
-        sessions.find((session) => session.id === chatSessionId)?.title ?? null
+    const activeSession = chatSessionId
+        ? sessions.find((session) => session.id === chatSessionId) ?? null
+        : null
+    const sessionTitle = activeSession?.title ?? null
+    const isBotSession = Boolean(activeSession?.botId)
 
     const navigate = useNavigate()
     useAppKeyboardShortcuts(navigate)
@@ -89,6 +92,8 @@ export function AppShell() {
                 const isWorktreeError = setup?.status === 'error'
                 if (isWorktreeError) {
                     useUiStore.getState().setPinnedSummaryVisible(false)
+                } else if (targetSession?.botId) {
+                    useUiStore.getState().setPinnedSummaryVisible(false, { syncSession: false })
                 } else if (targetSession?.pinnedSummaryVisible !== undefined) {
                     useUiStore.getState().setPinnedSummaryVisible(targetSession.pinnedSummaryVisible)
                 } else {
@@ -100,7 +105,14 @@ export function AppShell() {
         }
     }, [chatSessionId])
 
+    useEffect(() => {
+        if (isBotSession && useUiStore.getState().pinnedSummaryVisible) {
+            useUiStore.getState().setPinnedSummaryVisible(false, { syncSession: false })
+        }
+    }, [isBotSession])
+
     const hasActiveSession = Boolean(chatSessionId)
+    const supportsPinnedSummary = hasActiveSession && !isBotSession
     const rightSidebarVisible = !rightSidebarCollapsed
     const isRightMaximized = rightSidebarVisible && rightSidebarMaximized
 
@@ -124,7 +136,7 @@ export function AppShell() {
     }, [])
 
     let pinnedSummaryShift = 0
-    if (hasActiveSession && pinnedSummaryVisible && workspaceWidth > 0) {
+    if (supportsPinnedSummary && pinnedSummaryVisible && workspaceWidth > 0) {
         const contentWidth = Math.min(workspaceWidth, CHAT_CONTENT_MAX_WIDTH)
         const centeredContentRight = (workspaceWidth + contentWidth) / 2
         const safeRight = workspaceWidth - PINNED_SUMMARY_RESERVED_SPACE
@@ -159,8 +171,9 @@ export function AppShell() {
                     >
                         <MainTitleBar
                             leftSidebarCollapsed={sidebarCollapsed}
-                            showPinnedSummaryToggle={hasActiveSession && rightSidebarVisible}
+                            showPinnedSummaryToggle={supportsPinnedSummary && rightSidebarVisible}
                             reserveWindowToolbar={!rightSidebarVisible && layout.reserveWindowToolbar}
+                            sessionId={chatSessionId}
                             sessionTitle={sessionTitle}
                         />
                         <div
@@ -170,7 +183,7 @@ export function AppShell() {
                                 '--pinned-summary-shift': `${pinnedSummaryShift}px`,
                             } as React.CSSProperties}
                         >
-                            {hasActiveSession && pinnedSummaryVisible ? (
+                            {supportsPinnedSummary && pinnedSummaryVisible ? (
                                 <div className="pointer-events-none absolute top-2 right-3 z-10">
                                     <PinnedSummary sessionId={chatSessionId} />
                                 </div>
@@ -193,7 +206,7 @@ export function AppShell() {
                     {layout.rightPanelMode === 'hidden' ? null : (
                         <SubAgentPanel sessionId={chatSessionId} />
                     )}
-                    <WindowToolbar includePinnedSummary={hasActiveSession && !rightSidebarVisible} />
+                    <WindowToolbar includePinnedSummary={supportsPinnedSummary && !rightSidebarVisible} />
                     <FloatingOverlayHost context={{ sessionId: chatSessionId }} />
                     <ExtensionSlot name="workspace.overlay" />
                     <ChatSearchModal />

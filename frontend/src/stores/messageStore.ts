@@ -1,6 +1,9 @@
 import { create } from 'zustand'
 import { migrateLegacyMessages } from '@/features/agent-runtime/session/migration'
-import { projectConversation } from '@/features/agent-runtime/session/projection'
+import {
+  projectConversation,
+  type ProjectConversationOptions,
+} from '@/features/agent-runtime/session/projection'
 import { emitMessageEvent } from '@/application/events/messageEvents'
 import type {
   AssistantEntry,
@@ -89,7 +92,10 @@ interface MessageState {
   replaceEntry: (entry: ConversationEntry) => void
   removeEntry: (sessionId: string, entryId: string) => void
   getEntries: (sessionId: string) => ConversationEntry[]
-  getDisplayMessages: (sessionId: string) => DisplayMessage[]
+  getDisplayMessages: (
+    sessionId: string,
+    options?: ProjectConversationOptions,
+  ) => DisplayMessage[]
   replaceSessionEntries: (
     sessionId: string,
     entries: readonly ConversationEntry[],
@@ -600,11 +606,11 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     return []
   },
 
-  getDisplayMessages: (sessionId) => {
+  getDisplayMessages: (sessionId, options) => {
     const entries = ownSessionEntries(get().entriesBySession, sessionId)
     if (entries && entries.length > 0) {
       touchSessionAccess(sessionId)
-      return projectConversation(entries)
+      return projectConversation(entries, options)
     }
     return []
   },

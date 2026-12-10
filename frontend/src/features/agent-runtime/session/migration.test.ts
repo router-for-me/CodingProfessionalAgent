@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { migrateLegacyMessages } from './migration'
+import { projectConversation } from './projection'
 import type { ConversationEntry } from './types'
 
 describe('migrateLegacyMessages', () => {
@@ -236,7 +237,7 @@ describe('migrateLegacyMessages', () => {
         expect(migrateLegacyMessages('s1', JSON.parse(JSON.stringify(entries)))).toEqual(entries)
     })
 
-    it('converts legacy system messages into prefixed user entries', () => {
+    it('converts legacy system messages into internal prefixed user entries that never project as user bubbles', () => {
         const entries = migrateLegacyMessages('s1', [
             {
                 id: 'sys1',
@@ -254,12 +255,14 @@ describe('migrateLegacyMessages', () => {
                 createdAt: 5,
                 kind: 'user',
                 version: 1,
+                visibility: 'internal',
                 content: [{
                     type: 'text',
                     text: '[Legacy system context]\nremember the project root',
                 }],
             },
         ])
+        expect(projectConversation(entries)).toEqual([])
     })
 
     it('does not duplicate tool results already present as separate entries', () => {
@@ -628,5 +631,116 @@ describe('migrateLegacyMessages', () => {
         const block = (entries[0] as { content: Array<{ arguments?: { path: string } }> })
             .content[0]
         expect(block.arguments?.path).toBe('a.ts')
+    })
+
+    it('preserves visibility on canonical user, assistant, toolResult, and compaction entries across restart hydration', () => {
+        const persisted = [
+            {
+                id: 'u-int',
+                sessionId: 'bot-s1',
+                kind: 'user',
+                version: 1,
+                createdAt: 100,
+                visibility: 'internal',
+                content: [{ type: 'text', text: '[CPA Bot Initial Wakeup]' }],
+            },
+            {
+                id: 'a-int',
+                sessionId: 'bot-s1',
+                kind: 'assistant',
+                version: 1,
+                createdAt: 101,
+                visibility: 'internal',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-1', name: 'bot_set_timer', arguments: { delay_seconds: 60 } }],
+            },
+            {
+                id: 'tr-int',
+                sessionId: 'bot-s1',
+                kind: 'toolResult',
+                version: 1,
+                createdAt: 102,
+                visibility: 'internal',
+                toolCallId: 'tc-1',
+                toolName: 'bot_set_timer',
+                content: [{ type: 'text', text: 'scheduled' }],
+                isError: false,
+            },
+            {
+                id: 'cmp-int',
+                sessionId: 'bot-s1',
+                kind: 'compaction',
+                version: 1,
+                createdAt: 103,
+                visibility: 'internal',
+                summary: 'silent summary',
+                firstKeptEntryId: 'u-vis',
+            },
+            {
+                id: 'u-vis',
+                sessionId: 'bot-s1',
+                kind: 'user',
+                version: 1,
+                createdAt: 104,
+                visibility: 'visible',
+                content: [{ type: 'text', text: 'Hello bot' }],
+            },
+        ]
+
+        const migrated = migrateLegacyMessages('bot-s1', persisted, { mode: 'restart' })
+        expect(migrated.map((e) => e.visibility)).toEqual([
+            'internal',
+            'internal',
+            'internal',
+            'internal',
+            'visible',
+        ])
+        expect(migrateLegacyMessages('bot-s1', JSON.parse(JSON.stringify(migrated)))).toEqual(migrated)
+    })
+
+    it('preserves visibility on legacy messages and heals previously migrated legacy system entries before projection', () => {
+        const migrated = migrateLegacyMessages('bot-s2', [
+            {
+                id: 'legacy-int-user',
+                sessionId: 'bot-s2',
+                role: 'user',
+                visibility: 'internal',
+                content: 'Background check trigger',
+                createdAt: 10,
+            },
+            {
+                id: 'legacy-int-assistant',
+                sessionId: 'bot-s2',
+                role: 'assistant',
+                visibility: 'internal',
+                content: 'Silent reasoning',
+                status: 'done',
+                createdAt: 11,
+            },
+            {
+                id: 'legacy-sys-role',
+                sessionId: 'bot-s2',
+                role: 'system',
+                content: 'Injected runtime instruction',
+                createdAt: 12,
+            },
+            {
+                id: 'already-migrated-sys',
+                sessionId: 'bot-s2',
+                kind: 'user',
+                version: 1,
+                createdAt: 13,
+                content: [{ type: 'text', text: '[Legacy system context]\nOlder migrated system note' }],
+            },
+        ], { mode: 'restart' })
+
+        expect(migrated.map((e) => e.visibility)).toEqual([
+            'internal',
+            'internal',
+            'internal',
+            'internal',
+        ])
+        expect(projectConversation(migrated, { isBotSession: true })).toEqual([])
     })
 })

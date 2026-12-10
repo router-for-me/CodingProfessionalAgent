@@ -663,4 +663,42 @@ describe('cpa.core.ask agent entry', () => {
         await askAgentEntry.deactivate?.()
         await askMainEntry.deactivate?.()
     })
+
+    it('disables the 180-second auto-countdown for sessions owned by a bot', async () => {
+        vi.useFakeTimers()
+        const tool = createAskTool({
+            isBotSession: (sid) => sid === 'bot-sess-ask',
+        })
+        let settled = false
+        const pending = tool
+            .execute(
+                'bot-ask-call-1',
+                {
+                    question: 'Approve action?',
+                    options: ['Yes', { title: 'No', recommended: true }],
+                },
+                { sessionId: 'bot-sess-ask' } as any,
+            )
+            .then((res) => {
+                settled = true
+                return res
+            })
+
+        const req = useAskStore.getState().getRequest('bot-sess-ask')
+        expect(req).toBeDefined()
+        expect(req?.countdownDeadline).toBeUndefined()
+        expect(vi.getTimerCount()).toBe(0)
+
+        await vi.advanceTimersByTimeAsync(200_000)
+        expect(settled).toBe(false)
+
+        useAskStore.getState().submitAnswer('bot-sess-ask', 'bot-ask-call-1', {
+            type: 'selected',
+            option: { title: 'Yes' },
+            index: 0,
+        })
+        const res = await pending
+        expect(settled).toBe(true)
+        expect((res.content[0] as any).text).toBe('User selected: Yes')
+    })
 })

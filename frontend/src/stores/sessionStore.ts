@@ -2,6 +2,7 @@ import { create } from 'zustand'
 import { createId } from '@/lib/id'
 import { deriveSessionTitle } from '@/lib/title'
 import { useProjectStore } from './projectStore'
+import type { SessionUnreadRevealRequest } from '@cpa/plugin-api'
 import { DEFAULT_SETTINGS, type Session, type SessionRightSidebarState, type SessionUnreadState, type WorktreeSessionSetup } from '@/types/models'
 
 type RemoteSessionDeleteListener = (sessionId: string) => void
@@ -22,6 +23,7 @@ interface CreateSessionInput {
   title?: string
   projectId?: string
   scheduleId?: string
+  botId?: string
   parentSessionId?: string
   branch?: string
   baseBranch?: string
@@ -35,16 +37,24 @@ interface CreateSessionInput {
   modelId?: string
   reasoningEffort?: string
   speed?: Session['speed']
+  /** When false, does not change currentSessionId on creation. Defaults to true. */
+  activate?: boolean
+  /** When false, does not overwrite project default workLocation/environmentId. Defaults to true. */
+  updateProjectDefaults?: boolean
 }
 
 interface SessionState {
   sessions: Session[]
   currentSessionId: string | null
   manuallyMarkedUnreadSessionIds: string[]
+  unreadRevealNonce: number
+  pendingUnreadRevealBySession: Record<string, SessionUnreadRevealRequest>
+  lastReadAssistantMessageIdBySession: Record<string, string>
   createSession: (input?: CreateSessionInput) => string
   renameSession: (id: string, title: string) => void
   setSessionProject: (id: string, projectId: string | undefined) => void
   setSessionScheduleId: (id: string, scheduleId: string | undefined) => void
+  setSessionBotId: (id: string, botId: string | undefined) => void
   setSessionParentId: (id: string, parentSessionId: string | undefined) => void
   setSessionBranch: (id: string, branch: string | undefined) => void
   setSessionBaseBranch: (id: string, baseBranch: string | undefined) => void
@@ -53,6 +63,9 @@ interface SessionState {
     workLocation: 'local' | 'worktree',
     worktreePath?: string,
     environmentId?: string | null,
+    options?: {
+      updateProject?: boolean
+    },
   ) => void
   setSessionWorktreeSetup: (
     id: string,
@@ -80,6 +93,8 @@ interface SessionState {
   markUnread: (id: string, unreadState?: SessionUnreadState) => void
   markUnreadManually: (id: string) => void
   markRead: (id: string) => void
+  consumeUnreadRevealRequest: (id: string, nonce: number) => void
+  setLastReadAssistantMessageId: (id: string, messageId: string) => void
   setCurrentSession: (id: string | null) => void
   upsertRemoteSession: (session: Session) => void
   removeRemoteSession: (sessionId: string) => void
@@ -118,6 +133,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   sessions: [],
   currentSessionId: null,
   manuallyMarkedUnreadSessionIds: [],
+  unreadRevealNonce: 0,
+  pendingUnreadRevealBySession: {},
+  lastReadAssistantMessageIdBySession: {},
 
   createSession: (input) => {
     if (input?.id && get().sessions.some((s) => s.id === input.id)) {
@@ -131,6 +149,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       id,
       projectId: input?.projectId,
       scheduleId: input?.scheduleId,
+      botId: input?.botId,
       parentSessionId: input?.parentSessionId,
       pendingSystemPromptFrom: input?.pendingSystemPromptFrom,
       branch: input?.branch,
@@ -151,9 +170,13 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
     set((state) => ({
       sessions: [session, ...state.sessions],
-      currentSessionId: id,
+      ...(input?.activate === false ? {} : { currentSessionId: id }),
     }))
-    if (input?.projectId && (input?.workLocation !== undefined || input?.environmentId !== undefined)) {
+    if (
+      input?.updateProjectDefaults !== false &&
+      input?.projectId &&
+      (input?.workLocation !== undefined || input?.environmentId !== undefined)
+    ) {
       useProjectStore.getState().updateProject(input.projectId, {
         ...(input.workLocation !== undefined ? { workLocation: input.workLocation } : {}),
         ...(input.environmentId !== undefined ? { environmentId: input.environmentId } : {}),
@@ -195,6 +218,17 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }))
   },
 
+  setSessionBotId: (id, botId) => {
+    const updatedAt = Date.now()
+    set((state) => ({
+      sessions: state.sessions.map((session) =>
+        session.id === id
+          ? { ...session, botId, updatedAt }
+          : session,
+      ),
+    }))
+  },
+
   setSessionParentId: (id, parentSessionId) => {
     const updatedAt = Date.now()
     set((state) => ({
@@ -228,8 +262,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }))
   },
 
-  setSessionWorktree: (id, workLocation, worktreePath, environmentId) => {
+  setSessionWorktree: (id, workLocation, worktreePath, environmentId, options) => {
     const updatedAt = Date.now()
+    const shouldUpdateProject = options?.updateProject !== false
     set((state) => ({
       sessions: state.sessions.map((session) =>
         session.id === id
@@ -237,12 +272,14 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           : session,
       ),
     }))
-    const session = get().sessions.find((s) => s.id === id)
-    if (session?.projectId) {
-      useProjectStore.getState().updateProject(session.projectId, {
-        ...(workLocation !== undefined ? { workLocation } : {}),
-        ...(environmentId !== undefined ? { environmentId } : {}),
-      })
+    if (shouldUpdateProject) {
+      const session = get().sessions.find((s) => s.id === id)
+      if (session?.projectId) {
+        useProjectStore.getState().updateProject(session.projectId, {
+          ...(workLocation !== undefined ? { workLocation } : {}),
+          ...(environmentId !== undefined ? { environmentId } : {}),
+        })
+      }
     }
   },
 
@@ -351,18 +388,30 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   },
 
   removeSession: (id) => {
-    const { sessions, currentSessionId, manuallyMarkedUnreadSessionIds } = get()
+    const {
+      sessions,
+      currentSessionId,
+      manuallyMarkedUnreadSessionIds,
+      pendingUnreadRevealBySession,
+      lastReadAssistantMessageIdBySession,
+    } = get()
     const nextSessions = sessions.filter((session) => session.id !== id)
     const nextCurrent =
       currentSessionId === id
         ? pickNewestSessionId(nextSessions)
         : currentSessionId
+    const nextPendingReveal = { ...pendingUnreadRevealBySession }
+    delete nextPendingReveal[id]
+    const nextLastRead = { ...lastReadAssistantMessageIdBySession }
+    delete nextLastRead[id]
     set({
       sessions: nextSessions,
       currentSessionId: nextCurrent,
       manuallyMarkedUnreadSessionIds: manuallyMarkedUnreadSessionIds.filter(
         (sessionId) => sessionId !== id,
       ),
+      pendingUnreadRevealBySession: nextPendingReveal,
+      lastReadAssistantMessageIdBySession: nextLastRead,
     })
   },
 
@@ -431,19 +480,58 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }))
   },
 
+  consumeUnreadRevealRequest: (id, nonce) => {
+    const current = get().pendingUnreadRevealBySession[id]
+    if (!current || current.nonce !== nonce) return
+    set((state) => {
+      const latest = state.pendingUnreadRevealBySession[id]
+      if (!latest || latest.nonce !== nonce) return state
+      const next = { ...state.pendingUnreadRevealBySession }
+      delete next[id]
+      return { pendingUnreadRevealBySession: next }
+    })
+  },
+
+  setLastReadAssistantMessageId: (id, messageId) => {
+    if (!id || !messageId) return
+    if (get().lastReadAssistantMessageIdBySession[id] === messageId) return
+    set((state) => ({
+      lastReadAssistantMessageIdBySession: {
+        ...state.lastReadAssistantMessageIdBySession,
+        [id]: messageId,
+      },
+    }))
+  },
+
   setCurrentSession: (id) => {
     const {
       currentSessionId: prevId,
       sessions,
       manuallyMarkedUnreadSessionIds,
+      unreadRevealNonce,
+      pendingUnreadRevealBySession,
+      lastReadAssistantMessageIdBySession,
     } = get()
     let updated = false
     let nextSessions = sessions
     let nextManuallyMarkedUnreadSessionIds = manuallyMarkedUnreadSessionIds
+    let nextUnreadRevealNonce = unreadRevealNonce
+    let nextPendingUnreadRevealBySession = pendingUnreadRevealBySession
 
     if (id) {
       const target = nextSessions.find((session) => session.id === id)
       if (target?.unread) {
+        if (target.botId) {
+          nextUnreadRevealNonce += 1
+          const afterMessageId = lastReadAssistantMessageIdBySession[id]
+          nextPendingUnreadRevealBySession = {
+            ...nextPendingUnreadRevealBySession,
+            [id]: {
+              nonce: nextUnreadRevealNonce,
+              ...(afterMessageId ? { afterMessageId } : {}),
+            },
+          }
+        }
         nextSessions = nextSessions.map((session) =>
           session.id === id ? { ...session, unread: undefined } : session,
         )
@@ -456,17 +544,20 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         updated = true
       }
     }
-    if (
-      prevId &&
-      prevId !== id &&
-      !manuallyMarkedUnreadSessionIds.includes(prevId)
-    ) {
-      const prev = nextSessions.find((session) => session.id === prevId)
-      if (prev?.unread) {
-        nextSessions = nextSessions.map((session) =>
-          session.id === prevId ? { ...session, unread: undefined } : session,
-        )
+    if (prevId && prevId !== id) {
+      if (nextPendingUnreadRevealBySession[prevId]) {
+        nextPendingUnreadRevealBySession = { ...nextPendingUnreadRevealBySession }
+        delete nextPendingUnreadRevealBySession[prevId]
         updated = true
+      }
+      if (!manuallyMarkedUnreadSessionIds.includes(prevId)) {
+        const prev = nextSessions.find((session) => session.id === prevId)
+        if (prev?.unread) {
+          nextSessions = nextSessions.map((session) =>
+            session.id === prevId ? { ...session, unread: undefined } : session,
+          )
+          updated = true
+        }
       }
     }
 
@@ -475,6 +566,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         currentSessionId: id,
         sessions: nextSessions,
         manuallyMarkedUnreadSessionIds: nextManuallyMarkedUnreadSessionIds,
+        unreadRevealNonce: nextUnreadRevealNonce,
+        pendingUnreadRevealBySession: nextPendingUnreadRevealBySession,
       })
     } else {
       set({ currentSessionId: id })
@@ -510,6 +603,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         if (
           s.title === effectiveSession.title &&
           s.projectId === effectiveSession.projectId &&
+          s.botId === effectiveSession.botId &&
           s.branch === effectiveSession.branch &&
           s.pinned === effectiveSession.pinned &&
           s.archivedAt === effectiveSession.archivedAt &&
@@ -537,18 +631,30 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   removeRemoteSession: (sessionId) => {
     notifyRemoteSessionDelete(sessionId)
-    const { sessions, currentSessionId, manuallyMarkedUnreadSessionIds } = get()
+    const {
+      sessions,
+      currentSessionId,
+      manuallyMarkedUnreadSessionIds,
+      pendingUnreadRevealBySession,
+      lastReadAssistantMessageIdBySession,
+    } = get()
     const nextSessions = sessions.filter((session) => session.id !== sessionId)
     const nextCurrent =
       currentSessionId === sessionId
         ? pickNewestSessionId(nextSessions)
         : currentSessionId
+    const nextPendingReveal = { ...pendingUnreadRevealBySession }
+    delete nextPendingReveal[sessionId]
+    const nextLastRead = { ...lastReadAssistantMessageIdBySession }
+    delete nextLastRead[sessionId]
     set({
       sessions: nextSessions,
       currentSessionId: nextCurrent,
       manuallyMarkedUnreadSessionIds: manuallyMarkedUnreadSessionIds.filter(
         (id) => id !== sessionId,
       ),
+      pendingUnreadRevealBySession: nextPendingReveal,
+      lastReadAssistantMessageIdBySession: nextLastRead,
     })
   },
 

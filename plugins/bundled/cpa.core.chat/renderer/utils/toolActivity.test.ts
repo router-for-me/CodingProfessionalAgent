@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest'
 import type { DisplayMessagePart } from '../types.js'
 import {
   expandNestedSubagentParts,
+  extractBotBodySegments,
   groupCompactActivityParts,
+  hasVisibleBotBody,
   hasVisibleTurnContent,
+  isRenderableStandalonePart,
   isSkillRead,
   skillDisplayName,
   summarizeToolActivity,
@@ -441,6 +444,79 @@ describe('expandNestedSubagentParts', () => {
     expect(groupCompactActivityParts(expanded).map((segment) => segment.type)).toEqual([
       'tools',
       'spawns',
+    ])
+  })
+})
+
+describe('Bot body extraction helpers', () => {
+  const standaloneRenderers = [
+    {
+      id: 'bot-notify-card',
+      target: 'part',
+      priority: 40,
+      groupKey: 'standalone',
+      matches: (part: any) =>
+        part?.type === 'tool_call' && part?.name === 'bot_notify_user',
+    },
+  ]
+
+  it('drops thinking and all non-standalone tool calls including subagent tools', () => {
+    const parts: DisplayMessagePart[] = [
+      { type: 'thinking', thinking: 'Checking system...' },
+      { type: 'tool_call', id: 't1', name: 'bash', args: { command: 'uptime' }, status: 'running' },
+      { type: 'tool_call', id: 't2', name: 'read', args: { path: '/tmp/a.log' }, status: 'done' },
+      { type: 'tool_call', id: 't3', name: 'spawn_agent', args: { name: 'helper' }, status: 'running' },
+      { type: 'tool_call', id: 't4', name: 'bot_set_timer', args: { delay_seconds: 60 }, status: 'done' },
+      { type: 'text', text: '   ' },
+    ]
+    expect(extractBotBodySegments(parts, '', standaloneRenderers)).toEqual([])
+    expect(hasVisibleBotBody(parts, '', standaloneRenderers)).toBe(false)
+  })
+
+  it('joins body text separated by stripped tool calls with paragraph breaks while preserving adjacent text', () => {
+    const parts: DisplayMessagePart[] = [
+      { type: 'text', text: 'Hello' },
+      { type: 'text', text: ' ' },
+      { type: 'text', text: 'world.' },
+      { type: 'tool_call', id: 't1', name: 'bash', args: { command: 'df -h' }, status: 'done' },
+      { type: 'text', text: 'Disk usage is normal.' },
+      { type: 'tool_call', id: 't2', name: 'bot_set_timer', args: { delay_seconds: 300 }, status: 'done' },
+    ]
+    expect(extractBotBodySegments(parts, '', standaloneRenderers)).toEqual([
+      { type: 'text', text: 'Hello world.\n\nDisk usage is normal.' },
+    ])
+    expect(hasVisibleBotBody(parts, '', standaloneRenderers)).toBe(true)
+  })
+
+  it('keeps standalone notification parts only when they carry non-empty renderable content', () => {
+    const emptyStreamingNotify: Extract<DisplayMessagePart, { type: 'tool_call' }> = {
+      type: 'tool_call',
+      id: 'tc-empty',
+      name: 'bot_notify_user',
+      args: {},
+      status: 'running',
+    }
+    const blankNotify: Extract<DisplayMessagePart, { type: 'tool_call' }> = {
+      type: 'tool_call',
+      id: 'tc-blank',
+      name: 'bot_notify_user',
+      args: { message: '   ' },
+      status: 'running',
+    }
+    const populatedNotify: Extract<DisplayMessagePart, { type: 'tool_call' }> = {
+      type: 'tool_call',
+      id: 'tc-ready',
+      name: 'bot_notify_user',
+      args: { message: 'Service recovered' },
+      status: 'done',
+    }
+
+    expect(isRenderableStandalonePart(emptyStreamingNotify)).toBe(false)
+    expect(isRenderableStandalonePart(blankNotify)).toBe(false)
+    expect(isRenderableStandalonePart(populatedNotify)).toBe(true)
+    expect(hasVisibleBotBody([emptyStreamingNotify, blankNotify], '', standaloneRenderers)).toBe(false)
+    expect(extractBotBodySegments([emptyStreamingNotify, populatedNotify], '', standaloneRenderers)).toEqual([
+      { type: 'standalone', part: populatedNotify },
     ])
   })
 })

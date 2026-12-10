@@ -477,4 +477,21 @@ describe('unfinished session detection', () => {
     ]
     expect(isSessionResumable(errorEntries)).toBe(false)
   })
+
+  it('preserves standalone terminal hook-rejection error entry in cleanUnfinishedEntries', () => {
+    const blockedEntries: ConversationEntry[] = [
+      {
+        id: 'blocked-err-1',
+        sessionId: 'sa-blocked',
+        createdAt: 1000,
+        completedAt: 1000,
+        kind: 'assistant',
+        content: [],
+        stopReason: 'error',
+        status: 'error',
+        errorMessage: 'Blocked by SubagentStart hook',
+      },
+    ]
+    expect(cleanUnfinishedEntries(blockedEntries)).toEqual(blockedEntries)
+  })
 })

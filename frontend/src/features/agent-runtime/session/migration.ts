@@ -113,12 +113,15 @@ function migrateLegacyMessage(
         asNonEmptyString(item.id) ??
         stableFallbackId('legacy', resolvedSessionId, index, item)
 
+    const visibility = parseVisibility(item.visibility)
+
     if (role === 'user') {
         return [buildUserEntry({
             id,
             sessionId: resolvedSessionId,
             createdAt,
             text: extractLegacyText(item),
+            visibility,
         })]
     }
 
@@ -129,6 +132,8 @@ function migrateLegacyMessage(
             sessionId: resolvedSessionId,
             createdAt,
             text: `${LEGACY_SYSTEM_PREFIX}${body}`,
+            // System-role entries were never authored by the user and must stay hidden from user bubbles.
+            visibility: 'internal',
         })]
     }
 
@@ -139,6 +144,7 @@ function migrateLegacyMessage(
                 id,
                 sessionId: resolvedSessionId,
                 createdAt,
+                visibility,
             },
             mode,
         )
@@ -161,6 +167,7 @@ function migrateLegacyMessage(
             createdAt,
             kind: 'toolResult',
             version: 1,
+            ...(visibility ? { visibility } : {}),
             toolCallId,
             toolName,
             content: text ? [{ type: 'text', text }] : [],
@@ -174,7 +181,7 @@ function migrateLegacyMessage(
 
 function migrateAssistantMessage(
     item: Record<string, unknown>,
-    base: { id: string; sessionId: string; createdAt: number },
+    base: { id: string; sessionId: string; createdAt: number; visibility?: ConversationEntry['visibility'] },
     mode: MigrateMode,
 ): ConversationEntry[] {
     const rawStatus = item.status
@@ -211,6 +218,7 @@ function migrateAssistantMessage(
         createdAt: base.createdAt,
         kind: 'assistant',
         version: 1,
+        ...(base.visibility ? { visibility: base.visibility } : {}),
         content,
         status,
         stopReason,
@@ -233,7 +241,10 @@ function migrateAssistantMessage(
     const completedAt = asFiniteNumber(item.completedAt)
     if (completedAt !== undefined) assistant.completedAt = completedAt
 
-    return [assistant, ...toolResults]
+    const normalizedToolResults = base.visibility
+        ? toolResults.map((tr) => ({ ...tr, visibility: base.visibility }))
+        : toolResults
+    return [assistant, ...normalizedToolResults]
 }
 
 function migrateAssistantParts(
@@ -375,11 +386,21 @@ function migrateInlineToolResult(
     }
 }
 
+function parseVisibility(value: unknown): ConversationEntry['visibility'] {
+    return value === 'internal' || value === 'visible' ? value : undefined
+}
+
+function isLegacySystemPrefixedContent(content: ContentBlock[]): boolean {
+    if (content.length !== 1 || content[0]?.type !== 'text') return false
+    return content[0].text.startsWith(LEGACY_SYSTEM_PREFIX)
+}
+
 function buildUserEntry(input: {
     id: string
     sessionId: string
     createdAt: number
     text: string
+    visibility?: ConversationEntry['visibility']
 }): UserEntry {
     return {
         id: input.id,
@@ -387,6 +408,7 @@ function buildUserEntry(input: {
         createdAt: input.createdAt,
         kind: 'user',
         version: 1,
+        ...(input.visibility ? { visibility: input.visibility } : {}),
         content: input.text
             ? [{ type: 'text', text: input.text }]
             : [],
@@ -488,19 +510,25 @@ function normalizeCanonicalEntry(
     const resolvedSessionId =
         asNonEmptyString(item.sessionId) ?? sessionId
     const version = 1 as const
+    const visibility = parseVisibility(item.visibility)
 
     if (kind === 'user') {
+        // Deep-clone so caller mutation of input cannot touch store data.
+        const content = deepCloneJson(normalizeContentBlocks(item.content))
+        // Heal previously migrated legacy system-role entries that lacked visibility='internal'.
+        const effectiveVisibility =
+            visibility ?? (isLegacySystemPrefixedContent(content) ? 'internal' : undefined)
         return {
             id,
             sessionId: resolvedSessionId,
             createdAt,
             kind: 'user',
             version,
+            ...(effectiveVisibility ? { visibility: effectiveVisibility } : {}),
             ...(typeof item.reasoningEffort === 'string'
                 ? { reasoningEffort: item.reasoningEffort.trim() }
                 : {}),
-            // Deep-clone so caller mutation of input cannot touch store data.
-            content: deepCloneJson(normalizeContentBlocks(item.content)),
+            content,
         }
     }
 
@@ -524,6 +552,7 @@ function normalizeCanonicalEntry(
             createdAt,
             kind: 'assistant',
             version,
+            ...(visibility ? { visibility } : {}),
             content,
             status,
             stopReason,
@@ -566,6 +595,7 @@ function normalizeCanonicalEntry(
             createdAt,
             kind: 'toolResult',
             version,
+            ...(visibility ? { visibility } : {}),
             toolCallId,
             toolName: asNonEmptyString(item.toolName) ?? 'tool',
             content: deepCloneJson(normalizeToolResultContent(item.content)),
@@ -598,6 +628,7 @@ function normalizeCanonicalEntry(
             createdAt,
             kind: 'compaction',
             version,
+            ...(visibility ? { visibility } : {}),
             summary,
             firstKeptEntryId,
             ...(tokensBefore !== undefined ? { tokensBefore } : {}),

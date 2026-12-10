@@ -124,12 +124,11 @@ export class FileService {
   }
 
   async realPath(targetPath: string): Promise<string> {
-    const resolved = path.resolve(targetPath)
     try {
-      return await fs.realpath(resolved)
+      return await fs.realpath(targetPath)
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-        return await this.resolveNonExistentRealPath(resolved)
+        return await this.resolveNonExistentRealPath(path.resolve(targetPath))
       }
       throw err
     }

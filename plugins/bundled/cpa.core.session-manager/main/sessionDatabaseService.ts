@@ -52,6 +52,7 @@ export interface SessionFilePayload {
   subAgents?: any[]
   projectId?: string | null
   scheduleId?: string | null
+  botId?: string | null
   parentSessionId?: string | null
   isSubagent?: boolean | number
   title?: string
@@ -188,6 +189,10 @@ export class SessionDatabaseService {
     return this.db!
   }
 
+  getRawDatabase(): DatabaseType {
+    return this.getDb()
+  }
+
   private initDatabase(): void {
     if (this.db && this.db.open) {
       return
@@ -237,6 +242,7 @@ export class SessionDatabaseService {
     entriesRevision: string
     entries: any[]
     subAgents?: any[]
+    botId?: string
     modelId?: string
     reasoningEffort?: string
     speed?: 'standard' | 'fast' | 'max'
@@ -250,11 +256,12 @@ export class SessionDatabaseService {
     const db = this.getDb()
 
     const sessionRow = this.getStatement(
-        'SELECT id, schedule_id, model_id, reasoning_effort, speed, work_location, worktree_path, environment_id, worktree_setup_json, system_prompt, pending_system_prompt_from FROM sessions WHERE id = ?',
+        'SELECT id, schedule_id, bot_id, model_id, reasoning_effort, speed, work_location, worktree_path, environment_id, worktree_setup_json, system_prompt, pending_system_prompt_from FROM sessions WHERE id = ?',
       ).get(sessionId) as
       | {
           id: string
           schedule_id?: string | null
+          bot_id?: string | null
           model_id?: string | null
           reasoning_effort?: string | null
           speed?: string | null
@@ -285,7 +292,7 @@ export class SessionDatabaseService {
     }
 
     const subAgentRows = this.getStatement(
-        'SELECT id, session_id, parent_session_id, parent_tool_call_id, name, model_id, reasoning_effort, speed, status, color, icon, last_message, error_message, role_id, role_name, role_prompt, depth, parent_agent_id, completed_at, paused_ms, created_at, updated_at FROM subagents WHERE parent_session_id = ? ORDER BY created_at ASC',
+        'SELECT id, session_id, parent_session_id, parent_tool_call_id, name, model_id, reasoning_effort, speed, status, color, icon, last_message, error_message, role_id, role_name, role_prompt, depth, parent_agent_id, execution_mode, trigger_origin, start_hook_state, completed_at, paused_ms, created_at, updated_at FROM subagents WHERE parent_session_id = ? ORDER BY created_at ASC',
       ).all(sessionId) as Array<{
         id: string
         session_id: string
@@ -305,6 +312,9 @@ export class SessionDatabaseService {
         role_prompt: string | null
         depth: number | null
         parent_agent_id: string | null
+        execution_mode: string | null
+        trigger_origin: string | null
+        start_hook_state: string | null
         completed_at: number | null
         paused_ms: number | null
         created_at: number
@@ -334,6 +344,17 @@ export class SessionDatabaseService {
       ...(row.role_prompt ? { rolePrompt: row.role_prompt } : {}),
       ...(typeof row.depth === 'number' ? { depth: row.depth } : {}),
       ...(row.parent_agent_id ? { parentAgentId: row.parent_agent_id } : {}),
+      ...(row.execution_mode === 'async' || row.execution_mode === 'sync'
+        ? { executionMode: row.execution_mode }
+        : {}),
+      ...(row.trigger_origin === 'user' || row.trigger_origin === 'internal'
+        ? { triggerOrigin: row.trigger_origin }
+        : {}),
+      ...(row.start_hook_state === 'pending' ||
+      row.start_hook_state === 'accepted' ||
+      row.start_hook_state === 'rejected'
+        ? { startHookState: row.start_hook_state }
+        : {}),
     }))
 
     const workLocation =
@@ -351,6 +372,7 @@ export class SessionDatabaseService {
       entries,
       ...(subAgents.length > 0 ? { subAgents } : {}),
       ...(sessionRow.schedule_id ? { scheduleId: sessionRow.schedule_id } : {}),
+      ...(sessionRow.bot_id ? { botId: sessionRow.bot_id } : {}),
       ...(sessionRow.model_id ? { modelId: sessionRow.model_id } : {}),
       ...(sessionRow.reasoning_effort
         ? { reasoningEffort: sessionRow.reasoning_effort }
@@ -381,6 +403,7 @@ export class SessionDatabaseService {
     let subAgents: any[] | undefined = undefined
     let projectId: string | null = null
     let scheduleId: string | null = null
+    let botId: string | null = null
     let parentSessionId: string | null = null
     let isSubagent: number | null = null
     let explicitTitle: string | null = null
@@ -421,6 +444,11 @@ export class SessionDatabaseService {
         scheduleId = record.scheduleId
       } else if (typeof record.schedule_id === 'string') {
         scheduleId = record.schedule_id
+      }
+      if (typeof record.botId === 'string') {
+        botId = record.botId
+      } else if (typeof record.bot_id === 'string') {
+        botId = record.bot_id
       }
       if (typeof record.parentSessionId === 'string') {
         parentSessionId = record.parentSessionId
@@ -524,11 +552,12 @@ export class SessionDatabaseService {
 
     const upsertSessionStmt = this.getStatement(`
       INSERT INTO sessions (
-        id, project_id, schedule_id, parent_session_id, is_subagent, title, branch, pinned, unread, archived_at, right_sidebar_json, first_prompt_at, model_id, reasoning_effort, speed, work_location, worktree_path, environment_id, worktree_setup_json, pinned_summary_visible, system_prompt, pending_system_prompt_from, created_at, updated_at
+        id, project_id, schedule_id, bot_id, parent_session_id, is_subagent, title, branch, pinned, unread, archived_at, right_sidebar_json, first_prompt_at, model_id, reasoning_effort, speed, work_location, worktree_path, environment_id, worktree_setup_json, pinned_summary_visible, system_prompt, pending_system_prompt_from, created_at, updated_at
       ) VALUES (
         @id,
         @project_id,
         @schedule_id,
+        @bot_id,
         @parent_session_id,
         COALESCE(@is_subagent, 0),
         COALESCE(@initial_title, CASE WHEN @is_subagent = 1 THEN 'Subagent' ELSE 'New Session' END),
@@ -553,6 +582,7 @@ export class SessionDatabaseService {
       ) ON CONFLICT(id) DO UPDATE SET
         project_id = CASE WHEN @project_id IS NOT NULL THEN @project_id ELSE sessions.project_id END,
         schedule_id = CASE WHEN @schedule_id IS NOT NULL THEN @schedule_id ELSE sessions.schedule_id END,
+        bot_id = CASE WHEN @bot_id IS NOT NULL THEN @bot_id ELSE sessions.bot_id END,
         parent_session_id = CASE WHEN @parent_session_id IS NOT NULL THEN @parent_session_id ELSE sessions.parent_session_id END,
         is_subagent = CASE WHEN @is_subagent IS NOT NULL THEN @is_subagent ELSE sessions.is_subagent END,
         title = CASE WHEN @explicit_title IS NOT NULL AND @explicit_title != '' THEN @explicit_title ELSE sessions.title END,
@@ -598,9 +628,9 @@ export class SessionDatabaseService {
 
     const upsertSubAgentStmt = this.getStatement(`
       INSERT INTO subagents (
-        id, session_id, parent_session_id, parent_tool_call_id, name, model_id, reasoning_effort, speed, status, color, icon, last_message, error_message, role_id, role_name, role_prompt, depth, parent_agent_id, completed_at, paused_ms, created_at, updated_at
+        id, session_id, parent_session_id, parent_tool_call_id, name, model_id, reasoning_effort, speed, status, color, icon, last_message, error_message, role_id, role_name, role_prompt, depth, parent_agent_id, execution_mode, trigger_origin, start_hook_state, completed_at, paused_ms, created_at, updated_at
       ) VALUES (
-        @id, @session_id, @parent_session_id, @parent_tool_call_id, @name, @model_id, @reasoning_effort, @speed, @status, @color, @icon, @last_message, @error_message, @role_id, @role_name, @role_prompt, @depth, @parent_agent_id, @completed_at, @paused_ms, @created_at, @updated_at
+        @id, @session_id, @parent_session_id, @parent_tool_call_id, @name, @model_id, @reasoning_effort, @speed, @status, @color, @icon, @last_message, @error_message, @role_id, @role_name, @role_prompt, @depth, @parent_agent_id, @execution_mode, @trigger_origin, @start_hook_state, @completed_at, @paused_ms, @created_at, @updated_at
       ) ON CONFLICT(id) DO UPDATE SET
         session_id = excluded.session_id,
         parent_session_id = excluded.parent_session_id,
@@ -619,6 +649,9 @@ export class SessionDatabaseService {
         role_prompt = excluded.role_prompt,
         depth = excluded.depth,
         parent_agent_id = excluded.parent_agent_id,
+        execution_mode = COALESCE(excluded.execution_mode, subagents.execution_mode),
+        trigger_origin = COALESCE(excluded.trigger_origin, subagents.trigger_origin),
+        start_hook_state = COALESCE(excluded.start_hook_state, subagents.start_hook_state),
         completed_at = excluded.completed_at,
         paused_ms = excluded.paused_ms,
         updated_at = excluded.updated_at
@@ -728,6 +761,7 @@ export class SessionDatabaseService {
         id: sessionId,
         project_id: projectId,
         schedule_id: scheduleId,
+        bot_id: botId,
         parent_session_id: parentSessionId,
         is_subagent: isSubagent,
         initial_title: initialTitle,
@@ -834,6 +868,28 @@ export class SessionDatabaseService {
             rolePrompt: sa?.rolePrompt || sa?.role_prompt || null,
             depth: typeof sa?.depth === 'number' ? sa.depth : 1,
             parentAgentId: sa?.parentAgentId || sa?.parent_agent_id || null,
+            executionMode:
+              sa?.executionMode === 'async' || sa?.executionMode === 'sync'
+                ? sa.executionMode
+                : sa?.execution_mode === 'async' || sa?.execution_mode === 'sync'
+                  ? sa.execution_mode
+                  : null,
+            triggerOrigin:
+              sa?.triggerOrigin === 'user' || sa?.triggerOrigin === 'internal'
+                ? sa.triggerOrigin
+                : sa?.trigger_origin === 'user' || sa?.trigger_origin === 'internal'
+                  ? sa.trigger_origin
+                  : null,
+            startHookState:
+              sa?.startHookState === 'pending' ||
+              sa?.startHookState === 'accepted' ||
+              sa?.startHookState === 'rejected'
+                ? sa.startHookState
+                : sa?.start_hook_state === 'pending' ||
+                    sa?.start_hook_state === 'accepted' ||
+                    sa?.start_hook_state === 'rejected'
+                  ? sa.start_hook_state
+                  : null,
             completedAt:
               typeof sa?.completedAt === 'number' && Number.isFinite(sa.completedAt)
                 ? sa.completedAt
@@ -899,6 +955,9 @@ export class SessionDatabaseService {
             role_prompt: sa.rolePrompt,
             depth: sa.depth,
             parent_agent_id: sa.parentAgentId,
+            execution_mode: sa.executionMode,
+            trigger_origin: sa.triggerOrigin,
+            start_hook_state: sa.startHookState,
             completed_at: sa.completedAt,
             paused_ms: sa.pausedMs,
             created_at: sa.createdAt,
@@ -1259,6 +1318,14 @@ export class SessionDatabaseService {
       if (isSubagent && parentSessionId && tombstoneStmt.get(parentSessionId)) {
         return false
       }
+      if (typeof options?.expectedPromptRevision === 'number') {
+        const revRow = this.getStatement(
+          'SELECT COALESCE(system_prompt_revision, 0) AS rev FROM sessions WHERE id = ?',
+        ).get(sessionId) as { rev: number } | undefined
+        if (!revRow || Number(revRow.rev ?? 0) !== options.expectedPromptRevision) {
+          return false
+        }
+      }
       this.getSystemPrompt(sessionId)
       if (isSubagent) {
         this.getStatement(`
@@ -1344,7 +1411,7 @@ export class SessionDatabaseService {
   async listSessions(): Promise<SessionItem[]> {
     try {
       const rows = this.getStatement(`
-          SELECT id, project_id, schedule_id, parent_session_id, branch, title, pinned, unread, archived_at, right_sidebar_json, first_prompt_at, model_id, reasoning_effort, speed, work_location, worktree_path, environment_id, worktree_setup_json, pinned_summary_visible, pending_system_prompt_from, created_at, updated_at
+          SELECT id, project_id, schedule_id, bot_id, parent_session_id, branch, title, pinned, unread, archived_at, right_sidebar_json, first_prompt_at, model_id, reasoning_effort, speed, work_location, worktree_path, environment_id, worktree_setup_json, pinned_summary_visible, pending_system_prompt_from, created_at, updated_at
           FROM sessions
           WHERE is_subagent = 0
           ORDER BY pinned DESC, updated_at DESC
@@ -1361,7 +1428,7 @@ export class SessionDatabaseService {
     if (!sessionId || typeof sessionId !== 'string') return null
     const db = this.getDb()
     const row = this.getStatement(`
-        SELECT id, project_id, schedule_id, parent_session_id, branch, title, pinned, unread, archived_at, right_sidebar_json, first_prompt_at, model_id, reasoning_effort, speed, work_location, worktree_path, environment_id, worktree_setup_json, pinned_summary_visible, pending_system_prompt_from, created_at, updated_at
+        SELECT id, project_id, schedule_id, bot_id, parent_session_id, branch, title, pinned, unread, archived_at, right_sidebar_json, first_prompt_at, model_id, reasoning_effort, speed, work_location, worktree_path, environment_id, worktree_setup_json, pinned_summary_visible, pending_system_prompt_from, created_at, updated_at
         FROM sessions
         WHERE id = ?
       `)
@@ -1375,7 +1442,7 @@ export class SessionDatabaseService {
     if (!scheduleId || typeof scheduleId !== 'string') return []
     try {
       const rows = this.getStatement(`
-          SELECT id, project_id, schedule_id, parent_session_id, branch, title, pinned, unread, archived_at, right_sidebar_json, first_prompt_at, model_id, reasoning_effort, speed, work_location, worktree_path, environment_id, worktree_setup_json, pinned_summary_visible, pending_system_prompt_from, created_at, updated_at
+          SELECT id, project_id, schedule_id, bot_id, parent_session_id, branch, title, pinned, unread, archived_at, right_sidebar_json, first_prompt_at, model_id, reasoning_effort, speed, work_location, worktree_path, environment_id, worktree_setup_json, pinned_summary_visible, pending_system_prompt_from, created_at, updated_at
           FROM sessions
           WHERE schedule_id = ? AND is_subagent = 0
           ORDER BY created_at DESC
@@ -1394,7 +1461,7 @@ export class SessionDatabaseService {
     const now = Date.now()
 
     const existing = this.getStatement(
-        'SELECT id, project_id, schedule_id, parent_session_id, branch, title, pinned, unread, archived_at, right_sidebar_json, first_prompt_at, model_id, reasoning_effort, speed, work_location, worktree_path, environment_id, worktree_setup_json, pinned_summary_visible, pending_system_prompt_from, created_at, updated_at FROM sessions WHERE id = ?',
+        'SELECT id, project_id, schedule_id, bot_id, parent_session_id, branch, title, pinned, unread, archived_at, right_sidebar_json, first_prompt_at, model_id, reasoning_effort, speed, work_location, worktree_path, environment_id, worktree_setup_json, pinned_summary_visible, pending_system_prompt_from, created_at, updated_at FROM sessions WHERE id = ?',
       )
       .get(meta.id) as SessionRow | undefined
 
@@ -1413,6 +1480,10 @@ export class SessionDatabaseService {
           'scheduleId' in meta
             ? meta.scheduleId || null
             : existing.schedule_id ?? null
+        const newBotId =
+          'botId' in meta
+            ? meta.botId || null
+            : existing.bot_id ?? null
         const newParentSessionId =
           'parentSessionId' in meta
             ? meta.parentSessionId || null
@@ -1478,9 +1549,9 @@ export class SessionDatabaseService {
 
         this.getStatement(`
           UPDATE sessions
-          SET title = ?, project_id = ?, schedule_id = ?, parent_session_id = ?, is_subagent = CASE WHEN ? IS NOT NULL THEN 1 ELSE is_subagent END, branch = ?, pinned = ?, unread = ?, archived_at = ?, right_sidebar_json = ?, first_prompt_at = ?, model_id = ?, reasoning_effort = ?, speed = ?, work_location = ?, worktree_path = ?, environment_id = ?, worktree_setup_json = ?, pinned_summary_visible = ?, updated_at = ?
+          SET title = ?, project_id = ?, schedule_id = ?, bot_id = ?, parent_session_id = ?, is_subagent = CASE WHEN ? IS NOT NULL THEN 1 ELSE is_subagent END, branch = ?, pinned = ?, unread = ?, archived_at = ?, right_sidebar_json = ?, first_prompt_at = ?, model_id = ?, reasoning_effort = ?, speed = ?, work_location = ?, worktree_path = ?, environment_id = ?, worktree_setup_json = ?, pinned_summary_visible = ?, updated_at = ?
           WHERE id = ?
-        `).run(newTitle, newProjectId, newScheduleId, newParentSessionId, 'parentSessionId' in meta ? newParentSessionId : null, newBranch, newPinned, newUnread, newArchivedAt, newRightSidebarJson, newFirstPromptAt, newModelId, newReasoningEffort, newSpeed, newWorkLocation, newWorktreePath, newEnvironmentId, newWorktreeSetupJson, newPinnedSummaryVisible, newUpdatedAt, meta.id)
+        `).run(newTitle, newProjectId, newScheduleId, newBotId, newParentSessionId, 'parentSessionId' in meta ? newParentSessionId : null, newBranch, newPinned, newUnread, newArchivedAt, newRightSidebarJson, newFirstPromptAt, newModelId, newReasoningEffort, newSpeed, newWorkLocation, newWorktreePath, newEnvironmentId, newWorktreeSetupJson, newPinnedSummaryVisible, newUpdatedAt, meta.id)
 
         if (newParentSessionId) {
           this.getStatement('DELETE FROM session_search_docs WHERE session_id = ?').run(meta.id)
@@ -1512,6 +1583,7 @@ export class SessionDatabaseService {
         const title = meta.title || 'New Session'
         const projectId = meta.projectId || null
         const scheduleId = meta.scheduleId || null
+        const botId = meta.botId || null
         const parentSessionId = meta.parentSessionId || null
         const isSubagent = parentSessionId ? 1 : 0
         const branch = meta.branch || null
@@ -1544,11 +1616,11 @@ export class SessionDatabaseService {
 
         this.getStatement(`
           INSERT INTO sessions (
-            id, project_id, schedule_id, parent_session_id, is_subagent, title, branch, pinned, unread, archived_at, right_sidebar_json, first_prompt_at, model_id, reasoning_effort, speed, work_location, worktree_path, environment_id, worktree_setup_json, pinned_summary_visible, pending_system_prompt_from, created_at, updated_at
+            id, project_id, schedule_id, bot_id, parent_session_id, is_subagent, title, branch, pinned, unread, archived_at, right_sidebar_json, first_prompt_at, model_id, reasoning_effort, speed, work_location, worktree_path, environment_id, worktree_setup_json, pinned_summary_visible, pending_system_prompt_from, created_at, updated_at
           ) VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
           )
-        `).run(meta.id, projectId, scheduleId, parentSessionId, isSubagent, title, branch, pinned, unread, archivedAt, rightSidebarJson, firstPromptAt, modelId, reasoningEffort, speed, workLocation, worktreePath, environmentId, worktreeSetupJson, pinnedSummaryVisible, meta.pendingSystemPromptFrom ?? null, createdAt, updatedAt)
+        `).run(meta.id, projectId, scheduleId, botId, parentSessionId, isSubagent, title, branch, pinned, unread, archivedAt, rightSidebarJson, firstPromptAt, modelId, reasoningEffort, speed, workLocation, worktreePath, environmentId, worktreeSetupJson, pinnedSummaryVisible, meta.pendingSystemPromptFrom ?? null, createdAt, updatedAt)
         if (isSubagent === 0) {
           this.getStatement(`
             INSERT OR IGNORE INTO session_search_docs (session_id, updated_at, content_text, has_unicode_case)
@@ -1569,7 +1641,7 @@ export class SessionDatabaseService {
 
     const stmt = this.getStatement(`
       INSERT INTO subagents (
-        id, session_id, parent_session_id, parent_tool_call_id, name, model_id, reasoning_effort, speed, status, color, icon, last_message, error_message, completed_at, paused_ms, created_at, updated_at
+        id, session_id, parent_session_id, parent_tool_call_id, name, model_id, reasoning_effort, speed, status, color, icon, last_message, error_message, execution_mode, trigger_origin, start_hook_state, completed_at, paused_ms, created_at, updated_at
       ) VALUES (
         @id,
         COALESCE(@session_id, @id),
@@ -1584,6 +1656,9 @@ export class SessionDatabaseService {
         @icon,
         @last_message,
         @error_message,
+        @execution_mode,
+        @trigger_origin,
+        @start_hook_state,
         @completed_at,
         @paused_ms,
         COALESCE(@created_at, @now),
@@ -1601,6 +1676,9 @@ export class SessionDatabaseService {
         icon = CASE WHEN excluded.icon IS NOT NULL THEN excluded.icon ELSE subagents.icon END,
         last_message = CASE WHEN excluded.last_message IS NOT NULL THEN excluded.last_message ELSE subagents.last_message END,
         error_message = CASE WHEN excluded.error_message IS NOT NULL THEN excluded.error_message ELSE subagents.error_message END,
+        execution_mode = COALESCE(excluded.execution_mode, subagents.execution_mode),
+        trigger_origin = COALESCE(excluded.trigger_origin, subagents.trigger_origin),
+        start_hook_state = COALESCE(excluded.start_hook_state, subagents.start_hook_state),
         completed_at = CASE WHEN excluded.completed_at IS NOT NULL THEN excluded.completed_at ELSE subagents.completed_at END,
         paused_ms = CASE WHEN excluded.paused_ms IS NOT NULL THEN excluded.paused_ms ELSE subagents.paused_ms END,
         updated_at = excluded.updated_at
@@ -1620,6 +1698,20 @@ export class SessionDatabaseService {
       icon: subAgent.icon ?? null,
       last_message: subAgent.lastMessage ?? null,
       error_message: subAgent.errorMessage ?? null,
+      execution_mode:
+        subAgent.executionMode === 'async' || subAgent.executionMode === 'sync'
+          ? subAgent.executionMode
+          : null,
+      trigger_origin:
+        subAgent.triggerOrigin === 'user' || subAgent.triggerOrigin === 'internal'
+          ? subAgent.triggerOrigin
+          : null,
+      start_hook_state:
+        subAgent.startHookState === 'pending' ||
+        subAgent.startHookState === 'accepted' ||
+        subAgent.startHookState === 'rejected'
+          ? subAgent.startHookState
+          : null,
       completed_at:
         typeof subAgent.completedAt === 'number' && Number.isFinite(subAgent.completedAt)
           ? subAgent.completedAt
@@ -2875,6 +2967,9 @@ export class SessionDatabaseService {
           unfinishedSessionIds.push(row.session_id)
           continue
         }
+        if (status === 'aborted' || stopReason === 'aborted') {
+          continue
+        }
         if (status === 'streaming' || stopReason === 'pending') {
           unfinishedSessionIds.push(row.session_id)
           continue
@@ -2891,12 +2986,7 @@ export class SessionDatabaseService {
           unfinishedSessionIds.push(row.session_id)
           continue
         }
-        if (
-          status === 'aborted' ||
-          stopReason === 'aborted' ||
-          status === 'error' ||
-          stopReason === 'error'
-        ) {
+        if (status === 'error' || stopReason === 'error') {
           continue
         }
         if (status !== 'done') {
@@ -2914,6 +3004,7 @@ export class SessionDatabaseService {
         sa.name, sa.model_id, sa.reasoning_effort, sa.speed, sa.status,
         sa.color, sa.icon, sa.last_message, sa.error_message,
         sa.role_id, sa.role_name, sa.role_prompt, sa.depth, sa.parent_agent_id,
+        sa.execution_mode, sa.trigger_origin, sa.start_hook_state,
         sa.completed_at, sa.paused_ms, sa.created_at, sa.updated_at
       FROM subagents sa
       LEFT JOIN sessions parent ON parent.id = sa.parent_session_id
@@ -2943,6 +3034,9 @@ export class SessionDatabaseService {
       role_prompt: string | null
       depth: number | null
       parent_agent_id: string | null
+      execution_mode: string | null
+      trigger_origin: string | null
+      start_hook_state: string | null
       completed_at: number | null
       paused_ms: number | null
       created_at: number
@@ -2973,6 +3067,17 @@ export class SessionDatabaseService {
         ...(row.role_prompt ? { rolePrompt: row.role_prompt } : {}),
         ...(typeof row.depth === 'number' ? { depth: row.depth } : {}),
         ...(row.parent_agent_id ? { parentAgentId: row.parent_agent_id } : {}),
+        ...(row.execution_mode === 'async' || row.execution_mode === 'sync'
+          ? { executionMode: row.execution_mode }
+          : {}),
+        ...(row.trigger_origin === 'user' || row.trigger_origin === 'internal'
+          ? { triggerOrigin: row.trigger_origin }
+          : {}),
+        ...(row.start_hook_state === 'pending' ||
+        row.start_hook_state === 'accepted' ||
+        row.start_hook_state === 'rejected'
+          ? { startHookState: row.start_hook_state }
+          : {}),
       })
     }
 

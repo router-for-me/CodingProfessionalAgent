@@ -3,9 +3,14 @@ import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@/i18n'
+import { useSessionStore } from '@/stores/sessionStore'
 import { useUiStore } from '@/stores/uiStore'
 import { createHostServices } from '@/application/services/createHostServices'
-import { TitleBarLeftContribution, TitleBarRightContribution } from './TitleBarContributions'
+import {
+  TitleBarCenterContribution,
+  TitleBarLeftContribution,
+  TitleBarRightContribution,
+} from './TitleBarContributions'
 
 describe('TitleBarLeftContribution', () => {
   beforeEach(async () => {
@@ -122,5 +127,43 @@ describe('TitleBarRightContribution', () => {
     await user.click(toggle)
 
     expect(useUiStore.getState().pinnedSummaryVisible).toBe(true)
+  })
+})
+
+describe('TitleBarCenterContribution', () => {
+  beforeEach(async () => {
+    createHostServices()
+    await i18n.changeLanguage('en')
+    useSessionStore.setState({
+      sessions: [
+        {
+          id: 'normal-sess',
+          title: 'Normal Chat',
+          pinned: false,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+        {
+          id: 'bot-sess',
+          title: 'Health Bot',
+          botId: 'bot-1',
+          pinned: false,
+          createdAt: 2,
+          updatedAt: 2,
+        },
+      ],
+    })
+  })
+
+  it('renders session title for normal sessions and hides for bot sessions', () => {
+    const { rerender } = render(
+      <TitleBarCenterContribution sessionId="normal-sess" sessionTitle="Normal Chat" />,
+    )
+    expect(screen.getByText('Normal Chat')).toBeInTheDocument()
+
+    rerender(
+      <TitleBarCenterContribution sessionId="bot-sess" sessionTitle="Health Bot" />,
+    )
+    expect(screen.queryByText('Health Bot')).not.toBeInTheDocument()
   })
 })

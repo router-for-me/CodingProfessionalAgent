@@ -522,4 +522,90 @@ describe('sessionStore', () => {
         ?.unread,
     ).toBeUndefined()
   })
+
+  it('queues an unread reveal request when entering an unread Bot session and preserves it across repeated setCurrentSession calls', () => {
+    const botSessionId = useSessionStore.getState().createSession({
+      title: 'Alert Bot',
+      botId: 'bot-alert-1',
+    })
+    const otherSessionId = useSessionStore.getState().createSession({
+      title: 'Normal Chat',
+    })
+
+    // Record baseline last-read assistant message while viewing the Bot session
+    useSessionStore.getState().setCurrentSession(botSessionId)
+    useSessionStore.getState().setLastReadAssistantMessageId(botSessionId, 'a-prev-1')
+
+    // Switch away and receive a new background Bot reply (unread)
+    useSessionStore.getState().setCurrentSession(otherSessionId)
+    useSessionStore.getState().markUnread(botSessionId, true)
+
+    // Clicking the unread Bot session captures reveal request and clears unread
+    useSessionStore.getState().setCurrentSession(botSessionId)
+    const afterFirstSelect = useSessionStore.getState()
+    expect(
+      afterFirstSelect.sessions.find((s) => s.id === botSessionId)?.unread,
+    ).toBeUndefined()
+    const reveal = afterFirstSelect.pendingUnreadRevealBySession[botSessionId]
+    expect(reveal).toEqual({
+      nonce: expect.any(Number),
+      afterMessageId: 'a-prev-1',
+    })
+
+    // ChatView mount invokes setCurrentSession again when unread is already cleared -> must preserve pending reveal
+    useSessionStore.getState().setCurrentSession(botSessionId)
+    expect(
+      useSessionStore.getState().pendingUnreadRevealBySession[botSessionId],
+    ).toEqual(reveal)
+
+    // Consuming with a stale nonce is a no-op; consuming with the exact nonce clears it
+    useSessionStore.getState().consumeUnreadRevealRequest(botSessionId, reveal!.nonce + 99)
+    expect(
+      useSessionStore.getState().pendingUnreadRevealBySession[botSessionId],
+    ).toEqual(reveal)
+    useSessionStore.getState().consumeUnreadRevealRequest(botSessionId, reveal!.nonce)
+    expect(
+      useSessionStore.getState().pendingUnreadRevealBySession[botSessionId],
+    ).toBeUndefined()
+
+    // Entering an unread non-Bot session does not queue a Bot unread reveal
+    useSessionStore.getState().markUnread(otherSessionId, true)
+    useSessionStore.getState().setCurrentSession(otherSessionId)
+    expect(
+      useSessionStore.getState().pendingUnreadRevealBySession[otherSessionId],
+    ).toBeUndefined()
+  })
+
+  it('clears pending unread reveal when leaving or removing a Bot session', () => {
+    const botSessionId = useSessionStore.getState().createSession({
+      title: 'Monitor Bot',
+      botId: 'bot-mon-1',
+    })
+    const otherId = useSessionStore.getState().createSession({ title: 'Other' })
+
+    useSessionStore.getState().setCurrentSession(otherId)
+    useSessionStore.getState().markUnread(botSessionId, true)
+    useSessionStore.getState().setCurrentSession(botSessionId)
+    expect(
+      useSessionStore.getState().pendingUnreadRevealBySession[botSessionId],
+    ).toBeDefined()
+
+    // Leaving the Bot session clears its unconsumed reveal request
+    useSessionStore.getState().setCurrentSession(otherId)
+    expect(
+      useSessionStore.getState().pendingUnreadRevealBySession[botSessionId],
+    ).toBeUndefined()
+
+    // Deleting the session clears both reveal request and lastRead baseline
+    useSessionStore.getState().setLastReadAssistantMessageId(botSessionId, 'a-1')
+    useSessionStore.getState().markUnread(botSessionId, true)
+    useSessionStore.getState().setCurrentSession(botSessionId)
+    useSessionStore.getState().removeSession(botSessionId)
+    expect(
+      useSessionStore.getState().pendingUnreadRevealBySession[botSessionId],
+    ).toBeUndefined()
+    expect(
+      useSessionStore.getState().lastReadAssistantMessageIdBySession[botSessionId],
+    ).toBeUndefined()
+  })
 })

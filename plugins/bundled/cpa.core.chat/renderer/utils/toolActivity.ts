@@ -99,6 +99,7 @@ export type CompactToolCallPart = Extract<DisplayMessagePart, { type: 'tool_call
 export type CompactActivitySegment =
   | { type: 'tools'; parts: CompactToolCallPart[] }
   | { type: 'spawns'; parts: CompactToolCallPart[] }
+  | { type: 'part'; part: CompactToolCallPart }
   | { type: 'text'; text: string }
 
 export function normalizeToolCallId(id: string): string {
@@ -433,6 +434,115 @@ export function resolvePartGroupKey(
   return undefined
 }
 
+export type BotBodySegment =
+  | { type: 'text'; text: string }
+  | { type: 'standalone'; part: Extract<DisplayMessagePart, { type: 'tool_call' }> }
+
+/**
+ * Check whether a standalone plugin tool part carries renderable body content
+ * (e.g. a proactive Bot notification with non-empty message text).
+ */
+export function isRenderableStandalonePart(
+  part: Extract<DisplayMessagePart, { type: 'tool_call' }>,
+): boolean {
+  const detailsRecord =
+    part.details && typeof part.details === 'object'
+      ? (part.details as Record<string, unknown>)
+      : undefined
+  const argsRecord =
+    part.args && typeof part.args === 'object'
+      ? (part.args as Record<string, unknown>)
+      : undefined
+  const hasDetailsMessageField = typeof detailsRecord?.message === 'string'
+  const hasArgsMessageField = typeof argsRecord?.message === 'string'
+  if (hasDetailsMessageField || hasArgsMessageField) {
+    const detailsMessage = hasDetailsMessageField
+      ? (detailsRecord!.message as string).trim()
+      : ''
+    const argsMessage = hasArgsMessageField
+      ? (argsRecord!.message as string).trim()
+      : ''
+    return (detailsMessage || argsMessage).length > 0
+  }
+  const hasDetailsKeys = Boolean(detailsRecord && Object.keys(detailsRecord).length > 0)
+  const hasArgsKeys = Boolean(argsRecord && Object.keys(argsRecord).length > 0)
+  return hasDetailsKeys || hasArgsKeys
+}
+
+/**
+ * Extract only visible body segments for Bot sessions:
+ * - Drops thinking blocks and all non-standalone tool calls (including subagent tools).
+ * - Keeps non-empty body text and renderable standalone cards.
+ * - Joins text separated by stripped tool/thinking parts with clean paragraph breaks.
+ */
+export function extractBotBodySegments(
+  parts: readonly DisplayMessagePart[] | undefined,
+  fallbackContent = '',
+  renderers?: readonly any[],
+): BotBodySegment[] {
+  const segments: BotBodySegment[] = []
+  let hasAnyTextSegment = false
+  let pendingParagraphBreak = false
+
+  if (parts && parts.length > 0) {
+    for (const part of parts) {
+      if (!part) continue
+      if (part.type === 'text') {
+        if (!part.text) continue
+        const prev = segments[segments.length - 1]
+        if (!part.text.trim()) {
+          if (prev && prev.type === 'text' && !pendingParagraphBreak) {
+            prev.text = `${prev.text}${part.text}`
+          }
+          continue
+        }
+        hasAnyTextSegment = true
+        if (prev && prev.type === 'text') {
+          const separator = pendingParagraphBreak
+            ? prev.text.endsWith('\n\n')
+              ? ''
+              : prev.text.endsWith('\n')
+                ? '\n'
+                : '\n\n'
+            : ''
+          prev.text = `${prev.text}${separator}${part.text}`
+        } else {
+          segments.push({ type: 'text', text: part.text })
+        }
+        pendingParagraphBreak = false
+        continue
+      }
+      if (
+        part.type === 'tool_call' &&
+        resolvePartGroupKey(part, renderers) === 'standalone' &&
+        isRenderableStandalonePart(part)
+      ) {
+        segments.push({ type: 'standalone', part })
+        pendingParagraphBreak = false
+        continue
+      }
+      if (segments.length > 0 && segments[segments.length - 1]?.type === 'text') {
+        pendingParagraphBreak = true
+      }
+    }
+  }
+
+  if (!hasAnyTextSegment && fallbackContent.trim()) {
+    segments.push({ type: 'text', text: fallbackContent })
+  }
+
+  return segments
+}
+
+/** True when a Bot assistant message has visible body text or a renderable standalone card. */
+export function hasVisibleBotBody(
+  parts: readonly DisplayMessagePart[] | undefined,
+  content = '',
+  renderers?: readonly any[],
+): boolean {
+  return extractBotBodySegments(parts, content, renderers).length > 0
+}
+
 /**
  * Fold consecutive tool calls for compact activity.
  * Thinking and blank text do not split a run; only body text or spawn_agent does.
@@ -461,6 +571,11 @@ export function groupCompactActivityParts(
       continue
     }
     const currentGroupKey = getGroup(part)
+    if (currentGroupKey === 'standalone' && part.type === 'tool_call') {
+      segments.push({ type: 'part', part })
+      index += 1
+      continue
+    }
     if (currentGroupKey === 'spawns' || currentGroupKey === 'subagent') {
       const group: CompactToolCallPart[] = []
       while (index < parts.length) {
@@ -488,7 +603,7 @@ export function groupCompactActivityParts(
         continue
       }
       const nextKey = getGroup(next)
-      if (next.type === 'tool_call' && nextKey !== 'spawns' && nextKey !== 'subagent') {
+      if (next.type === 'tool_call' && nextKey !== 'spawns' && nextKey !== 'subagent' && nextKey !== 'standalone') {
         group.push(next)
         index += 1
         continue

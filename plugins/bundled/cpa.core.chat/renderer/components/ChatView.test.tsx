@@ -251,4 +251,246 @@ describe('ChatView', () => {
             })
         })
     })
+
+    it('renders Bot session replies in left-aligned bubbles and hides assistant-message-actions', () => {
+        mockSessions = [
+            {
+                id: 'bot-session-1',
+                botId: 'bot-1',
+                title: 'Release Monitor',
+                pinned: false,
+                createdAt: Date.now(),
+                updatedAt: Date.now(),
+            },
+        ]
+        mockMessages = [
+            {
+                kind: 'message',
+                id: 'u1',
+                sessionId: 'bot-session-1',
+                role: 'user',
+                content: 'How is the build?',
+                parts: [{ type: 'text', text: 'How is the build?' }],
+                createdAt: 100,
+            } as any,
+            {
+                kind: 'message',
+                id: 'a1',
+                sessionId: 'bot-session-1',
+                role: 'assistant',
+                content: 'All CI jobs are green.',
+                parts: [{ type: 'text', text: 'All CI jobs are green.' }],
+                status: 'done',
+                createdAt: 105,
+                completedAt: 110,
+            } as any,
+        ]
+
+        render(
+            <HostServicesProvider services={mockServices as any}>
+                <ChatView sessionId="bot-session-1" />
+            </HostServicesProvider>,
+        )
+
+        expect(screen.getByTestId('user-message-bubble')).toHaveTextContent('How is the build?')
+        expect(screen.getByTestId('bot-message-bubble')).toHaveTextContent('All CI jobs are green.')
+        expect(screen.queryByTestId('assistant-message-actions')).not.toBeInTheDocument()
+    })
+
+    it('keeps active waiting indicator visible during a normal user turn even after an internal [System notice] entry is appended', () => {
+        mockAgentRunState = { isStreaming: true, activeRunId: 'run-notice-1' }
+        mockSessions = [
+            {
+                id: 'normal-session-1',
+                title: 'Normal Chat',
+                pinned: false,
+                createdAt: Date.now(),
+                updatedAt: Date.now(),
+            },
+        ]
+        mockMessages = [
+            {
+                kind: 'message',
+                id: 'u-visible-1',
+                sessionId: 'normal-session-1',
+                role: 'user',
+                content: 'Run diagnostics',
+                parts: [{ type: 'text', text: 'Run diagnostics' }],
+                createdAt: 100,
+            } as any,
+        ]
+        mockServices.chatMessages.getEntries = vi.fn(() => [
+            {
+                id: 'u-visible-1',
+                sessionId: 'normal-session-1',
+                kind: 'user',
+                createdAt: 100,
+                content: [{ type: 'text', text: 'Run diagnostics' }],
+            },
+            {
+                id: 'u-prep-notice',
+                sessionId: 'normal-session-1',
+                kind: 'user',
+                visibility: 'internal',
+                createdAt: 101,
+                content: [{ type: 'text', text: '[System notice] Code Mode unavailable; using direct tools.' }],
+            },
+        ])
+
+        render(
+            <HostServicesProvider services={mockServices as any}>
+                <ChatView sessionId="normal-session-1" />
+            </HostServicesProvider>,
+        )
+
+        expect(screen.getByTestId('turn-header')).toBeInTheDocument()
+    })
+
+    it('renders queued Bot user messages like normal sent messages and hides message edit while Bot is running', () => {
+        mockAgentRunState = { isStreaming: true, activeRunId: 'run-bot-active' }
+        mockSessions = [
+            {
+                id: 'bot-session-queued',
+                botId: 'bot-1',
+                title: 'Ops Bot',
+                pinned: false,
+                createdAt: Date.now(),
+                updatedAt: Date.now(),
+            },
+        ]
+        mockMessages = [
+            {
+                kind: 'message',
+                id: 'u-bot-sent-1',
+                sessionId: 'bot-session-queued',
+                role: 'user',
+                content: 'Already sent message',
+                parts: [{ type: 'text', text: 'Already sent message' }],
+                createdAt: 100,
+            } as any,
+            {
+                kind: 'message',
+                id: 'u-bot-queued-2',
+                sessionId: 'bot-session-queued',
+                role: 'user',
+                content: 'Queued follow-up message',
+                parts: [{ type: 'text', text: 'Queued follow-up message' }],
+                createdAt: 110,
+                pendingStatus: 'queue',
+            } as any,
+        ]
+
+        render(
+            <HostServicesProvider services={mockServices as any}>
+                <ChatView sessionId="bot-session-queued" />
+            </HostServicesProvider>,
+        )
+
+        const bubbles = screen.getAllByTestId('user-message-bubble')
+        expect(bubbles).toHaveLength(2)
+        // Both already-sent and queued user bubbles share identical className without queued styling
+        expect(bubbles[1].className).toBe(bubbles[0].className)
+        expect(bubbles[1].className).not.toContain('border-dashed')
+        expect(bubbles[1].className).not.toContain('animate-pulse')
+        expect(screen.queryByText('Queued')).not.toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: /recall/i })).not.toBeInTheDocument()
+        // Edit button is suppressed while Bot is actively running so dialog cannot abort it
+        expect(screen.queryByRole('button', { name: /^Edit$/i })).not.toBeInTheDocument()
+    })
+
+    it('waits for ensureSessionLoaded, flashes unread Bot replies, consumes the reveal request, and records last-read baseline', async () => {
+        let pendingReveal: { nonce: number; afterMessageId?: string } | undefined = {
+            nonce: 11,
+            afterMessageId: 'a-bot-read',
+        }
+        const sessionListeners = new Set<() => void>()
+        const notifySessionListeners = () => {
+            for (const listener of sessionListeners) listener()
+        }
+        let resolveLoad!: () => void
+        const loadPromise = new Promise<void>((resolve) => {
+            resolveLoad = resolve
+        })
+        const setLastReadAssistantMessageId = vi.fn()
+        const consumeUnreadRevealRequest = vi.fn((_sid: string, nonce: number) => {
+            if (pendingReveal?.nonce === nonce) {
+                pendingReveal = undefined
+                notifySessionListeners()
+            }
+        })
+
+        mockSessions = [
+            {
+                id: 'bot-session-unread',
+                botId: 'bot-unread-1',
+                title: 'Deploy Bot',
+                pinned: false,
+                createdAt: 100,
+                updatedAt: 200,
+            },
+        ]
+        mockMessages = [
+            {
+                kind: 'message',
+                id: 'a-bot-read',
+                sessionId: 'bot-session-unread',
+                role: 'assistant',
+                content: 'Earlier seen message',
+                parts: [{ type: 'text', text: 'Earlier seen message' }],
+                status: 'done',
+                createdAt: 110,
+                completedAt: 115,
+                turnBoundaryId: 'turn-read',
+            } as any,
+            {
+                kind: 'message',
+                id: 'a-bot-unread-new',
+                sessionId: 'bot-session-unread',
+                role: 'assistant',
+                content: 'Brand new Bot alert',
+                parts: [{ type: 'text', text: 'Brand new Bot alert' }],
+                status: 'done',
+                createdAt: 150,
+                completedAt: 155,
+                turnBoundaryId: 'turn-unread-new',
+            } as any,
+        ]
+        mockServices.sessions.subscribe = (listener: () => void) => {
+            sessionListeners.add(listener)
+            return () => sessionListeners.delete(listener)
+        }
+        mockServices.sessions.getUnreadRevealRequest = () => pendingReveal
+        mockServices.sessions.consumeUnreadRevealRequest = consumeUnreadRevealRequest
+        mockServices.sessions.setLastReadAssistantMessageId = setLastReadAssistantMessageId
+        mockServices.chatMessages.ensureSessionLoaded = vi.fn(() => loadPromise)
+
+        render(
+            <HostServicesProvider services={mockServices as any}>
+                <ChatView sessionId="bot-session-unread" />
+            </HostServicesProvider>,
+        )
+
+        // Before ensureSessionLoaded finishes, reveal is not consumed and baseline is not overwritten
+        expect(consumeUnreadRevealRequest).not.toHaveBeenCalled()
+        expect(setLastReadAssistantMessageId).not.toHaveBeenCalled()
+
+        await act(async () => {
+            resolveLoad()
+            await loadPromise
+        })
+
+        await waitFor(() => {
+            expect(consumeUnreadRevealRequest).toHaveBeenCalledWith('bot-session-unread', 11)
+        })
+        const bubbles = screen.getAllByTestId('bot-message-bubble')
+        expect(bubbles).toHaveLength(2)
+        expect(bubbles[0]).not.toHaveClass('animate-bot-unread-flash')
+        expect(bubbles[1]).toHaveClass('animate-bot-unread-flash')
+        await waitFor(() => {
+            expect(setLastReadAssistantMessageId).toHaveBeenCalledWith(
+                'bot-session-unread',
+                'a-bot-unread-new',
+            )
+        })
+    })
 })

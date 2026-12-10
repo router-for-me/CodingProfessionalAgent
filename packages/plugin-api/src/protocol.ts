@@ -86,12 +86,15 @@ export type ToolResultContentBlock =
     | { type: 'text'; text: string }
     | { type: 'image'; data: string; mimeType: string }
 
+export type EntryVisibility = 'visible' | 'internal'
+
 export interface EntryBase {
     id: string
     sessionId: string
     createdAt: number
     version?: 1
     pausedMs?: number
+    visibility?: EntryVisibility
 }
 
 export type UserPendingStatus = 'steer' | 'queue'
@@ -103,6 +106,14 @@ export interface UserEntry extends EntryBase {
     pendingStatus?: UserPendingStatus
     /** Dynamic reasoning effort applied for this user turn. */
     reasoningEffort?: string
+    /** Resolved turn visibility for assistant outputs initiated by this user entry (independent of entry.visibility). */
+    turnVisibility?: EntryVisibility
+    /** Structured trigger origin for this user entry, used to preserve policy semantics across crash recovery. */
+    runTrigger?: 'user' | 'bot' | 'subagent-callback'
+    /** Stable delivery IDs of async subagent completion callbacks committed into this user entry. */
+    subagentCallbackDeliveryIds?: string[]
+    /** Normalized parent toolCallId (e.g. send_message) that created this subagent user entry, for replay idempotency. */
+    parentToolCallId?: string
 }
 
 export interface AssistantEntry extends EntryBase {

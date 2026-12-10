@@ -9,12 +9,14 @@ import type {
     HookEventName,
     HookInput,
     HookResult,
+    SessionRunPolicy,
 } from '@cpa/plugin-api'
 import {
     rendererRegistry,
     type RendererRegistry,
 } from '@/plugins/platform/rendererRegistry'
 import {
+    agentPluginRuntime,
     agentRegistry,
 } from '@/plugins/platform/AgentPluginRuntimeHost'
 
@@ -28,6 +30,7 @@ export type {
 export interface HookExecutionResult {
     continue: boolean
     shouldStop?: boolean
+    retryable?: boolean
     message?: string
     stopReason?: string
     additionalContexts: string[]
@@ -36,6 +39,7 @@ export interface HookExecutionResult {
     systemMessage?: string
     decision?: 'allow' | 'deny' | 'ask'
     permissionMode?: 'allow' | 'deny' | 'ask'
+    sessionRunPolicy?: SessionRunPolicy
     errors: Error[]
 }
 
@@ -68,6 +72,7 @@ export async function runHook(
         return {
             continue: shouldContinue,
             shouldStop: !shouldContinue,
+            ...(result?.retryable ? { retryable: true } : {}),
             message: result?.message ?? result?.stopReason,
             stopReason: result?.stopReason ?? result?.message,
             additionalContexts,
@@ -76,6 +81,7 @@ export async function runHook(
             systemMessage: result?.systemMessage,
             decision: result?.decision,
             permissionMode: result?.permissionMode,
+            sessionRunPolicy: result?.sessionRunPolicy,
             errors: [],
         }
     } catch (err) {
@@ -191,6 +197,7 @@ export async function executeHookContributions(
             return {
                 continue: false,
                 shouldStop: true,
+                ...(res.retryable ? { retryable: true } : {}),
                 message: res.message ?? res.stopReason,
                 stopReason: res.stopReason ?? res.message,
                 additionalContexts,
@@ -220,9 +227,225 @@ export async function executeHookContributions(
 }
 
 /**
+ * Execute capability-gated BeforeSessionRun hooks registered in the isolated Agent Registry.
+ * Only plugins holding the 'agent.run' capability may participate in BeforeSessionRun policy hooks,
+ * and hook inputs never include user message text or attachments.
+ */
+export async function executeBeforeSessionRunHooks(
+    input: {
+        sessionId: string
+        payload: Record<string, unknown>
+        signal?: AbortSignal
+    },
+    context?: {
+        extensionRegistry?: RendererRegistry
+        hooks?: readonly HookContribution[]
+        hasCapability?: (pluginId: string, capability: string) => boolean
+    },
+): Promise<HookExecutionResult> {
+    const targetRegistry = context?.extensionRegistry ?? agentRegistry
+    const checkCap =
+        context?.hasCapability ??
+        ((pluginId: string, capability: string): boolean => {
+            const pkg = agentPluginRuntime.catalog.getPackage(pluginId)
+            const declared = pkg?.manifest?.capabilities
+            return Array.isArray(declared) && declared.includes(capability)
+        })
+
+    let hooks: HookContribution[] = []
+    if (context?.hooks) {
+        hooks = context.hooks.filter((h) => h.event === 'BeforeSessionRun')
+    } else if (typeof targetRegistry?.kernelRegistry?.list === 'function') {
+        const records = targetRegistry.kernelRegistry.list<HookContribution>('hook')
+        for (const rec of records) {
+            if (rec.value?.event !== 'BeforeSessionRun') continue
+            if (!checkCap(rec.owner.id, 'agent.run')) continue
+            hooks.push(rec.value)
+        }
+    }
+
+    hooks.sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+
+    const mergeSessionRunPolicies = (
+        prev: SessionRunPolicy | undefined,
+        next: SessionRunPolicy,
+    ): SessionRunPolicy => {
+        if (!prev) return { ...next }
+        const mergedAllowedTools =
+            prev.allowedToolNames && next.allowedToolNames
+                ? prev.allowedToolNames.filter((name) => next.allowedToolNames!.includes(name))
+                : (prev.allowedToolNames ?? next.allowedToolNames)
+        const prevFinish = prev.onRunFinish
+        const nextFinish = next.onRunFinish
+        return {
+            ...next,
+            ...prev,
+            // Restrictive fields may only tighten, never weaken an earlier authoritative policy
+            ...(mergedAllowedTools !== undefined ? { allowedToolNames: mergedAllowedTools } : {}),
+            ...(prev.clearProjectContext || next.clearProjectContext
+                ? { clearProjectContext: true }
+                : {}),
+            ...(prev.ignoreGlobalSystemFiles || next.ignoreGlobalSystemFiles
+                ? { ignoreGlobalSystemFiles: true }
+                : {}),
+            ...(prev.subagentExecutionMode ?? next.subagentExecutionMode
+                ? { subagentExecutionMode: prev.subagentExecutionMode ?? next.subagentExecutionMode }
+                : {}),
+            ...(prev.ensureSubagentsEnabled || next.ensureSubagentsEnabled
+                ? { ensureSubagentsEnabled: true }
+                : {}),
+            ...(prev.subagentRoles !== undefined || next.subagentRoles !== undefined
+                ? { subagentRoles: prev.subagentRoles ?? next.subagentRoles }
+                : {}),
+            ...(prevFinish && nextFinish
+                ? {
+                      onRunFinish: (succeeded, errorMessage, meta) => {
+                          let prevResult: void | Promise<void>
+                          let nextResult: void | Promise<void>
+                          try {
+                              prevResult = prevFinish(succeeded, errorMessage, meta)
+                          } finally {
+                              nextResult = nextFinish(succeeded, errorMessage, meta)
+                          }
+                          const hasAsync =
+                              Boolean(prevResult && typeof (prevResult as Promise<void>).then === 'function') ||
+                              Boolean(nextResult && typeof (nextResult as Promise<void>).then === 'function')
+                          if (hasAsync) {
+                              return Promise.allSettled([
+                                  Promise.resolve(prevResult),
+                                  Promise.resolve(nextResult),
+                              ]).then(() => undefined)
+                          }
+                          return undefined
+                      },
+                  }
+                : { onRunFinish: prevFinish ?? nextFinish }),
+        }
+    }
+
+    let mergedPolicy: SessionRunPolicy | undefined
+    let rolledBack = false
+    const rollbackAcquiredLeases = (reason: string): void => {
+        if (rolledBack) return
+        rolledBack = true
+        try {
+            mergedPolicy?.onRunFinish?.(false, reason, { aborted: true })
+        } catch {
+            // Best-effort lease rollback
+        }
+    }
+
+    const errors: Error[] = []
+    const additionalContexts: string[] = []
+
+    for (const hook of hooks) {
+        if (input.signal?.aborted) {
+            rollbackAcquiredLeases('Aborted before session run')
+            return {
+                continue: false,
+                shouldStop: true,
+                message: 'Aborted before session run',
+                stopReason: 'aborted',
+                additionalContexts,
+                errors,
+            }
+        }
+        let res: HookExecutionResult
+        try {
+            res = await runHook(hook, {
+                event: 'BeforeSessionRun',
+                sessionId: input.sessionId,
+                payload: input.payload,
+                signal: input.signal,
+            })
+        } catch (err) {
+            const reason = err instanceof Error ? err.message : String(err ?? 'BeforeSessionRun hook failed')
+            rollbackAcquiredLeases(reason)
+            throw err
+        }
+        if (res.errors.length > 0) {
+            errors.push(...res.errors)
+        }
+        if (res.additionalContexts.length > 0) {
+            additionalContexts.push(...res.additionalContexts)
+        }
+        if (res.sessionRunPolicy) {
+            mergedPolicy = mergeSessionRunPolicies(mergedPolicy, res.sessionRunPolicy)
+        }
+        if (input.signal?.aborted) {
+            rollbackAcquiredLeases('Aborted before session run')
+            return {
+                continue: false,
+                shouldStop: true,
+                message: 'Aborted before session run',
+                stopReason: 'aborted',
+                additionalContexts,
+                errors,
+            }
+        }
+        if (res.continue === false || res.decision === 'deny') {
+            const denyReason = res.message ?? res.stopReason ?? 'Session run denied by policy'
+            rollbackAcquiredLeases(denyReason)
+            return {
+                continue: false,
+                shouldStop: true,
+                ...(res.retryable ? { retryable: true } : {}),
+                message: res.message ?? res.stopReason,
+                stopReason: res.stopReason ?? res.message,
+                additionalContexts,
+                errors,
+            }
+        }
+    }
+
+    if (input.signal?.aborted) {
+        rollbackAcquiredLeases('Aborted before session run')
+        return {
+            continue: false,
+            shouldStop: true,
+            message: 'Aborted before session run',
+            stopReason: 'aborted',
+            additionalContexts,
+            errors,
+        }
+    }
+
+    return {
+        continue: true,
+        shouldStop: false,
+        additionalContexts,
+        sessionRunPolicy: mergedPolicy,
+        errors,
+    }
+}
+
+export function hasBeforeSessionRunHooks(context?: {
+    extensionRegistry?: RendererRegistry
+    hasCapability?: (pluginId: string, capability: string) => boolean
+}): boolean {
+    const targetRegistry = context?.extensionRegistry ?? agentRegistry
+    if (typeof targetRegistry?.kernelRegistry?.list !== 'function') {
+        return false
+    }
+    const checkCap =
+        context?.hasCapability ??
+        ((pluginId: string, capability: string): boolean => {
+            const pkg = agentPluginRuntime.catalog.getPackage(pluginId)
+            const declared = pkg?.manifest?.capabilities
+            return Array.isArray(declared) && declared.includes(capability)
+        })
+    const records = targetRegistry.kernelRegistry.list<HookContribution>('hook')
+    return records.some(
+        (rec) => rec.value?.event === 'BeforeSessionRun' && checkCap(rec.owner.id, 'agent.run'),
+    )
+}
+
+/**
  * Facade class for HookProvider.
  */
 export class HookProvider {
     static runHook = runHook
     static execute = executeHookContributions
+    static hasBeforeSessionRunHooks = hasBeforeSessionRunHooks
+    static executeBeforeSessionRun = executeBeforeSessionRunHooks
 }

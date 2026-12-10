@@ -109,6 +109,18 @@ export const askAgentEntry = definePluginEntry({
                                 return undefined
                             }
                         },
+                        isBotSession: (sessionId: string) => {
+                            try {
+                                const sessionService = context.getService?.(SessionServiceToken)
+                                const snapshot = sessionService?.getSnapshot?.()
+                                const matched = Array.isArray(snapshot)
+                                    ? snapshot.find((item) => item?.id === sessionId)
+                                    : undefined
+                                return typeof matched?.botId === 'string' && matched.botId.trim().length > 0
+                            } catch {
+                                return false
+                            }
+                        },
                     }),
             },
         })

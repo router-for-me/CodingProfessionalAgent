@@ -1,7 +1,15 @@
 import type {
   AgentRunStatus,
   AppSettings,
+  BotClaimResult,
+  BotItem,
+  BotPauseReason,
+  BotSettleInput,
+  BotStatus,
+  BotTriggerKind,
   CacheWarmingMode,
+  CreateBotInput,
+  EntryVisibility,
   CacheWarmingSettings,
   CliProxyApiSettings,
   CliProxyTunnelPhase,
@@ -46,11 +54,14 @@ import type {
   ShortcutsConfig,
   ShortcutsMap,
   Speed,
+  SubagentRole,
+  SystemAlertNotificationPayload,
   SystemPromptEnhancementSettings,
   SystemPromptLanguage,
   TerminalPosition,
   ThemeMode,
   ToolStatus,
+  UpdateBotInput,
   UserProfileSettings,
   WebServerSettings,
   WorktreeService,
@@ -70,7 +81,15 @@ import type { UpdateStatusSnapshot } from './updateTypes.js'
 export type {
   AgentRunStatus,
   AppSettings,
+  BotClaimResult,
+  BotItem,
+  BotPauseReason,
+  BotSettleInput,
+  BotStatus,
+  BotTriggerKind,
   CacheWarmingMode,
+  CreateBotInput,
+  EntryVisibility,
   CacheWarmingSettings,
   CliProxyApiSettings,
   CliProxyTunnelPhase,
@@ -115,11 +134,14 @@ export type {
   ShortcutsConfig,
   ShortcutsMap,
   Speed,
+  SubagentRole,
+  SystemAlertNotificationPayload,
   SystemPromptEnhancementSettings,
   SystemPromptLanguage,
   TerminalPosition,
   ThemeMode,
   ToolStatus,
+  UpdateBotInput,
   UserProfileSettings,
   WebServerSettings,
   WorktreeService,
@@ -254,6 +276,10 @@ export type NativeEventKind =
   | 'session:delegate-run'
   | 'session:resume-prompt-state'
   | 'session:resume-prompt-action'
+  | 'bot:updated'
+  | 'bot:due'
+  | 'bot:abort-run'
+  | 'notification:system-alert'
   | (string & {})
 
 export interface NativeEvent {
@@ -469,6 +495,9 @@ export interface SubAgentItem {
   rolePrompt?: string | null
   depth?: number
   parentAgentId?: string | null
+  executionMode?: 'sync' | 'async' | null
+  triggerOrigin?: 'user' | 'internal' | null
+  startHookState?: 'pending' | 'accepted' | 'rejected' | null
   completedAt?: number | null
   pausedMs?: number | null
   createdAt?: number
@@ -498,6 +527,20 @@ export interface SessionDelegateRunRequest {
   isNewSession?: boolean
   skillReferences?: { start: number; name: string }[]
   followUpMode?: 'steer' | 'queue'
+  /** Controls whether subagents execute synchronously or asynchronously in the background. */
+  subagentExecutionMode?: 'sync' | 'async'
+  /** When true, ensures subagent orchestration remains enabled for this run. */
+  ensureSubagentsEnabled?: boolean
+  /** Optional session-scoped subagent role presets overriding global subagent roles. */
+  subagentRoles?: readonly SubagentRole[]
+  /** Optional visibility tag stamped onto entries created in this turn. */
+  turnVisibility?: 'visible' | 'internal'
+  /** Optional visibility stamped specifically on the created user entry. */
+  userEntryVisibility?: 'visible' | 'internal'
+  /** When true, preserves the session's existing title and makes title-tool renames a no-op for this run. */
+  preserveTitle?: boolean
+  /** When false, avoids overwriting project default workLocation/environmentId during send/worktree setup. */
+  updateProjectDefaults?: boolean
   /** 'compact' compacts the session context; 'resume' resumes an interrupted session instead of sending a message. */
   action?: 'compact' | 'resume'
 }
@@ -639,6 +682,7 @@ export interface HostTransportApi {
 export interface SessionSetSystemPromptOptions {
   isSubagent?: boolean
   parentSessionId?: string
+  expectedPromptRevision?: number
 }
 
 export interface ElectronBridgeApi {
@@ -720,6 +764,18 @@ export interface ElectronBridgeApi {
   ScheduleSettleRun(taskId: string, period: number, claim: string, acceptedAt: number | null): Promise<void>
   ScheduleRecoverRun(taskId: string): Promise<boolean>
 
+  // Bot
+  BotList?(): Promise<BotItem[]>
+  BotGet?(botId: string): Promise<BotItem | null>
+  BotCreate?(input: CreateBotInput): Promise<BotItem>
+  BotUpdate?(botId: string, patch: UpdateBotInput): Promise<BotItem>
+  BotPause?(botId: string): Promise<BotItem>
+  BotResume?(botId: string): Promise<BotItem>
+  BotDelete?(botId: string): Promise<void>
+  BotSetTimer?(input: { botId: string; claimToken?: string; delaySeconds: number; note?: string }): Promise<BotItem>
+  BotClaimRun?(botId: string, options?: { isUserTurn?: boolean; now?: number }): Promise<BotClaimResult | null>
+  BotSettleRun?(input: BotSettleInput): Promise<BotItem | null>
+
   // Sessions
   SessionGet(sessionId: string): Promise<unknown>
   SessionSet(sessionId: string, data: unknown): Promise<string>
@@ -772,6 +828,7 @@ export interface ElectronBridgeApi {
   // Notification & Badge
   NotificationTaskCompleted(payload: { sessionId: string; sessionTitle?: string }): Promise<void>
   NotificationAskRequested(payload: AskRequestedNotificationPayload): Promise<void>
+  NotificationSystemAlert?(payload: SystemAlertNotificationPayload): Promise<void>
   NotificationClearBadge(): Promise<void>
   NotificationRegisterClient(payload: NotificationClientRegistration): Promise<{ ok: true }>
   NotificationUnregisterClient(payload: NotificationClientUnregistration): Promise<{ ok: true }>

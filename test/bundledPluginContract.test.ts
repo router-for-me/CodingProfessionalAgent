@@ -12,10 +12,11 @@ describe('bundledPluginContract baseline', () => {
     it('accounts for every bundled plugin through a real entry or the migration adapter', async () => {
         const report = await scanBundledPluginContracts(repoRoot)
 
-        // Baseline plus the independently packaged Web Search and Code Mode plugins.
-        expect(report.pluginIds).toHaveLength(24)
+        // Baseline plus the independently packaged Web Search, Code Mode, and Bot plugins.
+        expect(report.pluginIds).toHaveLength(25)
         expect(report.pluginIds).toContain('cpa.core.web-search')
         expect(report.pluginIds).toContain('cpa.core.code-mode')
+        expect(report.pluginIds).toContain('cpa.core.bot')
         expect(report.unaccountedPluginIds).toEqual([])
         expect(report.duplicatePluginIds).toEqual([])
         expect(report.manifestCopies).toBe(0)

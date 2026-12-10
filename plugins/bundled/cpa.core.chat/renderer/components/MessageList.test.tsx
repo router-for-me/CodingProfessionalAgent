@@ -1022,4 +1022,777 @@ describe('MessageList stick-to-bottom', () => {
     // Actions toolbar must NOT appear prematurely while prior turn is still running
     expect(screen.queryByTestId('assistant-message-actions')).not.toBeInTheDocument()
   })
+
+  it('preserves pre-compaction standalone plugin cards in collapsed completed turns', () => {
+    const now = Date.now()
+    const StandaloneCard = ({ part }: { part: any }) => (
+      <div data-testid="pre-compaction-standalone-card">{part.args?.message}</div>
+    )
+    const services = {
+      rendererContributions: {
+        getChatRenderers: () => [
+          {
+            id: 'bot-notify-card',
+            target: 'part',
+            priority: 40,
+            groupKey: 'standalone',
+            matches: (part: any) =>
+              part?.type === 'tool_call' && part?.name === 'bot_notify_user',
+            component: StandaloneCard,
+          },
+        ],
+        subscribeChatRenderers: () => () => {},
+      },
+    }
+    const messages: DisplayMessage[] = [
+      {
+        kind: 'message',
+        id: 'u-comp-1',
+        sessionId: 's-comp',
+        role: 'user',
+        content: 'Run check',
+        parts: [{ type: 'text', text: 'Run check' }],
+        createdAt: now - 30_000,
+      },
+      {
+        kind: 'message',
+        id: 'a-pre-comp',
+        sessionId: 's-comp',
+        role: 'assistant',
+        content: '',
+        status: 'done',
+        createdAt: now - 25_000,
+        completedAt: now - 20_000,
+        parts: [
+          {
+            type: 'tool_call',
+            id: 'tc-notify-pre',
+            name: 'bot_notify_user',
+            args: { message: 'Important pre-compaction alert' },
+            status: 'done',
+          },
+        ],
+      },
+      {
+        kind: 'compaction',
+        id: 'comp-divider-1',
+        sessionId: 's-comp',
+        summary: 'Compacted earlier history',
+        createdAt: now - 15_000,
+      },
+      {
+        kind: 'message',
+        id: 'a-post-comp',
+        sessionId: 's-comp',
+        role: 'assistant',
+        content: 'Final post-compaction summary',
+        status: 'done',
+        createdAt: now - 10_000,
+        completedAt: now - 5_000,
+        parts: [{ type: 'text', text: 'Final post-compaction summary' }],
+      },
+    ]
+
+    render(
+      <HostServicesProvider services={services as any}>
+        <MessageList
+          compactActivity
+          messages={messages}
+          onApproveTool={() => undefined}
+          onRejectTool={() => undefined}
+        />
+      </HostServicesProvider>,
+    )
+
+    expect(screen.getByTestId('pre-compaction-standalone-card')).toHaveTextContent(
+      'Important pre-compaction alert',
+    )
+    expect(screen.getByText('Final post-compaction summary')).toBeInTheDocument()
+  })
+
+  it('wraps compacted Bot turns in a single left-aligned bubble without nested bubbles or assistant actions', () => {
+    const now = Date.now()
+    const messages: DisplayMessage[] = [
+      {
+        kind: 'message',
+        id: 'u-bot-1',
+        sessionId: 'bot-sess-comp',
+        role: 'user',
+        content: 'Analyze logs',
+        parts: [{ type: 'text', text: 'Analyze logs' }],
+        createdAt: now - 30_000,
+      },
+      {
+        kind: 'message',
+        id: 'a-bot-pre',
+        sessionId: 'bot-sess-comp',
+        role: 'assistant',
+        content: 'Checking logs',
+        status: 'done',
+        createdAt: now - 25_000,
+        completedAt: now - 20_000,
+        parts: [{ type: 'text', text: 'Checking logs' }],
+      },
+      {
+        kind: 'compaction',
+        id: 'comp-bot-1',
+        sessionId: 'bot-sess-comp',
+        createdAt: now - 15_000,
+      },
+      {
+        kind: 'message',
+        id: 'a-bot-post',
+        sessionId: 'bot-sess-comp',
+        role: 'assistant',
+        content: 'Logs analyzed cleanly.',
+        status: 'done',
+        createdAt: now - 10_000,
+        completedAt: now - 5_000,
+        parts: [{ type: 'text', text: 'Logs analyzed cleanly.' }],
+      },
+    ]
+
+    render(
+      <MessageList
+        compactActivity
+        isBotSession
+        messages={messages}
+        onApproveTool={() => undefined}
+        onRejectTool={() => undefined}
+      />,
+    )
+
+    const botBubbles = screen.getAllByTestId('bot-message-bubble')
+    expect(botBubbles).toHaveLength(1)
+    expect(botBubbles[0]).toHaveTextContent('Logs analyzed cleanly.')
+    expect(screen.queryByTestId('assistant-message-actions')).not.toBeInTheDocument()
+  })
+
+  it('wraps non-compact Bot compaction dividers and buildStatus inside bot-message-bubble', () => {
+    const now = Date.now()
+    const messages: DisplayMessage[] = [
+      {
+        kind: 'compaction',
+        id: 'comp-nc-1',
+        sessionId: 'bot-sess-nc',
+        createdAt: now - 10_000,
+      },
+    ]
+
+    render(
+      <MessageList
+        compactActivity={false}
+        isBotSession
+        isCompacting
+        isBuildingSystemPrompt
+        messages={messages}
+        onApproveTool={() => undefined}
+        onRejectTool={() => undefined}
+      />,
+    )
+
+    const botBubbles = screen.getAllByTestId('bot-message-bubble')
+    expect(botBubbles).toHaveLength(3)
+    expect(botBubbles[0]).toContainElement(screen.getByTestId('compaction-divider'))
+    expect(botBubbles[1]).toContainElement(screen.getByTestId('compaction-progress'))
+    expect(botBubbles[2]).toContainElement(screen.getByTestId('system-prompt-build-status'))
+  })
+
+  it('renders three-dot background processing indicator after sending a message in a Bot session and hides top TurnHeader while streaming', () => {
+    const now = Date.now()
+    const userOnlyMessages: DisplayMessage[] = [
+      {
+        kind: 'message',
+        id: 'u-bot-send-1',
+        sessionId: 'bot-sess-live',
+        role: 'user',
+        content: 'Check deployment',
+        parts: [{ type: 'text', text: 'Check deployment' }],
+        createdAt: now - 1000,
+      },
+    ]
+
+    const { rerender } = render(
+      <MessageList
+        compactActivity
+        isBotSession
+        isRunActive
+        messages={userOnlyMessages}
+        onApproveTool={() => undefined}
+        onRejectTool={() => undefined}
+      />,
+    )
+
+    const pendingBubble = screen.getByTestId('bot-message-bubble')
+    expect(pendingBubble).toContainElement(screen.getByTestId('bot-processing-indicator'))
+    expect(screen.getAllByTestId('bot-processing-dot')).toHaveLength(3)
+    expect(screen.queryByTestId('turn-header')).not.toBeInTheDocument()
+
+    // Once visible streaming output arrives, hide both the top TurnHeader and the pending dots
+    rerender(
+      <MessageList
+        compactActivity
+        isBotSession
+        isRunActive
+        messages={[
+          ...userOnlyMessages,
+          {
+            kind: 'message',
+            id: 'a-bot-live-1',
+            sessionId: 'bot-sess-live',
+            role: 'assistant',
+            status: 'streaming',
+            content: 'Inspecting pods...',
+            parts: [{ type: 'text', text: 'Inspecting pods...' }],
+            createdAt: now - 500,
+          },
+        ]}
+        onApproveTool={() => undefined}
+        onRejectTool={() => undefined}
+      />,
+    )
+
+    const streamingBubble = screen.getByTestId('bot-message-bubble')
+    expect(streamingBubble).toHaveTextContent('Inspecting pods...')
+    expect(screen.queryByTestId('turn-header')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('bot-processing-indicator')).not.toBeInTheDocument()
+  })
+
+  it('hides TurnHeader in both streaming and completed compacted Bot turns', () => {
+    const now = Date.now()
+    const baseMessages: DisplayMessage[] = [
+      {
+        kind: 'message',
+        id: 'u-bot-comp-live',
+        sessionId: 'bot-sess-comp-live',
+        role: 'user',
+        content: 'Summarize logs',
+        parts: [{ type: 'text', text: 'Summarize logs' }],
+        createdAt: now - 20_000,
+      },
+      {
+        kind: 'message',
+        id: 'a-bot-comp-pre',
+        sessionId: 'bot-sess-comp-live',
+        role: 'assistant',
+        status: 'done',
+        content: 'Scanning logs',
+        parts: [{ type: 'text', text: 'Scanning logs' }],
+        createdAt: now - 15_000,
+        completedAt: now - 12_000,
+      },
+      {
+        kind: 'compaction',
+        id: 'comp-bot-live-1',
+        sessionId: 'bot-sess-comp-live',
+        createdAt: now - 10_000,
+      },
+    ]
+
+    const { rerender } = render(
+      <MessageList
+        compactActivity
+        isBotSession
+        isRunActive
+        messages={baseMessages}
+        onApproveTool={() => undefined}
+        onRejectTool={() => undefined}
+      />,
+    )
+
+    const liveBubble = screen.getByTestId('bot-message-bubble')
+    expect(liveBubble).toContainElement(screen.getByTestId('compaction-divider'))
+    expect(liveBubble).toContainElement(screen.getByTestId('bot-processing-indicator'))
+    expect(screen.queryByTestId('turn-header')).not.toBeInTheDocument()
+
+    rerender(
+      <MessageList
+        compactActivity
+        isBotSession
+        isRunActive={false}
+        messages={[
+          ...baseMessages,
+          {
+            kind: 'message',
+            id: 'a-bot-comp-post',
+            sessionId: 'bot-sess-comp-live',
+            role: 'assistant',
+            status: 'done',
+            content: 'Summary complete.',
+            parts: [{ type: 'text', text: 'Summary complete.' }],
+            createdAt: now - 8_000,
+            completedAt: now - 2_000,
+          },
+        ]}
+        onApproveTool={() => undefined}
+        onRejectTool={() => undefined}
+      />,
+    )
+
+    const doneBubble = screen.getByTestId('bot-message-bubble')
+    expect(screen.queryByTestId('turn-header')).not.toBeInTheDocument()
+    expect(doneBubble).toHaveTextContent('Summary complete.')
+    expect(screen.queryByTestId('bot-processing-indicator')).not.toBeInTheDocument()
+  })
+
+  it('scrolls to the top of unread Bot replies and flashes the theme accent border until timeout', () => {
+    vi.useFakeTimers()
+    try {
+      const now = Date.now()
+      const messages: DisplayMessage[] = [
+        {
+          kind: 'message',
+          id: 'u-old',
+          sessionId: 'bot-unread-scroll',
+          role: 'user',
+          content: 'Status?',
+          parts: [{ type: 'text', text: 'Status?' }],
+          createdAt: now - 30_000,
+        },
+        {
+          kind: 'message',
+          id: 'a-old',
+          sessionId: 'bot-unread-scroll',
+          role: 'assistant',
+          status: 'done',
+          content: 'Old reply',
+          parts: [{ type: 'text', text: 'Old reply' }],
+          createdAt: now - 25_000,
+          completedAt: now - 20_000,
+        },
+        {
+          kind: 'message',
+          id: 'a-new-1',
+          sessionId: 'bot-unread-scroll',
+          role: 'assistant',
+          status: 'done',
+          content: 'First unread reply with long report',
+          parts: [{ type: 'text', text: 'First unread reply with long report' }],
+          createdAt: now - 10_000,
+          completedAt: now - 8_000,
+          turnBoundaryId: 'turn-new-1',
+        } as any,
+        {
+          kind: 'message',
+          id: 'a-new-2',
+          sessionId: 'bot-unread-scroll',
+          role: 'assistant',
+          status: 'done',
+          content: 'Second unread reply',
+          parts: [{ type: 'text', text: 'Second unread reply' }],
+          createdAt: now - 5_000,
+          completedAt: now - 2_000,
+          turnBoundaryId: 'turn-new-2',
+        } as any,
+      ]
+
+      const onConsumeUnreadReveal = vi.fn()
+      const { rerender } = render(
+        <MessageList
+          sessionKey="bot-unread-scroll"
+          compactActivity
+          isBotSession
+          isSessionReady={false}
+          unreadRevealRequest={{ nonce: 7, afterMessageId: 'a-old' }}
+          onConsumeUnreadReveal={onConsumeUnreadReveal}
+          messages={messages}
+          onApproveTool={() => undefined}
+          onRejectTool={() => undefined}
+        />,
+      )
+
+      // While session entries are still hydrating, reveal must wait
+      expect(onConsumeUnreadReveal).not.toHaveBeenCalled()
+
+      const scroller = screen.getByTestId('message-list-scroller')
+      let scrollTop = 0
+      Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 2400 })
+      Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 })
+      Object.defineProperty(scroller, 'scrollTop', {
+        configurable: true,
+        get: () => scrollTop,
+        set: (value: number) => {
+          scrollTop = Math.max(0, Math.min(1800, value))
+        },
+      })
+      scroller.getBoundingClientRect = () =>
+        ({ top: 100, bottom: 700, left: 0, right: 800, width: 800, height: 600, x: 0, y: 100, toJSON: () => ({}) })
+
+      const bubbles = screen.getAllByTestId('bot-message-bubble')
+      expect(bubbles).toHaveLength(3)
+      // Position the first unread reply at 900px below scroller top (so its full top needs scrolling to 900 - 16 = 884)
+      bubbles[1].getBoundingClientRect = () =>
+        ({ top: 1000 - scrollTop, bottom: 1900 - scrollTop, left: 0, right: 600, width: 600, height: 900, x: 0, y: 1000 - scrollTop, toJSON: () => ({}) })
+
+      rerender(
+        <MessageList
+          sessionKey="bot-unread-scroll"
+          compactActivity
+          isBotSession
+          isSessionReady
+          unreadRevealRequest={{ nonce: 7, afterMessageId: 'a-old' }}
+          onConsumeUnreadReveal={onConsumeUnreadReveal}
+          messages={messages}
+          onApproveTool={() => undefined}
+          onRejectTool={() => undefined}
+        />,
+      )
+
+      expect(onConsumeUnreadReveal).toHaveBeenCalledWith(7)
+      // Scrolled to show top of first unread reply (900 - 16 = 884), not bottom (1800)
+      expect(scroller.scrollTop).toBe(884)
+
+      // Simulate consuming the request in parent state; scroll position must remain at top of unread reply
+      rerender(
+        <MessageList
+          sessionKey="bot-unread-scroll"
+          compactActivity
+          isBotSession
+          isSessionReady
+          unreadRevealRequest={undefined}
+          onConsumeUnreadReveal={onConsumeUnreadReveal}
+          messages={messages}
+          onApproveTool={() => undefined}
+          onRejectTool={() => undefined}
+        />,
+      )
+      expect(scroller.scrollTop).toBe(884)
+
+      const updatedBubbles = screen.getAllByTestId('bot-message-bubble')
+      // Only the oldest unread new reply flashes with theme accent animation; older read and later unread replies do not
+      expect(updatedBubbles[0]).not.toHaveClass('animate-bot-unread-flash')
+      expect(updatedBubbles[1]).toHaveClass('animate-bot-unread-flash')
+      expect(updatedBubbles[1]).toHaveAttribute('data-unread-highlight', 'true')
+      expect(updatedBubbles[2]).not.toHaveClass('animate-bot-unread-flash')
+      expect(updatedBubbles[2]).not.toHaveAttribute('data-unread-highlight')
+
+      // Flash clears after animation duration
+      act(() => {
+        vi.advanceTimersByTime(1900)
+      })
+      const settledBubbles = screen.getAllByTestId('bot-message-bubble')
+      expect(settledBubbles[1]).not.toHaveClass('animate-bot-unread-flash')
+      expect(settledBubbles[2]).not.toHaveClass('animate-bot-unread-flash')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('falls back to revealing and flashing the latest visible Bot reply when no prior baseline exists', () => {
+    const now = Date.now()
+    const messages: DisplayMessage[] = [
+      {
+        kind: 'message',
+        id: 'a-first',
+        sessionId: 'bot-unread-fallback',
+        role: 'assistant',
+        status: 'done',
+        content: 'Earlier message',
+        parts: [{ type: 'text', text: 'Earlier message' }],
+        createdAt: now - 20_000,
+        completedAt: now - 18_000,
+        turnBoundaryId: 'turn-1',
+      } as any,
+      {
+        kind: 'message',
+        id: 'a-latest',
+        sessionId: 'bot-unread-fallback',
+        role: 'assistant',
+        status: 'done',
+        content: 'Latest persisted unread reply',
+        parts: [{ type: 'text', text: 'Latest persisted unread reply' }],
+        createdAt: now - 5_000,
+        completedAt: now - 2_000,
+        turnBoundaryId: 'turn-2',
+      } as any,
+    ]
+
+    const onConsumeUnreadReveal = vi.fn()
+    render(
+      <MessageList
+        sessionKey="bot-unread-fallback"
+        compactActivity
+        isBotSession
+        isSessionReady
+        unreadRevealRequest={{ nonce: 3 }}
+        onConsumeUnreadReveal={onConsumeUnreadReveal}
+        messages={messages}
+        onApproveTool={() => undefined}
+        onRejectTool={() => undefined}
+      />,
+    )
+
+    expect(onConsumeUnreadReveal).toHaveBeenCalledWith(3)
+    const bubbles = screen.getAllByTestId('bot-message-bubble')
+    expect(bubbles[0]).not.toHaveClass('animate-bot-unread-flash')
+    expect(bubbles[1]).toHaveClass('animate-bot-unread-flash')
+  })
+
+  it('keeps three-dot processing indicator while Bot executes tools without body text, then displays only body text without tools through completion', () => {
+    const now = Date.now()
+    const userMsg: DisplayMessage = {
+      kind: 'message',
+      id: 'u-bot-tools-flow',
+      sessionId: 'bot-sess-flow',
+      role: 'user',
+      content: 'Check service health',
+      parts: [{ type: 'text', text: 'Check service health' }],
+      createdAt: now - 5000,
+    }
+
+    // Step 1: Bot is executing tool calls across assistant steps without emitting any body text yet
+    const toolStepMsg: DisplayMessage = {
+      kind: 'message',
+      id: 'a-bot-step-1',
+      sessionId: 'bot-sess-flow',
+      role: 'assistant',
+      status: 'done',
+      content: '',
+      createdAt: now - 4000,
+      parts: [
+        { type: 'thinking', thinking: 'Running checks' },
+        {
+          type: 'tool_call',
+          id: 'tc-health-bash',
+          name: 'bash',
+          args: { command: 'curl -s localhost/health' },
+          status: 'running',
+        },
+      ],
+    }
+
+    const { rerender } = render(
+      <MessageList
+        compactActivity
+        isBotSession
+        isRunActive
+        messages={[userMsg, toolStepMsg]}
+        onApproveTool={() => undefined}
+        onRejectTool={() => undefined}
+      />,
+    )
+
+    let bubble = screen.getByTestId('bot-message-bubble')
+    expect(bubble).toContainElement(screen.getByTestId('bot-processing-indicator'))
+    expect(screen.getAllByTestId('bot-processing-dot')).toHaveLength(3)
+    expect(screen.queryByTestId('tool-activity-stack')).not.toBeInTheDocument()
+    expect(bubble).not.toHaveTextContent('curl')
+
+    // Step 2: Body text streams in while another tool call runs in a trailing step
+    const bodyStepMsg: DisplayMessage = {
+      kind: 'message',
+      id: 'a-bot-step-2',
+      sessionId: 'bot-sess-flow',
+      role: 'assistant',
+      status: 'done',
+      content: 'All services are healthy.',
+      createdAt: now - 2500,
+      parts: [{ type: 'text', text: 'All services are healthy.' }],
+    }
+    const trailingTimerMsg: DisplayMessage = {
+      kind: 'message',
+      id: 'a-bot-step-3',
+      sessionId: 'bot-sess-flow',
+      role: 'assistant',
+      status: 'streaming',
+      content: '',
+      createdAt: now - 1000,
+      parts: [
+        {
+          type: 'tool_call',
+          id: 'tc-timer-end',
+          name: 'bot_set_timer',
+          args: { delay_seconds: 300 },
+          status: 'running',
+        },
+      ],
+    }
+
+    rerender(
+      <MessageList
+        compactActivity
+        isBotSession
+        isRunActive
+        messages={[userMsg, toolStepMsg, bodyStepMsg, trailingTimerMsg]}
+        onApproveTool={() => undefined}
+        onRejectTool={() => undefined}
+      />,
+    )
+
+    bubble = screen.getByTestId('bot-message-bubble')
+    expect(bubble).toHaveTextContent('All services are healthy.')
+    expect(screen.queryByTestId('bot-processing-indicator')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('tool-activity-stack')).not.toBeInTheDocument()
+    expect(bubble).not.toHaveTextContent('curl')
+    expect(bubble).not.toHaveTextContent('bot_set_timer')
+
+    // Step 3: Turn finishes with the last assistant message being tool-only; body text must remain visible
+    rerender(
+      <MessageList
+        compactActivity
+        isBotSession
+        isRunActive={false}
+        messages={[
+          userMsg,
+          toolStepMsg,
+          bodyStepMsg,
+          { ...trailingTimerMsg, status: 'done', completedAt: now - 500 },
+        ]}
+        onApproveTool={() => undefined}
+        onRejectTool={() => undefined}
+      />,
+    )
+
+    bubble = screen.getByTestId('bot-message-bubble')
+    expect(bubble).toHaveTextContent('All services are healthy.')
+    expect(screen.queryByTestId('bot-processing-indicator')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('tool-activity-stack')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('turn-header')).not.toBeInTheDocument()
+  })
+
+  it('keeps three-dot processing indicator in compacted Bot turns when post-compaction streaming only has tool calls', () => {
+    const now = Date.now()
+    const messages: DisplayMessage[] = [
+      {
+        kind: 'message',
+        id: 'u-bot-comp-tools',
+        sessionId: 'bot-sess-comp-tools',
+        role: 'user',
+        content: 'Inspect logs',
+        parts: [{ type: 'text', text: 'Inspect logs' }],
+        createdAt: now - 20_000,
+      },
+      {
+        kind: 'message',
+        id: 'a-bot-comp-pre-tools',
+        sessionId: 'bot-sess-comp-tools',
+        role: 'assistant',
+        status: 'done',
+        content: '',
+        parts: [
+          {
+            type: 'tool_call',
+            id: 'tc-pre-read',
+            name: 'read',
+            args: { path: '/var/log/pre.log' },
+            status: 'done',
+          },
+        ],
+        createdAt: now - 15_000,
+      },
+      {
+        kind: 'compaction',
+        id: 'comp-bot-tools-1',
+        sessionId: 'bot-sess-comp-tools',
+        createdAt: now - 10_000,
+      },
+      {
+        kind: 'message',
+        id: 'a-bot-comp-post-tools',
+        sessionId: 'bot-sess-comp-tools',
+        role: 'assistant',
+        status: 'streaming',
+        content: '',
+        parts: [
+          {
+            type: 'tool_call',
+            id: 'tc-post-bash',
+            name: 'bash',
+            args: { command: 'tail -n 20 /var/log/post.log' },
+            status: 'running',
+          },
+        ],
+        createdAt: now - 5_000,
+      },
+    ]
+
+    render(
+      <MessageList
+        compactActivity
+        isBotSession
+        isRunActive
+        messages={messages}
+        onApproveTool={() => undefined}
+        onRejectTool={() => undefined}
+      />,
+    )
+
+    const bubble = screen.getByTestId('bot-message-bubble')
+    expect(bubble).toContainElement(screen.getByTestId('compaction-divider'))
+    expect(bubble).toContainElement(screen.getByTestId('bot-processing-indicator'))
+    expect(screen.getAllByTestId('bot-processing-dot')).toHaveLength(3)
+    expect(screen.queryByTestId('tool-activity-stack')).not.toBeInTheDocument()
+    expect(bubble).not.toHaveTextContent('pre.log')
+    expect(bubble).not.toHaveTextContent('post.log')
+    expect(screen.queryByTestId('bot-message-timestamp')).not.toBeInTheDocument()
+  })
+
+  it('renders exact hover timestamps for both user and Bot bubbles across regular and compacted Bot turns', () => {
+    const userSentAt = new Date(2026, 11, 9, 23, 1, 5).getTime()
+    const botPreCreatedAt = new Date(2026, 11, 9, 23, 1, 40).getTime()
+    const botCompactedAt = new Date(2026, 11, 9, 23, 2, 0).getTime()
+    const botFinalCompletedAt = new Date(2026, 11, 9, 23, 2, 23).getTime()
+
+    const messages: DisplayMessage[] = [
+      {
+        kind: 'message',
+        id: 'u-bot-ts-list',
+        sessionId: 'bot-sess-ts-list',
+        role: 'user',
+        content: 'Summarize cluster status',
+        parts: [{ type: 'text', text: 'Summarize cluster status' }],
+        createdAt: userSentAt,
+      },
+      {
+        kind: 'message',
+        id: 'a-bot-ts-pre',
+        sessionId: 'bot-sess-ts-list',
+        role: 'assistant',
+        status: 'done',
+        content: '',
+        parts: [
+          {
+            type: 'tool_call',
+            id: 'tc-check-1',
+            name: 'bash',
+            args: { command: 'uptime' },
+            status: 'done',
+            result: 'up 10 days',
+          },
+        ],
+        createdAt: botPreCreatedAt,
+        completedAt: botPreCreatedAt + 2_000,
+      },
+      {
+        kind: 'compaction',
+        id: 'comp-bot-ts-1',
+        sessionId: 'bot-sess-ts-list',
+        createdAt: botCompactedAt,
+      },
+      {
+        kind: 'message',
+        id: 'a-bot-ts-post',
+        sessionId: 'bot-sess-ts-list',
+        role: 'assistant',
+        status: 'done',
+        content: 'Cluster is healthy.',
+        parts: [{ type: 'text', text: 'Cluster is healthy.' }],
+        createdAt: botFinalCompletedAt - 3_000,
+        completedAt: botFinalCompletedAt,
+      },
+    ]
+
+    render(
+      <MessageList
+        compactActivity
+        isBotSession
+        messages={messages}
+        onApproveTool={() => undefined}
+        onRejectTool={() => undefined}
+      />,
+    )
+
+    expect(screen.getByTestId('user-message-timestamp')).toHaveTextContent('2026-12-09 23:01:05')
+    expect(screen.getByTestId('bot-message-timestamp')).toHaveTextContent('2026-12-09 23:02:23')
+  })
 })

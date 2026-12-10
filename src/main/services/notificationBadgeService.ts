@@ -1,12 +1,16 @@
 import { app, Notification, type BrowserWindow } from 'electron'
-import type { AskRequestedNotificationPayload, NativeEvent } from '../../shared/types.js'
+import type {
+  AskRequestedNotificationPayload,
+  NativeEvent,
+  SystemAlertNotificationPayload,
+} from '../../shared/types.js'
 import { createWindowsBadgeOverlay } from './badgeIconHelper.js'
 import {
   formatAskRequestedNotificationBody,
   formatTaskCompletedNotificationBody,
 } from './notificationFormatting.js'
 
-export type { AskRequestedNotificationPayload }
+export type { AskRequestedNotificationPayload, SystemAlertNotificationPayload }
 
 export interface TaskCompletedNotificationPayload {
   sessionId: string
@@ -98,6 +102,45 @@ export class NotificationBadgeService {
     this.notifyWhenUnfocused(payload.sessionId, bodyText)
   }
 
+  /**
+   * Displays an urgent system notification regardless of window focus state.
+   * Increments badge only when the window is unfocused or minimized, and emits
+   * a broadcast alert event so browser clients receive parity alerts.
+   */
+  notifySystemAlert(payload: SystemAlertNotificationPayload): void {
+    const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId.trim() : ''
+    const bodyText = typeof payload?.body === 'string' ? payload.body.trim() : ''
+    if (!sessionId || !bodyText) {
+      return
+    }
+    const title =
+      typeof payload.title === 'string' && payload.title.trim().length > 0
+        ? payload.title.trim()
+        : 'Coding Professional Agent'
+
+    const win = this.getMainWindow()
+    const isFocused = Boolean(
+      win &&
+      !win.isDestroyed() &&
+      win.isFocused() &&
+      !win.isMinimized()
+    )
+
+    if (!isFocused) {
+      this.badgeCount += 1
+      this.applyPlatformBadge()
+    }
+
+    this.emitEvent?.({
+      operationId: `notif-alert-${Date.now()}`,
+      sequence: Date.now(),
+      kind: 'notification:system-alert',
+      data: JSON.stringify({ sessionId, title, body: bodyText }),
+    })
+
+    this.showNativeNotification(sessionId, title, bodyText)
+  }
+
   private notifyWhenUnfocused(sessionId: string, bodyText: string): void {
     const win = this.getMainWindow()
     const isFocused = Boolean(
@@ -115,9 +158,13 @@ export class NotificationBadgeService {
     this.badgeCount += 1
     this.applyPlatformBadge()
 
+    this.showNativeNotification(sessionId, 'Coding Professional Agent', bodyText)
+  }
+
+  private showNativeNotification(sessionId: string, title: string, bodyText: string): void {
     try {
       const notification = new Notification({
-        title: 'Coding Professional Agent',
+        title,
         body: bodyText,
         silent: false,
       })

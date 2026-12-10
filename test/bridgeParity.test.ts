@@ -13,10 +13,12 @@ vi.mock('electron', () => ({
     },
 }))
 
+import Database from 'better-sqlite3'
 import { ipcMain } from 'electron'
 import { sessionManagerMainEntry } from '../plugins/bundled/cpa.core.session-manager/main/index.js'
 import { settingsMainEntry } from '../plugins/bundled/cpa.core.settings/main/index.js'
 import { schedulerMainEntry } from '../plugins/bundled/cpa.core.scheduler/main/index.js'
+import { botMainEntry } from '../plugins/bundled/cpa.core.bot/main/index.js'
 import {
     RENDERER_CAPABILITY_DESCRIPTORS,
     rendererFacingDescriptorNames,
@@ -100,6 +102,39 @@ describe('Bridge Parity and Scoped Host Capability Facade', () => {
             },
             getService: vi.fn(),
         })
+        const botTestDb = new Database(':memory:')
+        let botServiceDescriptor: any = null
+        try {
+            botMainEntry.activate({
+                manifest: {} as any,
+                generation: 1,
+                capabilities: new Set(),
+                events: { emit: () => {}, on: () => () => {} },
+                register: (reg: any) => {
+                    if (reg.kind === 'rpc') {
+                        pluginDescriptors.push(reg.value)
+                    } else if (reg.kind === 'service' && reg.id === 'botCoordinatorService') {
+                        botServiceDescriptor = reg.value
+                    }
+                    return () => {}
+                },
+                getService: (id: string) =>
+                    id === 'sessionService'
+                        ? {
+                              getRawDatabase: () => botTestDb,
+                              get: () => null,
+                              set: () => {},
+                              setMeta: () => {},
+                              delete: () => {},
+                          }
+                        : undefined,
+            })
+        } finally {
+            if (botServiceDescriptor?.dispose) {
+                botServiceDescriptor.dispose(botServiceDescriptor.create({}))
+            }
+            botTestDb.close()
+        }
         const allDescriptors = [...coreDescriptors, ...pluginDescriptors]
         const coreMethodsAndAliases = new Set<string>()
         for (const desc of allDescriptors) {

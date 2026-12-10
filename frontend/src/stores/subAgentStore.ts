@@ -60,6 +60,9 @@ function sameAgentList(
       a.modelId !== b.modelId ||
       a.reasoningEffort !== b.reasoningEffort ||
       a.speed !== b.speed ||
+      a.executionMode !== b.executionMode ||
+      a.triggerOrigin !== b.triggerOrigin ||
+      a.startHookState !== b.startHookState ||
       a.completedAt !== b.completedAt ||
       a.pausedMs !== b.pausedMs
     ) {

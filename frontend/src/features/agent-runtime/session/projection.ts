@@ -14,22 +14,111 @@ import type {
     UserEntry,
 } from './types'
 
+const INTERNAL_VISIBLE_TOOL_NAMES = new Set<string>([
+    'bot_notify_user',
+    'ask',
+])
+
+// Canonical opening sentences for legacy Bot wakeup prompts that lost visibility metadata on earlier reloads.
+const LEGACY_BOT_WAKEUP_OPENINGS = [
+    '[CPA Bot Initial Wakeup] You have been started or resumed.',
+    '[CPA Bot Self-Trigger Wakeup] Your scheduled self-trigger timer has fired.',
+    '[CPA Bot 3-Minute Fallback Reminder] Your previous run finished without scheduling a valid future self-trigger timer.',
+] as const
+
+const SYSTEM_NOTICE_USER_PREFIX = '[System notice] '
+const LEGACY_SYSTEM_CONTEXT_PREFIX = '[Legacy system context]\n'
+
+export interface ProjectConversationOptions {
+    isBotSession?: boolean
+}
+
+function getSingleTextBlock(entry: UserEntry): string | null {
+    if (entry.content.length !== 1 || entry.content[0]?.type !== 'text') {
+        return null
+    }
+    return entry.content[0].text
+}
+
+function isLegacyBotWakeupUserEntry(entry: UserEntry): boolean {
+    const text = getSingleTextBlock(entry)
+    if (text === null) return false
+    const trimmed = text.trimStart()
+    return LEGACY_BOT_WAKEUP_OPENINGS.some((prefix) => trimmed.startsWith(prefix))
+}
+
+function isSystemNoticeUserEntry(entry: UserEntry): boolean {
+    const text = getSingleTextBlock(entry)
+    if (text === null) return false
+    return text.trimStart().startsWith(SYSTEM_NOTICE_USER_PREFIX)
+}
+
+function isLegacySystemContextUserEntry(entry: UserEntry): boolean {
+    const text = getSingleTextBlock(entry)
+    if (text === null) return false
+    return text.startsWith(LEGACY_SYSTEM_CONTEXT_PREFIX)
+}
+
 /**
  * Project canonical conversation entries into UI-consumable display messages.
  * Tool results are attached to adjacent assistant tool cards and never emitted
  * as standalone bubbles. Compaction becomes a separator item only.
+ * Internal and system-triggered entries are suppressed except for
+ * explicit user-facing tool calls (bot_notify_user, ask).
  */
 export function projectConversation(
     entries: ConversationEntry[],
+    options?: ProjectConversationOptions,
 ): DisplayMessage[] {
     const display: DisplayMessage[] = []
+    const isBotSession = options?.isBotSession === true
     let index = 0
+    // Tracks previously persisted Bot wakeup turns that lost visibility='internal' on hydrate.
+    let inLegacyInternalBotTurn = false
+    // Distinguishes consecutive assistant turns separated only by hidden internal user triggers.
+    let suppressedTurnBoundaryId: string | undefined
 
     while (index < entries.length) {
         const entry = entries[index]
 
         if (entry.kind === 'user') {
-            display.push(projectUser(entry))
+            // Explicit visibility metadata always takes precedence over legacy text heuristics.
+            if (entry.visibility === 'visible') {
+                inLegacyInternalBotTurn = false
+                suppressedTurnBoundaryId = undefined
+                display.push(projectUser(entry))
+                index += 1
+                continue
+            }
+
+            const isSystemNotice = isSystemNoticeUserEntry(entry)
+            const isLegacySystemContext =
+                entry.visibility === undefined && isLegacySystemContextUserEntry(entry)
+            const isLegacyBotWakeup =
+                isBotSession &&
+                entry.visibility === undefined &&
+                isLegacyBotWakeupUserEntry(entry)
+            const isInternalUser =
+                entry.visibility === 'internal' ||
+                isLegacyBotWakeup ||
+                isLegacySystemContext ||
+                (entry.visibility === undefined && isSystemNotice)
+
+            if (!isInternalUser) {
+                inLegacyInternalBotTurn = false
+                suppressedTurnBoundaryId = undefined
+                display.push(projectUser(entry))
+            } else if (isLegacyBotWakeup) {
+                inLegacyInternalBotTurn = true
+                suppressedTurnBoundaryId = entry.id
+            } else if (
+                entry.visibility === 'internal' &&
+                !isSystemNotice &&
+                !isLegacySystemContext
+            ) {
+                inLegacyInternalBotTurn = false
+                suppressedTurnBoundaryId = entry.id
+            }
             index += 1
             continue
         }
@@ -44,13 +133,36 @@ export function projectConversation(
                 toolResults.push(entries[cursor] as ToolResultEntry)
                 cursor += 1
             }
-            display.push(projectAssistant(entry, toolResults))
+            // Explicit visible assistant entries (such as standalone alerts) following a hidden
+            // internal turn bypass legacy internal suppression and occupy their own turn boundary.
+            const isExplicitVisibleStandalone =
+                entry.visibility === 'visible' &&
+                (suppressedTurnBoundaryId !== undefined || inLegacyInternalBotTurn)
+            const forceInternal =
+                entry.visibility === undefined && inLegacyInternalBotTurn
+            const turnBoundaryId = isExplicitVisibleStandalone
+                ? entry.id
+                : suppressedTurnBoundaryId
+            const projected = projectAssistant(
+                entry,
+                toolResults,
+                forceInternal,
+                turnBoundaryId,
+            )
+            if (projected !== null) {
+                display.push(projected)
+            }
             index = cursor
             continue
         }
 
         if (entry.kind === 'compaction') {
-            display.push(projectCompaction(entry))
+            const isInternalCompaction =
+                entry.visibility === 'internal' ||
+                (entry.visibility === undefined && inLegacyInternalBotTurn)
+            if (!isInternalCompaction) {
+                display.push(projectCompaction(entry))
+            }
             index += 1
             continue
         }
@@ -88,7 +200,22 @@ function projectUser(entry: UserEntry): DisplayChatMessage {
 function projectAssistant(
     entry: AssistantEntry,
     toolResults: ToolResultEntry[],
-): DisplayChatMessage {
+    forceInternal = false,
+    turnBoundaryId?: string,
+): DisplayChatMessage | null {
+    const isInternal = forceInternal || entry.visibility === 'internal'
+    const effectiveContent = isInternal
+        ? entry.content.filter(
+              (block) =>
+                  block.type === 'toolCall' &&
+                  INTERNAL_VISIBLE_TOOL_NAMES.has(block.name),
+          )
+        : entry.content
+
+    if (isInternal && effectiveContent.length === 0) {
+        return null
+    }
+
     const byCallId = new Map<string, ToolResultEntry>()
     for (const result of toolResults) {
         // Strict normalized first-wins: only the first result per normalized
@@ -100,12 +227,17 @@ function projectAssistant(
         }
     }
 
-    const parts = contentToDisplayParts(entry.content, byCallId, entry.status)
-    const rawText = joinTextBlocks(entry.content)
+    const parts = contentToDisplayParts(effectiveContent, byCallId, entry.status)
+    if (isInternal && parts.length === 0) {
+        return null
+    }
+    const rawText = isInternal ? '' : joinTextBlocks(effectiveContent)
     const { cleanText: text, citations: extractedCitations } = extractMemoryCitations(rawText)
-    const effectiveCitations = entry.citations && entry.citations.length > 0
-        ? { entries: entry.citations.flatMap(c => c.entries), rolloutIds: entry.citations.flatMap(c => c.rolloutIds ?? []) }
-        : extractedCitations
+    const effectiveCitations = isInternal
+        ? undefined
+        : entry.citations && entry.citations.length > 0
+          ? { entries: entry.citations.flatMap(c => c.entries), rolloutIds: entry.citations.flatMap(c => c.rolloutIds ?? []) }
+          : extractedCitations
     const pausedMs =
         typeof entry.pausedMs === 'number' && Number.isFinite(entry.pausedMs) && entry.pausedMs > 0
             ? entry.pausedMs
@@ -145,6 +277,7 @@ function projectAssistant(
             ? { assistantCompletedAt }
             : {}),
         ...(pausedMs !== undefined ? { pausedMs } : {}),
+        ...(turnBoundaryId !== undefined ? { turnBoundaryId } : {}),
     }
 }
 

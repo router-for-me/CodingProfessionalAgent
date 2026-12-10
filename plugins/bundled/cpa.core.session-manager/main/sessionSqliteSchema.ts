@@ -10,6 +10,7 @@ export interface SessionRow {
   id: string
   project_id: string | null
   schedule_id?: string | null
+  bot_id?: string | null
   parent_session_id?: string | null
   is_subagent?: number
   branch: string | null
@@ -80,6 +81,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     project_id TEXT,
     schedule_id TEXT,
+    bot_id TEXT,
     parent_session_id TEXT,
     is_subagent INTEGER NOT NULL DEFAULT 0,
     title TEXT NOT NULL,
@@ -98,6 +100,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     worktree_setup_json TEXT,
     pinned_summary_visible INTEGER,
     system_prompt TEXT,
+    system_prompt_revision INTEGER NOT NULL DEFAULT 0,
     pending_system_prompt_from TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -178,6 +181,9 @@ CREATE TABLE IF NOT EXISTS subagents (
     role_prompt TEXT,
     depth INTEGER NOT NULL DEFAULT 1,
     parent_agent_id TEXT,
+    execution_mode TEXT,
+    trigger_origin TEXT,
+    start_hook_state TEXT,
     FOREIGN KEY (parent_session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
 `
@@ -290,6 +296,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_schedule ON sessions(schedule_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_bot ON sessions(bot_id);
 
 CREATE INDEX IF NOT EXISTS idx_entries_session_order ON session_entries(session_id, entry_index ASC);
 
@@ -379,6 +386,7 @@ export function mapSessionRow(row: SessionRow): SessionItem {
     title: row.title,
     projectId: row.project_id || undefined,
     scheduleId: row.schedule_id || undefined,
+    botId: row.bot_id || undefined,
     parentSessionId: row.parent_session_id || undefined,
     branch: row.branch || undefined,
     pinned: Boolean(row.pinned),
@@ -434,6 +442,7 @@ export function applySessionSchemaAndMigrations(db: DatabaseType): void {
     'right_sidebar_json TEXT',
     'first_prompt_at INTEGER',
     'schedule_id TEXT',
+    'bot_id TEXT',
     'model_id TEXT',
     'reasoning_effort TEXT',
     'speed TEXT',
@@ -443,6 +452,7 @@ export function applySessionSchemaAndMigrations(db: DatabaseType): void {
     'worktree_setup_json TEXT',
     'pinned_summary_visible INTEGER',
     'system_prompt TEXT',
+    'system_prompt_revision INTEGER NOT NULL DEFAULT 0',
     'pending_system_prompt_from TEXT',
   ]
   for (const col of sessionColumns) {
@@ -468,6 +478,9 @@ export function applySessionSchemaAndMigrations(db: DatabaseType): void {
     'role_prompt TEXT',
     'depth INTEGER NOT NULL DEFAULT 1',
     'parent_agent_id TEXT',
+    'execution_mode TEXT',
+    'trigger_origin TEXT',
+    'start_hook_state TEXT',
     'completed_at INTEGER',
     'paused_ms INTEGER',
   ]

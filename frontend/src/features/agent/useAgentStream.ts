@@ -29,11 +29,16 @@ import type { AgentRunEvent } from '@/features/agent-runtime/agent/types'
 import {
     collectSpawnAgentToolCallIds,
     isLinkedSubAgent,
+    type SubAgentAsyncSettledEvent,
+    type SubAgentContextMetrics,
 } from '@/features/agent-runtime/host/SubAgentHost'
-import type { SubAgentRecord } from '@cpa/plugin-api'
+import type { SessionRunFinishMeta, SessionRunPolicy, SubAgentRecord, SubagentRole } from '@cpa/plugin-api'
+import { HookProvider } from '@/features/agent-runtime/providers/HookProvider'
 import {
     isSessionResumable,
+    isSubAgentUnfinished,
     cleanUnfinishedEntries,
+    subAgentParentCallState,
 } from '@/features/agent-runtime/session/unfinished'
 import type {
     AssistantEntry,
@@ -47,7 +52,9 @@ import {
     allowPreRunSessionFlush,
     deleteSessionEntries,
     ensureSessionLoaded,
+    ensureSessionLoadedStrict,
     flushPendingPersistence,
+    flushPendingSettingsSaves,
     hasPendingSessionMetadata,
     recordDeferredRemoteSessionMetadata,
     schedulePersist,
@@ -69,7 +76,7 @@ import { useSettingsStore } from '@/stores/settingsStore'
 import { useSubAgentStore } from '@/stores/subAgentStore'
 import { useWorktreeSetupStore } from '@/stores/worktreeSetupStore'
 import { useUiStore } from '@/stores/uiStore'
-import type { ComposerImage, ComposerRunStatus } from '@cpa/plugin-api'
+import type { ComposerImage, ComposerRunStatus, EntryVisibility } from '@cpa/plugin-api'
 import i18n from '@/i18n'
 import type { AgentService } from './AgentService'
 import {
@@ -103,6 +110,7 @@ export type AgentSendPayload = {
     /** Pending project selection — hook creates session after preflight only. */
     projectId?: string | null
     scheduleId?: string | null
+    botId?: string | null
     parentSessionId?: string | null
     branch?: string | null
     workLocation?: 'local' | 'worktree'
@@ -123,8 +131,50 @@ export type AgentSendPayload = {
     modelId?: string
     reasoningEffort?: string
     speed?: Session['speed']
+    /** Optional active execution lease token (e.g., Bot claimToken). */
+    claimToken?: string
+    /** Optional standalone working directory enabling tools without project binding. */
+    workingDirectory?: string | null
+    /** When true, explicitly clear inherited project/worktree/environment draft context. */
+    clearProjectContext?: boolean
+    /** Optional main-agent tool allowlist. */
+    allowedToolNames?: readonly string[]
+    /** Optional custom base system prompt replacing default / SYSTEM.md. */
+    customSystemPrompt?: string
+    /** Optional prompt appended after base system prompt. */
+    appendSystemPrompt?: string
+    /** Optional revision key for custom system prompts to invalidate cached enhanced prompts. */
+    systemPromptRevision?: string
+    /** Optional numeric prompt revision verified atomically by SQLite during SessionSetSystemPrompt. */
+    expectedPromptRevision?: number
+    /** Skip global SYSTEM.md / APPEND_SYSTEM.md while retaining global AGENTS.md. */
+    ignoreGlobalSystemFiles?: boolean
+    /** Optional explicit approval override (e.g. false for autonomous bots). */
+    requestApproval?: boolean
+    /** Optional per-run retry delay schedule overriding AgentLoop default. */
+    retryDelaysMs?: readonly number[]
+    /** When true, retry all non-aborted model/enhancement errors according to retryDelaysMs. */
+    retryOnAllErrors?: boolean
+    /** Optional visibility tag stamped onto entries created in this turn. */
+    turnVisibility?: EntryVisibility
+    /** Optional visibility stamped specifically on the created user entry (defaults to turnVisibility). */
+    userEntryVisibility?: EntryVisibility
+    /** Optional trigger source forwarded to BeforeSessionRun hooks. */
+    trigger?: 'user' | 'bot' | 'subagent-callback'
+    /** Stable delivery IDs of async subagent callbacks committed into this turn's UserEntry. */
+    subagentCallbackDeliveryIds?: string[]
+    /** Controls whether subagents execute synchronously or asynchronously in the background. */
+    subagentExecutionMode?: 'sync' | 'async'
+    /** When true, ensures subagent orchestration remains enabled for this run. */
+    ensureSubagentsEnabled?: boolean
+    /** Optional session-scoped subagent role presets overriding global subagent roles. */
+    subagentRoles?: readonly SubagentRole[]
+    /** When true, preserves the session's existing title and keeps the title tool as a no-op for this run. */
+    preserveTitle?: boolean
+    /** When false, avoids overwriting project entity default workLocation/environmentId. */
+    updateProjectDefaults?: boolean
     onSessionAccepted?: (sessionId: string) => void
-    onRunFinish?: (succeeded: boolean) => void
+    onRunFinish?: (succeeded: boolean, errorMessage?: string, meta?: SessionRunFinishMeta) => void | Promise<void>
 }
 
 export type AgentSendOptions = {
@@ -160,12 +210,13 @@ type PendingPreflight = {
 type ServiceRuntime = {
     runs: Map<string, SessionRunFlight>
     pendingPreflights: Map<number, PendingPreflight>
+    inFlightResumes: Set<string>
     pendingSteers: Map<string, UserEntry[]>
     sessionQueues: Map<string, Array<{ entry: UserEntry; payload: AgentSendPayload; options?: AgentSendOptions }>>
     pendingDelegateRuns: SessionDelegateRunRequest[]
     inFlightDelegateRuns: Set<string>
     completedDelegateRuns: Set<string>
-    flightFinishCallbacks: Map<number, Array<(succeeded: boolean) => void>>
+    flightFinishCallbacks: Map<number, Array<(succeeded: boolean, errorMessage?: string, meta?: SessionRunFinishMeta) => void | Promise<void>>>
     flightToken: number
     listeners: Set<() => void>
     /** True after disposeAgentRuntime — blocks late prepare session submit. */
@@ -174,8 +225,30 @@ type ServiceRuntime = {
     pendingTakeoverAborts: Set<string>
     inFlightTakeoverRunIds: Set<string>
     deletedSessionIds: Set<string>
-    pendingSteerCallbacks: Map<string, Array<(succeeded: boolean) => void>>
+    pendingSteerCallbacks: Map<string, Array<(succeeded: boolean, errorMessage?: string, meta?: SessionRunFinishMeta) => void | Promise<void>>>
     pendingSteerItems: Map<string, { entry: UserEntry; payload: AgentSendPayload; options?: AgentSendOptions }>
+    pendingSubAgentCallbacks: Map<string, SubAgentAsyncSettledEvent[]>
+    durablePendingSubAgentCallbacks: Map<string, Map<string, SubAgentAsyncSettledEvent>>
+    pendingDurableWriteKeys: Map<string, Set<string>>
+    unhydratedSubAgentCallbacks: Map<string, SubAgentAsyncSettledEvent[]>
+    inFlightSubAgentCallbacks: Map<string, Map<string, SubAgentAsyncSettledEvent>>
+    subAgentCallbackRetryTimers: Map<string, ReturnType<typeof setTimeout>>
+    subAgentCallbackRetryAttempts: Map<string, number>
+    subAgentCallbackSessionEpoch: Map<string, number>
+    subAgentCallbackMicrotaskScheduled: Set<string>
+    pendingCallbacksHydrated: boolean
+    pendingCallbacksKvLoaded: boolean
+    pendingCallbacksKvLoadPromise: Promise<void> | null
+    clearedCallbackSessionIdsBeforeLoad: Set<string>
+    cancelledSubAgentCallbackKeys: Set<string>
+    pendingCallbacksPersistChain: Promise<void>
+    pendingCallbacksMutationVersion: number
+    pendingCallbacksPersistedVersion: number
+    pendingCallbacksPersistRetryTimer?: ReturnType<typeof setTimeout>
+    pendingCallbacksPersistRetryAttempt: number
+    pendingCallbacksHydrateRetryTimer?: ReturnType<typeof setTimeout>
+    pendingCallbacksHydrateRetryAttempt?: number
+    pendingCallbacksSessionUnsub?: () => void
     skills: readonly Skill[]
     prompts: readonly PromptTemplate[]
     lastDiagnostics: readonly string[]
@@ -277,11 +350,13 @@ function getSnapshotForSession(
                 lastDiagnostics: rt.lastDiagnostics,
             }
         } else {
-            let hasPending = false
-            for (const p of rt.pendingPreflights.values()) {
-                if (p.targetSessionId === scopedSessionId) {
-                    hasPending = true
-                    break
+            let hasPending = rt.inFlightResumes.has(scopedSessionId)
+            if (!hasPending) {
+                for (const p of rt.pendingPreflights.values()) {
+                    if (p.targetSessionId === scopedSessionId) {
+                        hasPending = true
+                        break
+                    }
                 }
             }
             snap = {
@@ -310,11 +385,13 @@ function getSnapshotForSession(
                     lastDiagnostics: rt.lastDiagnostics,
                 }
             } else {
-                let hasPending = false
-                for (const p of rt.pendingPreflights.values()) {
-                    if (p.targetSessionId === currentSessionId) {
-                        hasPending = true
-                        break
+                let hasPending = rt.inFlightResumes.has(currentSessionId)
+                if (!hasPending) {
+                    for (const p of rt.pendingPreflights.values()) {
+                        if (p.targetSessionId === currentSessionId) {
+                            hasPending = true
+                            break
+                        }
                     }
                 }
                 snap = {
@@ -341,11 +418,12 @@ function getSnapshotForSession(
                 }
             } else {
                 const firstPending = rt.pendingPreflights.values().next().value
-                if (firstPending) {
+                const firstResuming = rt.inFlightResumes.values().next().value as string | undefined
+                if (firstPending || firstResuming) {
                     snap = {
                         isStreaming: true,
                         runStatus: 'loading-resources',
-                        sessionId: firstPending.targetSessionId,
+                        sessionId: firstPending ? firstPending.targetSessionId : firstResuming!,
                         runId: null,
                         skills: rt.skills,
                         prompts: rt.prompts,
@@ -608,11 +686,1127 @@ function hydrateSubAgentHost(service: AgentService): void {
     service.subAgents?.hydrate(useSubAgentStore.getState().agents)
 }
 
+const SUBAGENT_CALLBACK_PREFIX = '[Sub-agent Completed]'
+
+function formatContextMetricsInline(metrics: SubAgentContextMetrics): string {
+    const tokensText =
+        metrics.contextTokens !== null
+            ? metrics.contextTokensSource === 'estimated'
+                ? `${metrics.contextTokens} (estimated)`
+                : String(metrics.contextTokens)
+            : 'unknown'
+    const maxText =
+        metrics.maxContextTokens !== null ? String(metrics.maxContextTokens) : 'unknown'
+    const usageText =
+        typeof metrics.usagePercent === 'number' && Number.isFinite(metrics.usagePercent)
+            ? metrics.contextTokensSource === 'estimated'
+                ? `${metrics.usagePercent.toFixed(1)}% (estimated)`
+                : `${metrics.usagePercent.toFixed(1)}%`
+            : 'unknown'
+    return `context_tokens=${tokensText} max_context_tokens=${maxText} context_usage=${usageText}`
+}
+
+function formatAsyncSubAgentCallbacks(events: readonly SubAgentAsyncSettledEvent[]): string {
+    const hasUserOrigin = events.some((ev) => ev.triggerOrigin === 'user')
+    const blocks = events.map((ev, index) => {
+        const originLabel = ev.triggerOrigin === 'user' ? 'user_request' : 'background_check'
+        const prefix = events.length > 1 ? `${index + 1}. ` : ''
+        const rolePart = ev.roleName ? `, role=${ev.roleName}` : ''
+        return [
+            `${prefix}Sub-agent: ${ev.agentName} (id=${ev.agentId}${rolePart}, model=${ev.modelId}, status=${ev.status})`,
+            `Context: ${formatContextMetricsInline(ev.contextMetrics)}`,
+            `Origin: ${originLabel}`,
+            '',
+            'Result:',
+            ev.resultText,
+        ].join('\n')
+    })
+
+    const header =
+        events.length > 1
+            ? `${SUBAGENT_CALLBACK_PREFIX} (${events.length} sub-agents finished)`
+            : SUBAGENT_CALLBACK_PREFIX
+
+    const instructions = hasUserOrigin
+        ? [
+              'Instructions:',
+              '- Review the sub-agent result(s) above.',
+              '- Because the user is waiting for this result (Origin: user_request), synthesize and present a clear, direct response to the user in plain text/Markdown without sending duplicate proactive notifications.',
+              '- Write your user-facing response naturally in first person as if you did the work directly; NEVER mention sub-agents, background delegation, agent names/IDs, or this internal callback.',
+              '- If follow-up work is still required, dispatch it internally now and briefly tell the user what you are checking next in first person (still without mentioning sub-agents).',
+          ].join('\n')
+        : [
+              'Instructions:',
+              '- Review the background sub-agent result(s) silently.',
+              '- Follow your operating instructions to decide whether to proactively notify the user or remain silent.',
+              '- If you notify the user, speak naturally in first person and NEVER mention sub-agents, background delegation, agent names/IDs, or internal callbacks.',
+          ].join('\n')
+
+    return `${header}\n\n${blocks.join('\n\n---\n\n')}\n\n${instructions}`
+}
+
+const SUBAGENT_CALLBACK_RETRY_DELAYS_MS = [300, 1000, 2000, 4000, 5000] as const
+// Safety ceiling (~1 hour at 5s capped backoff); normal termination happens via success, permanent block (pause), abort, delete, or dispose.
+const MAX_SUBAGENT_CALLBACK_RETRIES = 720
+const PENDING_SUBAGENT_CALLBACKS_KV_KEY = 'agent.pendingSubAgentCallbacks'
+const PENDING_CALLBACKS_PERSIST_RETRY_DELAYS_MS = [250, 1000, 3000, 5000] as const
+const MAX_PENDING_CALLBACKS_PERSIST_RETRIES = 10
+
+let activeCallbackRuntime: ServiceRuntime | null = null
+
+function subAgentCallbackDeliveryKey(ev: SubAgentAsyncSettledEvent): string {
+    const explicit = typeof ev.deliveryId === 'string' ? ev.deliveryId.trim() : ''
+    if (explicit.length > 0) return explicit
+    return `${ev.agentId}:${ev.completedAt ?? ev.startedAt ?? 0}:${ev.status}`
+}
+
+const nonRuntimeKvKeyVersions = new Map<string, number>()
+const nonRuntimeKvRollbackTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const nonRuntimeDirtyKvKeys = new Set<string>()
+const nonRuntimeInvalidatedKvKeys = new Set<string>()
+let pendingCallbacksGlobalKvChain: Promise<void> = Promise.resolve()
+
+function bumpNonRuntimeKvKeyVersion(parentSessionId: string, deliveryKey: string): number {
+    const scopedKey = `${parentSessionId}::${deliveryKey}`
+    const pendingTimer = nonRuntimeKvRollbackTimers.get(scopedKey)
+    if (pendingTimer !== undefined) {
+        clearTimeout(pendingTimer)
+        nonRuntimeKvRollbackTimers.delete(scopedKey)
+    }
+    const nextVersion = (nonRuntimeKvKeyVersions.get(scopedKey) ?? 0) + 1
+    nonRuntimeKvKeyVersions.set(scopedKey, nextVersion)
+    return nextVersion
+}
+
+function enqueueGlobalPendingCallbacksKvOp<T>(op: () => Promise<T>): Promise<T> {
+    const run = pendingCallbacksGlobalKvChain.then(op, op)
+    pendingCallbacksGlobalKvChain = run.then(
+        () => {},
+        () => {},
+    )
+    return run
+}
+
+function enqueueSubAgentCallbackDeduped(
+    rt: ServiceRuntime,
+    event: SubAgentAsyncSettledEvent,
+): boolean {
+    const parentSessionId = event.parentSessionId
+    if (!parentSessionId || rt.deletedSessionIds.has(parentSessionId)) return false
+    const key = subAgentCallbackDeliveryKey(event)
+    bumpNonRuntimeKvKeyVersion(parentSessionId, key)
+    if (rt.inFlightSubAgentCallbacks.get(parentSessionId)?.has(key)) return false
+    if (
+        inspectPersistedCallbackDelivery(
+            useMessageStore.getState().getEntries(parentSessionId),
+            key,
+        ).delivered
+    ) {
+        return false
+    }
+    let queue = rt.pendingSubAgentCallbacks.get(parentSessionId)
+    if (!queue) {
+        queue = []
+        rt.pendingSubAgentCallbacks.set(parentSessionId, queue)
+    }
+    if (queue.some((item) => subAgentCallbackDeliveryKey(item) === key)) {
+        return false
+    }
+    queue.push(event)
+    return true
+}
+
+async function loadPendingCallbacksKvUnlocked(rt: ServiceRuntime): Promise<void> {
+    if (rt.pendingCallbacksKvLoaded || isBrowserEnvironment()) {
+        return
+    }
+    const bridge = getHostBridge()
+    if (typeof bridge?.KVStoreGet !== 'function') {
+        rt.pendingCallbacksKvLoaded = true
+        return
+    }
+    const raw = await bridge.KVStoreGet(PENDING_SUBAGENT_CALLBACKS_KV_KEY)
+    let strippedInvalidated = false
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const records = raw as Record<string, unknown>
+        for (const [parentSessionId, list] of Object.entries(records)) {
+            if (!Array.isArray(list) || list.length === 0) continue
+            if (
+                rt.deletedSessionIds.has(parentSessionId) ||
+                rt.clearedCallbackSessionIdsBeforeLoad.has(parentSessionId)
+            ) {
+                continue
+            }
+            const validEvents = list.filter((item): item is SubAgentAsyncSettledEvent => {
+                if (
+                    !item ||
+                    typeof item !== 'object' ||
+                    typeof (item as SubAgentAsyncSettledEvent).agentId !== 'string' ||
+                    typeof (item as SubAgentAsyncSettledEvent).parentSessionId !== 'string'
+                ) {
+                    return false
+                }
+                const key = subAgentCallbackDeliveryKey(item as SubAgentAsyncSettledEvent)
+                const scopedKey = `${parentSessionId}::${key}`
+                if (nonRuntimeInvalidatedKvKeys.has(scopedKey)) {
+                    rt.cancelledSubAgentCallbackKeys.add(key)
+                    strippedInvalidated = true
+                    return false
+                }
+                return !rt.cancelledSubAgentCallbackKeys.has(key)
+            })
+            if (validEvents.length > 0) {
+                const existing = rt.unhydratedSubAgentCallbacks.get(parentSessionId) ?? []
+                const merged = new Map<string, SubAgentAsyncSettledEvent>()
+                for (const ev of validEvents) {
+                    merged.set(subAgentCallbackDeliveryKey(ev), ev)
+                }
+                for (const ev of existing) {
+                    merged.set(subAgentCallbackDeliveryKey(ev), ev)
+                }
+                rt.unhydratedSubAgentCallbacks.set(
+                    parentSessionId,
+                    Array.from(merged.values()),
+                )
+            }
+        }
+    }
+    rt.pendingCallbacksKvLoaded = true
+    if (strippedInvalidated && !rt.disposed) {
+        // Persist the cleaned snapshot so invalidated orphan RAM keys are also purged from KVStore.
+        rt.pendingCallbacksMutationVersion += 1
+        schedulePendingCallbacksPersistRetry(rt)
+    }
+}
+
+function ensurePendingCallbacksKvLoaded(rt: ServiceRuntime): Promise<void> {
+    if (rt.pendingCallbacksKvLoaded || isBrowserEnvironment()) {
+        return Promise.resolve()
+    }
+    const bridge = getHostBridge()
+    if (typeof bridge?.KVStoreGet !== 'function') {
+        rt.pendingCallbacksKvLoaded = true
+        return Promise.resolve()
+    }
+    if (rt.pendingCallbacksKvLoadPromise) {
+        return rt.pendingCallbacksKvLoadPromise
+    }
+    const loadPromise = enqueueGlobalPendingCallbacksKvOp(() =>
+        loadPendingCallbacksKvUnlocked(rt),
+    ).catch((err) => {
+        // Do NOT mark loaded on transient read failure so writes never overwrite unread disk records.
+        rt.pendingCallbacksKvLoadPromise = null
+        throw err
+    })
+    rt.pendingCallbacksKvLoadPromise = loadPromise
+    return loadPromise
+}
+
+function buildPendingSubAgentCallbacksSnapshot(
+    rt: ServiceRuntime,
+): Record<string, SubAgentAsyncSettledEvent[]> {
+    const snapshot: Record<string, SubAgentAsyncSettledEvent[]> = {}
+    const sessionIds = new Set<string>([
+        ...rt.unhydratedSubAgentCallbacks.keys(),
+        ...rt.durablePendingSubAgentCallbacks.keys(),
+        ...rt.inFlightSubAgentCallbacks.keys(),
+        ...rt.pendingSubAgentCallbacks.keys(),
+    ])
+    for (const sid of sessionIds) {
+        if (rt.deletedSessionIds.has(sid)) continue
+        const deduped = new Map<string, SubAgentAsyncSettledEvent>()
+        const unhydrated = rt.unhydratedSubAgentCallbacks.get(sid)
+        if (unhydrated) {
+            for (const ev of unhydrated) {
+                deduped.set(subAgentCallbackDeliveryKey(ev), ev)
+            }
+        }
+        const durable = rt.durablePendingSubAgentCallbacks.get(sid)
+        if (durable) {
+            for (const [key, ev] of durable) {
+                deduped.set(key, ev)
+            }
+        }
+        const inFlight = rt.inFlightSubAgentCallbacks.get(sid)
+        if (inFlight) {
+            for (const [key, ev] of inFlight) {
+                deduped.set(key, ev)
+            }
+        }
+        const pending = rt.pendingSubAgentCallbacks.get(sid)
+        if (pending) {
+            for (const ev of pending) {
+                deduped.set(subAgentCallbackDeliveryKey(ev), ev)
+            }
+        }
+        if (deduped.size > 0) {
+            snapshot[sid] = Array.from(deduped.values())
+        }
+    }
+    return snapshot
+}
+
+function clearPendingCallbacksPersistRetry(rt: ServiceRuntime): void {
+    if (rt.pendingCallbacksPersistRetryTimer !== undefined) {
+        clearTimeout(rt.pendingCallbacksPersistRetryTimer)
+        rt.pendingCallbacksPersistRetryTimer = undefined
+    }
+    rt.pendingCallbacksPersistRetryAttempt = 0
+}
+
+function schedulePendingCallbacksPersistRetry(rt: ServiceRuntime): void {
+    if (rt.disposed || isBrowserEnvironment()) return
+    if (rt.pendingCallbacksPersistRetryTimer !== undefined) return
+    if (rt.pendingCallbacksPersistRetryAttempt >= MAX_PENDING_CALLBACKS_PERSIST_RETRIES) {
+        return
+    }
+    const delay =
+        PENDING_CALLBACKS_PERSIST_RETRY_DELAYS_MS[
+            Math.min(
+                rt.pendingCallbacksPersistRetryAttempt,
+                PENDING_CALLBACKS_PERSIST_RETRY_DELAYS_MS.length - 1,
+            )
+        ]
+    rt.pendingCallbacksPersistRetryAttempt += 1
+    rt.pendingCallbacksPersistRetryTimer = setTimeout(() => {
+        rt.pendingCallbacksPersistRetryTimer = undefined
+        if (rt.disposed) return
+        void persistPendingSubAgentCallbacks(rt).catch(() => {
+            schedulePendingCallbacksPersistRetry(rt)
+        })
+    }, delay)
+}
+
+function persistPendingSubAgentCallbacksWithRetry(rt: ServiceRuntime): void {
+    rt.pendingCallbacksMutationVersion += 1
+    void persistPendingSubAgentCallbacks(rt).catch(() => {
+        schedulePendingCallbacksPersistRetry(rt)
+    })
+}
+
+function persistPendingSubAgentCallbacks(rt: ServiceRuntime): Promise<void> {
+    if (isBrowserEnvironment()) return Promise.resolve()
+    const bridge = getHostBridge()
+    if (!bridge?.KVStoreSet) return Promise.resolve()
+
+    const writePromise = enqueueGlobalPendingCallbacksKvOp(async () => {
+        // Always load unread persisted callbacks inside the unified global KV queue BEFORE
+        // issuing any full snapshot write so non-runtime and runtime writes never interleave.
+        if (!rt.pendingCallbacksKvLoaded) {
+            await loadPendingCallbacksKvUnlocked(rt)
+        }
+        if (!rt.pendingCallbacksKvLoaded) {
+            throw new Error('Pending subagent callbacks KVStore not loaded')
+        }
+        const capturedVersion = rt.pendingCallbacksMutationVersion
+        const snapshot = buildPendingSubAgentCallbacksSnapshot(rt)
+        await bridge.KVStoreSet!(PENDING_SUBAGENT_CALLBACKS_KV_KEY, snapshot)
+        if (typeof bridge.KVStoreSave === 'function') {
+            await bridge.KVStoreSave()
+        }
+        nonRuntimeDirtyKvKeys.clear()
+        nonRuntimeInvalidatedKvKeys.clear()
+            rt.pendingCallbacksPersistedVersion = Math.max(
+                rt.pendingCallbacksPersistedVersion,
+                capturedVersion,
+            )
+        if (rt.pendingCallbacksPersistedVersion >= rt.pendingCallbacksMutationVersion) {
+            clearPendingCallbacksPersistRetry(rt)
+            // Only clear pre-load cancellation markers once the latest cleaned snapshot is durably written.
+            rt.clearedCallbackSessionIdsBeforeLoad.clear()
+        }
+    })
+    // Keep serialization chain alive for subsequent writes while returning the real writePromise to callers!
+    rt.pendingCallbacksPersistChain = writePromise.catch(() => {})
+    return writePromise
+}
+
+/**
+ * Atomically stage and durably commit a single async subagent callback inside the serialized KVStore
+ * write chain, so concurrent settlements never leak uncommitted events into an earlier snapshot and
+ * rollback on write error stays 100% consistent with disk state.
+ */
+function recordDurableSubAgentCallback(
+    rt: ServiceRuntime,
+    event: SubAgentAsyncSettledEvent,
+): Promise<void> {
+    if (rt.disposed || isBrowserEnvironment()) return Promise.resolve()
+    const parentSessionId = event.parentSessionId
+    if (!parentSessionId || rt.deletedSessionIds.has(parentSessionId)) {
+        return Promise.resolve()
+    }
+    const key = subAgentCallbackDeliveryKey(event)
+    nonRuntimeInvalidatedKvKeys.delete(`${parentSessionId}::${key}`)
+    bumpNonRuntimeKvKeyVersion(parentSessionId, key)
+    if (rt.cancelledSubAgentCallbackKeys.has(key)) {
+        return Promise.resolve()
+    }
+    const bridge = getHostBridge()
+    if (!bridge?.KVStoreSet) {
+        let durable = rt.durablePendingSubAgentCallbacks.get(parentSessionId)
+        if (!durable) {
+            durable = new Map()
+            rt.durablePendingSubAgentCallbacks.set(parentSessionId, durable)
+        }
+        durable.set(key, event)
+        return Promise.resolve()
+    }
+
+    // Track synchronously so stop()/abort before the queued write executes can still cancel this key.
+    let pendingKeys = rt.pendingDurableWriteKeys.get(parentSessionId)
+    if (!pendingKeys) {
+        pendingKeys = new Set()
+        rt.pendingDurableWriteKeys.set(parentSessionId, pendingKeys)
+    }
+    pendingKeys.add(key)
+
+    const writePromise = enqueueGlobalPendingCallbacksKvOp(async () => {
+        const set = rt.pendingDurableWriteKeys.get(parentSessionId)
+        set?.delete(key)
+        if (set && set.size === 0) {
+            rt.pendingDurableWriteKeys.delete(parentSessionId)
+        }
+        if (
+            rt.deletedSessionIds.has(parentSessionId) ||
+            rt.cancelledSubAgentCallbackKeys.has(key)
+        ) {
+            return
+        }
+        if (!rt.pendingCallbacksKvLoaded) {
+            await loadPendingCallbacksKvUnlocked(rt)
+        }
+        if (!rt.pendingCallbacksKvLoaded) {
+            throw new Error('Pending subagent callbacks KVStore not loaded')
+        }
+            let durable = rt.durablePendingSubAgentCallbacks.get(parentSessionId)
+            if (!durable) {
+                durable = new Map()
+                rt.durablePendingSubAgentCallbacks.set(parentSessionId, durable)
+            }
+            const added = !durable.has(key)
+            if (added) {
+                durable.set(key, event)
+            }
+            const capturedVersion = rt.pendingCallbacksMutationVersion
+            let kvSetAttempted = false
+            try {
+                const snapshot = buildPendingSubAgentCallbacksSnapshot(rt)
+                kvSetAttempted = true
+                await bridge.KVStoreSet!(PENDING_SUBAGENT_CALLBACKS_KV_KEY, snapshot)
+            if (typeof bridge.KVStoreSave === 'function') {
+                await bridge.KVStoreSave()
+            }
+            nonRuntimeDirtyKvKeys.clear()
+            nonRuntimeInvalidatedKvKeys.clear()
+            rt.pendingCallbacksPersistedVersion = Math.max(
+                rt.pendingCallbacksPersistedVersion,
+                capturedVersion,
+            )
+            if (rt.pendingCallbacksPersistedVersion >= rt.pendingCallbacksMutationVersion) {
+                clearPendingCallbacksPersistRetry(rt)
+                rt.clearedCallbackSessionIdsBeforeLoad.clear()
+            }
+        } catch (err) {
+            if (added) {
+                const cur = rt.durablePendingSubAgentCallbacks.get(parentSessionId)
+                cur?.delete(key)
+                if (cur && cur.size === 0) {
+                    rt.durablePendingSubAgentCallbacks.delete(parentSessionId)
+                }
+            }
+            if (added && kvSetAttempted) {
+                // Production KVStoreSet mutates backend RAM before saving to disk; even when
+                // KVStoreSet itself rejects, compensate immediately so backend RAM and disk
+                // never retain the rolled-back callback and leak it on a later unrelated save.
+                try {
+                    const rollbackSnapshot = buildPendingSubAgentCallbacksSnapshot(rt)
+                    await bridge.KVStoreSet!(PENDING_SUBAGENT_CALLBACKS_KV_KEY, rollbackSnapshot)
+                    if (typeof bridge.KVStoreSave === 'function') {
+                        await bridge.KVStoreSave()
+                    }
+                } catch {
+                    rt.pendingCallbacksMutationVersion += 1
+                    schedulePendingCallbacksPersistRetry(rt)
+                }
+            }
+            throw err
+        }
+    })
+    rt.pendingCallbacksPersistChain = writePromise.catch(() => {})
+    return writePromise
+}
+
+/** Read current per-session callback cancellation epoch so callers can span async pre-checks. */
+export function getSubAgentCallbackSessionEpoch(parentSessionId: string): number {
+    const rt = activeCallbackRuntime
+    if (!rt || rt.disposed) return 0
+    return rt.subAgentCallbackSessionEpoch.get(parentSessionId) ?? 0
+}
+
+export type RecoverAsyncCallbackOutcome = 'recovered' | 'cancelled' | 'failed'
+
+/**
+ * Recover a missing completion callback for an async subagent whose history finished cleanly on disk
+ * before crash/restart (e.g. KVStore write failed before terminal status could be published).
+ */
+export async function recoverAsyncSubAgentCallback(
+    event: SubAgentAsyncSettledEvent,
+    options?: { expectedSessionEpoch?: number; isStillValid?: () => boolean },
+): Promise<RecoverAsyncCallbackOutcome> {
+    if (isBrowserEnvironment()) return 'recovered'
+    const parentSessionId = event.parentSessionId
+    if (!parentSessionId) return 'failed'
+    if (options?.isStillValid && !options.isStillValid()) return 'cancelled'
+    const rt = activeCallbackRuntime
+    if (rt && !rt.disposed) {
+        if (rt.deletedSessionIds.has(parentSessionId)) return 'cancelled'
+        const key = subAgentCallbackDeliveryKey(event)
+        if (rt.cancelledSubAgentCallbackKeys.has(key)) return 'cancelled'
+        if (
+            inspectPersistedCallbackDelivery(
+                useMessageStore.getState().getEntries(parentSessionId),
+                key,
+            ).delivered
+        ) {
+            return 'recovered'
+        }
+        const currentEpochBefore = rt.subAgentCallbackSessionEpoch.get(parentSessionId) ?? 0
+        const epochBefore = options?.expectedSessionEpoch ?? currentEpochBefore
+        if (currentEpochBefore !== epochBefore) return 'cancelled'
+        try {
+            await recordDurableSubAgentCallback(rt, event)
+        } catch {
+            return 'failed'
+        }
+        // Explicitly stopped/deleted/cancelled sessions or deleted subagents MUST revoke the recovered callback.
+        const explicitlyCancelled =
+            rt.deletedSessionIds.has(parentSessionId) ||
+            rt.cancelledSubAgentCallbackKeys.has(key) ||
+            (rt.subAgentCallbackSessionEpoch.get(parentSessionId) ?? 0) !== epochBefore ||
+            Boolean(options?.isStillValid && !options.isStillValid())
+        if (explicitlyCancelled) {
+            const durable = rt.durablePendingSubAgentCallbacks.get(parentSessionId)
+            if (durable && durable.delete(key)) {
+                if (durable.size === 0) {
+                    rt.durablePendingSubAgentCallbacks.delete(parentSessionId)
+                }
+                persistPendingSubAgentCallbacksWithRetry(rt)
+            }
+            return 'cancelled'
+        }
+        // Normal runtime disposal is NOT cancellation: keep the durably persisted callback in
+        // KVStore so the next mount/startup hydrates and delivers it without loss!
+        if (rt.disposed) {
+            return 'recovered'
+        }
+        const durable = rt.durablePendingSubAgentCallbacks.get(parentSessionId)
+        if (durable) {
+            durable.delete(key)
+            if (durable.size === 0) {
+                rt.durablePendingSubAgentCallbacks.delete(parentSessionId)
+            }
+        }
+        if (enqueueSubAgentCallbackDeduped(rt, event)) {
+            persistPendingSubAgentCallbacksWithRetry(rt)
+            scheduleSubAgentCallbackFlush(rt, parentSessionId)
+        } else {
+            // Already delivered (e.g. startup hydration finished the turn while awaiting durable write);
+            // persist the cleaned snapshot so the durable key does not remain orphaned in KVStore.
+            persistPendingSubAgentCallbacksWithRetry(rt)
+        }
+        return 'recovered'
+    }
+
+    const bridge = getHostBridge()
+    if (!bridge?.KVStoreSet) return 'recovered'
+    const key = subAgentCallbackDeliveryKey(event)
+    if (
+        inspectPersistedCallbackDelivery(
+            useMessageStore.getState().getEntries(parentSessionId),
+            key,
+        ).delivered
+    ) {
+        return 'recovered'
+    }
+    const scopedKey = `${parentSessionId}::${key}`
+    let opVersion = 0
+    let shouldRollbackKey = false
+    const revokeKeyFromActiveRuntime = (
+        liveRt: ServiceRuntime,
+        reason: 'cancelled' | 'transient-failure',
+    ): void => {
+        if (reason === 'cancelled') {
+            liveRt.cancelledSubAgentCallbackKeys.add(key)
+        }
+        const unhydrated = liveRt.unhydratedSubAgentCallbacks.get(parentSessionId)
+        if (unhydrated) {
+            const filtered = unhydrated.filter((item) => subAgentCallbackDeliveryKey(item) !== key)
+            if (filtered.length > 0) {
+                liveRt.unhydratedSubAgentCallbacks.set(parentSessionId, filtered)
+            } else {
+                liveRt.unhydratedSubAgentCallbacks.delete(parentSessionId)
+            }
+        }
+        const durable = liveRt.durablePendingSubAgentCallbacks.get(parentSessionId)
+        if (durable) {
+            durable.delete(key)
+            if (durable.size === 0) {
+                liveRt.durablePendingSubAgentCallbacks.delete(parentSessionId)
+            }
+        }
+        const pending = liveRt.pendingSubAgentCallbacks.get(parentSessionId)
+        if (pending) {
+            const filtered = pending.filter((item) => subAgentCallbackDeliveryKey(item) !== key)
+            if (filtered.length > 0) {
+                liveRt.pendingSubAgentCallbacks.set(parentSessionId, filtered)
+            } else {
+                liveRt.pendingSubAgentCallbacks.delete(parentSessionId)
+            }
+        }
+    }
+    const rollbackAddedKeyFromKvUnlocked = async (
+        reason: 'cancelled' | 'transient-failure',
+    ): Promise<boolean> => {
+        if (nonRuntimeKvKeyVersions.get(scopedKey) !== opVersion) {
+            return true
+        }
+        if (reason === 'cancelled') {
+            nonRuntimeInvalidatedKvKeys.add(scopedKey)
+        }
+        try {
+            const liveRt = activeCallbackRuntime
+            if (liveRt && !liveRt.disposed) {
+                revokeKeyFromActiveRuntime(liveRt, reason)
+                if (liveRt.pendingCallbacksKvLoaded) {
+                    const snapshot = buildPendingSubAgentCallbacksSnapshot(liveRt)
+                    await bridge.KVStoreSet!(PENDING_SUBAGENT_CALLBACKS_KV_KEY, snapshot)
+                    if (typeof bridge.KVStoreSave === 'function') {
+                        await bridge.KVStoreSave()
+                    }
+                    nonRuntimeDirtyKvKeys.delete(scopedKey)
+                    nonRuntimeInvalidatedKvKeys.delete(scopedKey)
+                    return true
+                }
+            }
+            const latestRaw =
+                typeof bridge.KVStoreGet === 'function'
+                    ? await bridge.KVStoreGet(PENDING_SUBAGENT_CALLBACKS_KV_KEY)
+                    : undefined
+            if (nonRuntimeKvKeyVersions.get(scopedKey) !== opVersion) {
+                return true
+            }
+            const rollback: Record<string, SubAgentAsyncSettledEvent[]> =
+                latestRaw && typeof latestRaw === 'object' && !Array.isArray(latestRaw)
+                    ? { ...(latestRaw as Record<string, SubAgentAsyncSettledEvent[]>) }
+                    : {}
+            const currentList = Array.isArray(rollback[parentSessionId])
+                ? rollback[parentSessionId]!
+                : []
+            const filtered = currentList.filter(
+                (item) => subAgentCallbackDeliveryKey(item) !== key,
+            )
+            if (filtered.length > 0) {
+                rollback[parentSessionId] = filtered
+            } else {
+                delete rollback[parentSessionId]
+            }
+            await bridge.KVStoreSet!(PENDING_SUBAGENT_CALLBACKS_KV_KEY, rollback)
+            if (typeof bridge.KVStoreSave === 'function') {
+                await bridge.KVStoreSave()
+            }
+            nonRuntimeDirtyKvKeys.delete(scopedKey)
+            nonRuntimeInvalidatedKvKeys.delete(scopedKey)
+            return true
+        } catch {
+            return false
+        }
+    }
+    const scheduleOrphanKvCleanupRetry = (
+        reason: 'cancelled' | 'transient-failure',
+        attempt = 1,
+    ): void => {
+        if (attempt > MAX_SUBAGENT_CALLBACK_RETRIES) return
+        if (nonRuntimeKvKeyVersions.get(scopedKey) !== opVersion) {
+            return
+        }
+        const delay =
+            SUBAGENT_CALLBACK_RETRY_DELAYS_MS[
+                Math.min(attempt - 1, SUBAGENT_CALLBACK_RETRY_DELAYS_MS.length - 1)
+            ]
+        const timer = setTimeout(() => {
+            if (nonRuntimeKvRollbackTimers.get(scopedKey) === timer) {
+                nonRuntimeKvRollbackTimers.delete(scopedKey)
+            }
+            if (nonRuntimeKvKeyVersions.get(scopedKey) !== opVersion) {
+                return
+            }
+            void enqueueGlobalPendingCallbacksKvOp(() =>
+                rollbackAddedKeyFromKvUnlocked(reason),
+            ).then((ok) => {
+                if (!ok) {
+                    scheduleOrphanKvCleanupRetry(reason, attempt + 1)
+                }
+            })
+        }, delay)
+        nonRuntimeKvRollbackTimers.set(scopedKey, timer)
+    }
+    return enqueueGlobalPendingCallbacksKvOp(
+        async (): Promise<'recovered' | 'cancelled' | 'failed'> => {
+            try {
+                const raw =
+                    typeof bridge.KVStoreGet === 'function'
+                        ? await bridge.KVStoreGet(PENDING_SUBAGENT_CALLBACKS_KV_KEY)
+                        : undefined
+                if (options?.isStillValid && !options.isStillValid()) return 'cancelled'
+                nonRuntimeInvalidatedKvKeys.delete(scopedKey)
+                opVersion = bumpNonRuntimeKvKeyVersion(parentSessionId, key)
+                const next: Record<string, SubAgentAsyncSettledEvent[]> =
+                    raw && typeof raw === 'object' && !Array.isArray(raw)
+                        ? { ...(raw as Record<string, SubAgentAsyncSettledEvent[]>) }
+                        : {}
+                const existing = Array.isArray(next[parentSessionId]) ? next[parentSessionId]! : []
+                const alreadyInKv = existing.some((item) => subAgentCallbackDeliveryKey(item) === key)
+                const tookDirtyKey = nonRuntimeDirtyKvKeys.has(scopedKey)
+                if (!alreadyInKv) {
+                    next[parentSessionId] = [...existing, event]
+                    shouldRollbackKey = true
+                    nonRuntimeDirtyKvKeys.add(scopedKey)
+                    await bridge.KVStoreSet!(PENDING_SUBAGENT_CALLBACKS_KV_KEY, next)
+                } else if (tookDirtyKey) {
+                    shouldRollbackKey = true
+                }
+                if (typeof bridge.KVStoreSave === 'function') {
+                    await bridge.KVStoreSave()
+                }
+                nonRuntimeDirtyKvKeys.delete(scopedKey)
+                if (options?.isStillValid && !options.isStillValid()) {
+                    if (shouldRollbackKey) {
+                        const rolledBack = await rollbackAddedKeyFromKvUnlocked('cancelled')
+                        if (!rolledBack) {
+                            scheduleOrphanKvCleanupRetry('cancelled')
+                        }
+                    }
+                    return 'cancelled'
+                }
+                return 'recovered'
+            } catch {
+                const invalidated = Boolean(options?.isStillValid && !options.isStillValid())
+                const reason: 'cancelled' | 'transient-failure' = invalidated
+                    ? 'cancelled'
+                    : 'transient-failure'
+                if (shouldRollbackKey) {
+                    const rolledBack = await rollbackAddedKeyFromKvUnlocked(reason)
+                    if (!rolledBack) {
+                        scheduleOrphanKvCleanupRetry(reason)
+                    }
+                }
+                return invalidated ? 'cancelled' : 'failed'
+            }
+        },
+    )
+}
+
+/**
+ * Inspect persisted session entries for an exact deliveryId match:
+ * - Active/executed UserEntry (!pendingStatus) carrying deliveryId => already committed into history.
+ * - Unexecuted queued UserEntry (pendingStatus) carrying deliveryId => NOT delivered; return its entryId so we remove the stale pending item and re-deliver cleanly.
+ */
+function inspectPersistedCallbackDelivery(
+    entries: readonly ConversationEntry[],
+    deliveryKey: string,
+): { delivered: boolean; orphanedPendingEntryIds: string[] } {
+    const orphanedPendingEntryIds: string[] = []
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const entry = entries[i]
+        if (!entry || entry.kind !== 'user') continue
+        const ids = entry.subagentCallbackDeliveryIds
+        if (!Array.isArray(ids) || !ids.includes(deliveryKey)) continue
+        if (!entry.pendingStatus) {
+            return { delivered: true, orphanedPendingEntryIds: [] }
+        }
+        orphanedPendingEntryIds.push(entry.id)
+    }
+    return { delivered: false, orphanedPendingEntryIds }
+}
+
+async function hydratePendingSubAgentCallbacks(rt: ServiceRuntime): Promise<void> {
+    if (rt.pendingCallbacksHydrated || rt.disposed || isBrowserEnvironment()) return
+    const bridge = getHostBridge()
+    if (!bridge?.KVStoreGet) return
+    // Start loading raw KVStore records immediately so any concurrent writes can merge without blocking.
+    void ensurePendingCallbacksKvLoaded(rt).catch(() => {})
+    // Wait until session metadata is available in store before pruning unknown sessionIds or dispatching.
+    const sessions = useSessionStore.getState().sessions
+    if (sessions.length === 0) {
+        if (!rt.pendingCallbacksSessionUnsub) {
+            rt.pendingCallbacksSessionUnsub = useSessionStore.subscribe((state) => {
+                if (rt.disposed) {
+                    rt.pendingCallbacksSessionUnsub?.()
+                    rt.pendingCallbacksSessionUnsub = undefined
+                    return
+                }
+                if (state.sessions.length > 0) {
+                    rt.pendingCallbacksSessionUnsub?.()
+                    rt.pendingCallbacksSessionUnsub = undefined
+                    void hydratePendingSubAgentCallbacks(rt)
+                }
+            })
+        }
+        return
+    }
+    rt.pendingCallbacksHydrated = true
+    try {
+        await ensurePendingCallbacksKvLoaded(rt)
+        if (rt.disposed) return
+        const validSessionIds = new Set(
+            useSessionStore.getState().sessions.map((session) => session.id),
+        )
+        const sessionsToProcess: string[] = []
+        let dirty = false
+        for (const parentSessionId of [...rt.unhydratedSubAgentCallbacks.keys()]) {
+            if (!validSessionIds.has(parentSessionId) || rt.deletedSessionIds.has(parentSessionId)) {
+                rt.unhydratedSubAgentCallbacks.delete(parentSessionId)
+                dirty = true
+                continue
+            }
+            sessionsToProcess.push(parentSessionId)
+        }
+
+        const sessionsToFlush: string[] = []
+        let anySessionLoadFailed = false
+        for (const parentSessionId of sessionsToProcess) {
+            if (rt.disposed) return
+            const epochBeforeLoad = rt.subAgentCallbackSessionEpoch.get(parentSessionId) ?? 0
+            const staged = rt.unhydratedSubAgentCallbacks.get(parentSessionId)
+            if (!staged || staged.length === 0) continue
+            if (rt.deletedSessionIds.has(parentSessionId)) {
+                rt.unhydratedSubAgentCallbacks.delete(parentSessionId)
+                dirty = true
+                continue
+            }
+            try {
+                await ensureSessionLoadedStrict(parentSessionId)
+            } catch {
+                // Never dedupe against an empty store when parent history failed to load:
+                // keep this session's callbacks staged & persisted in KVStore and retry with backoff.
+                anySessionLoadFailed = true
+                continue
+            }
+            if (rt.disposed) return
+            // Re-verify session was not deleted OR explicitly stopped while ensureSessionLoaded awaited!
+            const currentStaged = rt.unhydratedSubAgentCallbacks.get(parentSessionId)
+            if (
+                rt.deletedSessionIds.has(parentSessionId) ||
+                (rt.subAgentCallbackSessionEpoch.get(parentSessionId) ?? 0) !== epochBeforeLoad ||
+                !currentStaged ||
+                currentStaged.length === 0
+            ) {
+                rt.unhydratedSubAgentCallbacks.delete(parentSessionId)
+                dirty = true
+                continue
+            }
+            const entries = useMessageStore.getState().getEntries(parentSessionId)
+            let queuedAny = false
+            for (const ev of currentStaged) {
+                const key = subAgentCallbackDeliveryKey(ev)
+                if (rt.cancelledSubAgentCallbackKeys.has(key)) {
+                    dirty = true
+                    continue
+                }
+                const check = inspectPersistedCallbackDelivery(entries, key)
+                if (check.delivered) {
+                    dirty = true
+                    continue
+                }
+                for (const stalePendingId of check.orphanedPendingEntryIds) {
+                    removeStoppedFollowUp(parentSessionId, stalePendingId)
+                }
+                if (enqueueSubAgentCallbackDeduped(rt, ev)) {
+                    queuedAny = true
+                }
+            }
+            rt.unhydratedSubAgentCallbacks.delete(parentSessionId)
+            if (queuedAny) {
+                sessionsToFlush.push(parentSessionId)
+            }
+        }
+        if (dirty) {
+            persistPendingSubAgentCallbacksWithRetry(rt)
+        }
+        // Only schedule delivery AFTER every persisted session has finished hydrating.
+        for (const parentSessionId of sessionsToFlush) {
+            scheduleSubAgentCallbackFlush(rt, parentSessionId)
+        }
+        if (anySessionLoadFailed && !rt.disposed && rt.unhydratedSubAgentCallbacks.size > 0) {
+            schedulePendingCallbacksHydrateRetry(rt)
+        } else {
+            rt.pendingCallbacksHydrateRetryAttempt = 0
+        }
+    } catch {
+        // Initial KVStore read transiently failed: automatically retry with backoff on the same mount.
+        schedulePendingCallbacksHydrateRetry(rt)
+    }
+}
+
+function schedulePendingCallbacksHydrateRetry(rt: ServiceRuntime): void {
+    rt.pendingCallbacksHydrated = false
+    if (rt.disposed) return
+    const attempt = (rt.pendingCallbacksHydrateRetryAttempt ?? 0) + 1
+    rt.pendingCallbacksHydrateRetryAttempt = attempt
+    const delay =
+        SUBAGENT_CALLBACK_RETRY_DELAYS_MS[
+            Math.min(attempt - 1, SUBAGENT_CALLBACK_RETRY_DELAYS_MS.length - 1)
+        ]
+    if (rt.pendingCallbacksHydrateRetryTimer !== undefined) {
+        clearTimeout(rt.pendingCallbacksHydrateRetryTimer)
+    }
+    rt.pendingCallbacksHydrateRetryTimer = setTimeout(() => {
+        rt.pendingCallbacksHydrateRetryTimer = undefined
+        if (!rt.disposed) {
+            void hydratePendingSubAgentCallbacks(rt)
+        }
+    }, delay)
+}
+
+function clearPendingSubAgentCallbackState(rt: ServiceRuntime, sessionId?: string): void {
+    if (sessionId) {
+        // Bump per-session epoch so any in-flight hydratePendingSubAgentCallbacks awaiting ensureSessionLoaded drops stale batches.
+        rt.subAgentCallbackSessionEpoch.set(
+            sessionId,
+            (rt.subAgentCallbackSessionEpoch.get(sessionId) ?? 0) + 1,
+        )
+        const durableForSession = rt.durablePendingSubAgentCallbacks.get(sessionId)
+        if (durableForSession) {
+            for (const key of durableForSession.keys()) {
+                rt.cancelledSubAgentCallbackKeys.add(key)
+            }
+        }
+        const pendingWriteKeys = rt.pendingDurableWriteKeys.get(sessionId)
+        if (pendingWriteKeys) {
+            for (const key of pendingWriteKeys) {
+                rt.cancelledSubAgentCallbackKeys.add(key)
+            }
+            rt.pendingDurableWriteKeys.delete(sessionId)
+        }
+        while (rt.cancelledSubAgentCallbackKeys.size > 500) {
+            const oldest = rt.cancelledSubAgentCallbackKeys.values().next().value
+            if (oldest === undefined) break
+            rt.cancelledSubAgentCallbackKeys.delete(oldest)
+        }
+        const deferredClearBeforeLoad = !rt.pendingCallbacksKvLoaded
+        if (deferredClearBeforeLoad) {
+            rt.clearedCallbackSessionIdsBeforeLoad.add(sessionId)
+        }
+        const hadState =
+            rt.pendingSubAgentCallbacks.has(sessionId) ||
+            rt.durablePendingSubAgentCallbacks.has(sessionId) ||
+            rt.unhydratedSubAgentCallbacks.has(sessionId) ||
+            rt.inFlightSubAgentCallbacks.has(sessionId) ||
+            Boolean(pendingWriteKeys && pendingWriteKeys.size > 0)
+        rt.pendingSubAgentCallbacks.delete(sessionId)
+        rt.durablePendingSubAgentCallbacks.delete(sessionId)
+        rt.unhydratedSubAgentCallbacks.delete(sessionId)
+        rt.inFlightSubAgentCallbacks.delete(sessionId)
+        rt.subAgentCallbackRetryAttempts.delete(sessionId)
+        rt.subAgentCallbackMicrotaskScheduled.delete(sessionId)
+        const timer = rt.subAgentCallbackRetryTimers.get(sessionId)
+        if (timer !== undefined) {
+            clearTimeout(timer)
+            rt.subAgentCallbackRetryTimers.delete(sessionId)
+        }
+        if (hadState || deferredClearBeforeLoad) {
+            persistPendingSubAgentCallbacksWithRetry(rt)
+        }
+        return
+    }
+    // Global dispose / teardown: clear timers & in-memory queues only; NEVER wipe KVStore so
+    // undelivered callbacks survive application restarts.
+    for (const timer of rt.subAgentCallbackRetryTimers.values()) {
+        clearTimeout(timer)
+    }
+    clearPendingCallbacksPersistRetry(rt)
+    if (rt.pendingCallbacksHydrateRetryTimer !== undefined) {
+        clearTimeout(rt.pendingCallbacksHydrateRetryTimer)
+        rt.pendingCallbacksHydrateRetryTimer = undefined
+    }
+    rt.pendingCallbacksHydrateRetryAttempt = 0
+    rt.pendingCallbacksSessionUnsub?.()
+    rt.pendingCallbacksSessionUnsub = undefined
+    rt.subAgentCallbackRetryTimers.clear()
+    rt.subAgentCallbackRetryAttempts.clear()
+    rt.subAgentCallbackSessionEpoch.clear()
+    rt.subAgentCallbackMicrotaskScheduled.clear()
+    rt.pendingSubAgentCallbacks.clear()
+    rt.durablePendingSubAgentCallbacks.clear()
+    rt.pendingDurableWriteKeys.clear()
+    rt.unhydratedSubAgentCallbacks.clear()
+    rt.inFlightSubAgentCallbacks.clear()
+    rt.clearedCallbackSessionIdsBeforeLoad.clear()
+    rt.cancelledSubAgentCallbackKeys.clear()
+}
+
+function scheduleSubAgentCallbackFlush(rt: ServiceRuntime, parentSessionId: string): void {
+    if (rt.disposed || isBrowserEnvironment()) return
+    // If a retry backoff timer is already active, let newly settled events ride that batch.
+    if (rt.subAgentCallbackRetryTimers.has(parentSessionId)) return
+    if (rt.subAgentCallbackMicrotaskScheduled.has(parentSessionId)) return
+    rt.subAgentCallbackMicrotaskScheduled.add(parentSessionId)
+    queueMicrotask(() => {
+        rt.subAgentCallbackMicrotaskScheduled.delete(parentSessionId)
+        if (rt.disposed || rt.deletedSessionIds.has(parentSessionId)) return
+        if (rt.subAgentCallbackRetryTimers.has(parentSessionId)) return
+        flushPendingSubAgentCallbacks(rt, parentSessionId)
+    })
+}
+
+function flushPendingSubAgentCallbacks(rt: ServiceRuntime, parentSessionId: string): void {
+    void queueSessionAction(parentSessionId, async () => {
+        const existingTimer = rt.subAgentCallbackRetryTimers.get(parentSessionId)
+        if (existingTimer !== undefined) {
+            clearTimeout(existingTimer)
+            rt.subAgentCallbackRetryTimers.delete(parentSessionId)
+        }
+        if (rt.disposed || isBrowserEnvironment()) return
+        if (rt.deletedSessionIds.has(parentSessionId)) {
+            clearPendingSubAgentCallbackState(rt, parentSessionId)
+            return
+        }
+        const pending = rt.pendingSubAgentCallbacks.get(parentSessionId)
+        if (!pending || pending.length === 0) return
+        const batch = pending.splice(0, pending.length)
+        rt.pendingSubAgentCallbacks.delete(parentSessionId)
+
+        const sessionExists = useSessionStore
+            .getState()
+            .sessions.some((session) => session.id === parentSessionId)
+        if (!sessionExists) {
+            rt.subAgentCallbackRetryAttempts.delete(parentSessionId)
+            persistPendingSubAgentCallbacksWithRetry(rt)
+            return
+        }
+
+        const handler = rt.sendInternalHandler ?? rt.sendHandler
+        if (!handler) {
+            // Put batch back so it remains durable until a handler mounts.
+            const current = rt.pendingSubAgentCallbacks.get(parentSessionId) ?? []
+            rt.pendingSubAgentCallbacks.set(parentSessionId, [...batch, ...current])
+            persistPendingSubAgentCallbacksWithRetry(rt)
+            return
+        }
+
+        // Track batch as in-flight so KVStore retains it until delivery succeeds or permanently settles.
+        const batchKeys = batch.map((ev) => subAgentCallbackDeliveryKey(ev))
+        let inFlight = rt.inFlightSubAgentCallbacks.get(parentSessionId)
+        if (!inFlight) {
+            inFlight = new Map()
+            rt.inFlightSubAgentCallbacks.set(parentSessionId, inFlight)
+        }
+        batch.forEach((ev, idx) => {
+            inFlight!.set(batchKeys[idx]!, ev)
+        })
+        const clearBatchFromInFlight = (shouldPersist: boolean) => {
+            const map = rt.inFlightSubAgentCallbacks.get(parentSessionId)
+            if (map) {
+                for (const key of batchKeys) {
+                    map.delete(key)
+                }
+                if (map.size === 0) {
+                    rt.inFlightSubAgentCallbacks.delete(parentSessionId)
+                }
+            }
+            if (shouldPersist && !rt.disposed) {
+                persistPendingSubAgentCallbacksWithRetry(rt)
+            }
+        }
+
+        let retryScheduled = false
+        let settled = false
+        const scheduleRetryForBatch = () => {
+            if (retryScheduled || rt.disposed || rt.deletedSessionIds.has(parentSessionId)) {
+                return
+            }
+            const stillExists = useSessionStore
+                .getState()
+                .sessions.some((session) => session.id === parentSessionId)
+            if (!stillExists) {
+                rt.subAgentCallbackRetryAttempts.delete(parentSessionId)
+                clearBatchFromInFlight(true)
+                return
+            }
+            retryScheduled = true
+            const attempt = (rt.subAgentCallbackRetryAttempts.get(parentSessionId) ?? 0) + 1
+            if (attempt > MAX_SUBAGENT_CALLBACK_RETRIES) {
+                rt.subAgentCallbackRetryAttempts.delete(parentSessionId)
+                clearBatchFromInFlight(true)
+                console.warn(
+                    `[AgentStream] Dropping async sub-agent callback batch for session ${parentSessionId} after ${MAX_SUBAGENT_CALLBACK_RETRIES} transient retries`,
+                )
+                return
+            }
+            rt.subAgentCallbackRetryAttempts.set(parentSessionId, attempt)
+            const current = rt.pendingSubAgentCallbacks.get(parentSessionId) ?? []
+            rt.pendingSubAgentCallbacks.set(parentSessionId, [...batch, ...current])
+            clearBatchFromInFlight(true)
+            const delay =
+                SUBAGENT_CALLBACK_RETRY_DELAYS_MS[
+                    Math.min(attempt - 1, SUBAGENT_CALLBACK_RETRY_DELAYS_MS.length - 1)
+                ]
+            const activeTimer = rt.subAgentCallbackRetryTimers.get(parentSessionId)
+            if (activeTimer !== undefined) {
+                clearTimeout(activeTimer)
+            }
+            const retryTimer = setTimeout(() => {
+                rt.subAgentCallbackRetryTimers.delete(parentSessionId)
+                flushPendingSubAgentCallbacks(rt, parentSessionId)
+            }, delay)
+            rt.subAgentCallbackRetryTimers.set(parentSessionId, retryTimer)
+        }
+
+        try {
+            const hasUserOrigin = batch.some((ev) => ev.triggerOrigin === 'user')
+            const callbackText = formatAsyncSubAgentCallbacks(batch)
+            const acceptedSessionId = await handler({
+                sessionId: parentSessionId,
+                text: callbackText,
+                followUpMode: 'queue',
+                trigger: 'subagent-callback',
+                subagentCallbackDeliveryIds: batchKeys,
+                userEntryVisibility: 'internal',
+                turnVisibility: hasUserOrigin ? 'visible' : 'internal',
+                // Handles BOTH immediate retryable rejection AND delayed rejection after dequeue from sessionQueues.
+                onRunFinish: (succeeded, _err, meta) => {
+                    if (settled) return
+                    if (!succeeded && meta?.retryable && !meta?.aborted) {
+                        scheduleRetryForBatch()
+                        return
+                    }
+                    settled = true
+                    rt.subAgentCallbackRetryAttempts.delete(parentSessionId)
+                    clearBatchFromInFlight(true)
+                },
+            })
+            if (!acceptedSessionId && !retryScheduled && !settled) {
+                settled = true
+                rt.subAgentCallbackRetryAttempts.delete(parentSessionId)
+                clearBatchFromInFlight(true)
+            }
+        } catch (err) {
+            if (!retryScheduled && !settled) {
+                settled = true
+                rt.subAgentCallbackRetryAttempts.delete(parentSessionId)
+                clearBatchFromInFlight(true)
+            }
+            console.error('[AgentStream] Failed to deliver async sub-agent callback:', err)
+        }
+    })
+}
+
 function bindSubAgentHost(service: AgentService): void {
     if (hostBindings.has(service) || !service.subAgents) return
     hostBindings.add(service)
     const host = service.subAgents
     const rt = getRuntime(service)
+    activeCallbackRuntime = rt
     host.hydrate(useSubAgentStore.getState().agents)
     const adapter = createAgentEventAdapter(useMessageStore)
     host.subscribe({
@@ -705,9 +1899,30 @@ function bindSubAgentHost(service: AgentService): void {
         },
         onUserEntry(entry) {
             const existing = useMessageStore.getState().getEntries(entry.sessionId)
-            if (existing.some((item) => item.id === entry.id)) return
+            const matched = existing.find((item) => item.id === entry.id)
+            if (matched) {
+                if (matched.kind === 'user' && matched.pendingStatus !== entry.pendingStatus) {
+                    useMessageStore.getState().replaceEntry(entry)
+                    const bridge = getHostBridge()
+                    if (bridge?.SessionBroadcastStreamEvent) {
+                        void bridge.SessionBroadcastStreamEvent(
+                            entry.sessionId,
+                            'subagent-stream',
+                            {
+                                type: 'user-entry',
+                                sessionId: entry.sessionId,
+                                entry,
+                            },
+                        )
+                    }
+                    if (entry.pendingStatus === 'queue') {
+                        return flushPendingPersistence()
+                    }
+                    schedulePersist(true)
+                }
+                return
+            }
             useMessageStore.getState().appendEntry(entry)
-            schedulePersist(true)
             const bridge = getHostBridge()
             if (bridge?.SessionBroadcastStreamEvent) {
                 void bridge.SessionBroadcastStreamEvent(
@@ -720,6 +1935,60 @@ function bindSubAgentHost(service: AgentService): void {
                     },
                 )
             }
+            if (entry.pendingStatus === 'queue') {
+                return flushPendingPersistence()
+            }
+            schedulePersist(true)
+        },
+        onUserEntryRemoved(sessionId, entryId, options) {
+            if (options?.force) {
+                removePendingFollowUp(sessionId, entryId)
+            } else {
+                removeStoppedFollowUp(sessionId, entryId)
+            }
+        },
+        onAsyncAgentDurableRecord(event) {
+            return recordDurableSubAgentCallback(rt, event)
+        },
+        onAsyncAgentDurableCancel(event) {
+            if (isBrowserEnvironment()) return
+            if (!event.parentSessionId) return
+            const key = subAgentCallbackDeliveryKey(event)
+            rt.cancelledSubAgentCallbackKeys.add(key)
+            while (rt.cancelledSubAgentCallbackKeys.size > 500) {
+                const oldest = rt.cancelledSubAgentCallbackKeys.values().next().value
+                if (oldest === undefined) break
+                rt.cancelledSubAgentCallbackKeys.delete(oldest)
+            }
+            const pendingKeys = rt.pendingDurableWriteKeys.get(event.parentSessionId)
+            pendingKeys?.delete(key)
+            const durable = rt.durablePendingSubAgentCallbacks.get(event.parentSessionId)
+            if (durable && durable.delete(key)) {
+                if (durable.size === 0) {
+                    rt.durablePendingSubAgentCallbacks.delete(event.parentSessionId)
+                }
+                persistPendingSubAgentCallbacksWithRetry(rt)
+            }
+        },
+        onAsyncAgentSettled(event) {
+            if (rt.disposed || isBrowserEnvironment()) return
+            if (!event.parentSessionId || rt.deletedSessionIds.has(event.parentSessionId)) return
+            const key = subAgentCallbackDeliveryKey(event)
+            // If parent session or this subagent was explicitly cancelled while persisting/running SubagentStop, drop callback!
+            if (rt.cancelledSubAgentCallbackKeys.delete(key)) {
+                return
+            }
+            const durable = rt.durablePendingSubAgentCallbacks.get(event.parentSessionId)
+            if (durable) {
+                durable.delete(key)
+                if (durable.size === 0) {
+                    rt.durablePendingSubAgentCallbacks.delete(event.parentSessionId)
+                }
+            }
+            if (enqueueSubAgentCallbackDeduped(rt, event)) {
+                persistPendingSubAgentCallbacksWithRetry(rt)
+                scheduleSubAgentCallbackFlush(rt, event.parentSessionId)
+            }
         },
     })
 }
@@ -728,6 +1997,7 @@ function createRuntime(): ServiceRuntime {
     return {
         runs: new Map(),
         pendingPreflights: new Map(),
+        inFlightResumes: new Set(),
         pendingSteers: new Map(),
         sessionQueues: new Map(),
         pendingDelegateRuns: [],
@@ -743,6 +2013,24 @@ function createRuntime(): ServiceRuntime {
         deletedSessionIds: new Set(),
         pendingSteerCallbacks: new Map(),
         pendingSteerItems: new Map(),
+        pendingSubAgentCallbacks: new Map(),
+        durablePendingSubAgentCallbacks: new Map(),
+        pendingDurableWriteKeys: new Map(),
+        unhydratedSubAgentCallbacks: new Map(),
+        inFlightSubAgentCallbacks: new Map(),
+        subAgentCallbackRetryTimers: new Map(),
+        subAgentCallbackRetryAttempts: new Map(),
+        subAgentCallbackSessionEpoch: new Map(),
+        subAgentCallbackMicrotaskScheduled: new Set(),
+        pendingCallbacksHydrated: false,
+        pendingCallbacksKvLoaded: false,
+        pendingCallbacksKvLoadPromise: null,
+        clearedCallbackSessionIdsBeforeLoad: new Set(),
+        cancelledSubAgentCallbackKeys: new Set(),
+        pendingCallbacksPersistChain: Promise.resolve(),
+        pendingCallbacksMutationVersion: 0,
+        pendingCallbacksPersistedVersion: 0,
+        pendingCallbacksPersistRetryAttempt: 0,
         skills: [],
         prompts: [],
         lastDiagnostics: [],
@@ -756,7 +2044,7 @@ function createRuntime(): ServiceRuntime {
 function registerFlightFinishCallback(
     rt: ServiceRuntime,
     token: number,
-    callback: ((succeeded: boolean) => void) | undefined,
+    callback: ((succeeded: boolean, errorMessage?: string, meta?: SessionRunFinishMeta) => void | Promise<void>) | undefined,
 ): void {
     if (!callback) return
     let list = rt.flightFinishCallbacks.get(token)
@@ -773,18 +2061,147 @@ function flushFlightFinishCallbacks(
     rt: ServiceRuntime,
     token: number,
     succeeded: boolean,
-): void {
+    errorMessage?: string,
+    meta?: SessionRunFinishMeta,
+): Promise<void> | undefined {
     const list = rt.flightFinishCallbacks.get(token)
     if (!list || list.length === 0) {
         rt.flightFinishCallbacks.delete(token)
-        return
+        return undefined
     }
     rt.flightFinishCallbacks.delete(token)
+    const pending: Promise<unknown>[] = []
     for (const cb of list) {
         try {
-            cb(succeeded)
+            const res = cb(succeeded, errorMessage, meta)
+            if (res && typeof (res as Promise<unknown>).then === 'function') {
+                pending.push(res as Promise<unknown>)
+            }
         } catch (err) {
             console.error('[AgentStream] Error in flightFinishCallback:', err)
+        }
+    }
+    if (pending.length === 0) {
+        return undefined
+    }
+    return Promise.allSettled(pending).then(() => undefined)
+}
+
+function combineRunFinishCallbacks(
+    a?: (succeeded: boolean, errorMessage?: string, meta?: SessionRunFinishMeta) => void | Promise<void>,
+    b?: (succeeded: boolean, errorMessage?: string, meta?: SessionRunFinishMeta) => void | Promise<void>,
+): ((succeeded: boolean, errorMessage?: string, meta?: SessionRunFinishMeta) => void | Promise<void>) | undefined {
+    if (!a) return b
+    if (!b) return a
+    return (succeeded, errorMessage, meta) => {
+        let resA: void | Promise<void>
+        let resB: void | Promise<void>
+        try {
+            resA = a(succeeded, errorMessage, meta)
+        } finally {
+            resB = b(succeeded, errorMessage, meta)
+        }
+        const hasAsync =
+            Boolean(resA && typeof (resA as Promise<void>).then === 'function') ||
+            Boolean(resB && typeof (resB as Promise<void>).then === 'function')
+        if (hasAsync) {
+            return Promise.allSettled([
+                Promise.resolve(resA),
+                Promise.resolve(resB),
+            ]).then(() => undefined)
+        }
+        return undefined
+    }
+}
+
+function applySessionRunPolicy(
+    payload: AgentSendPayload,
+    policy?: SessionRunPolicy,
+): AgentSendPayload {
+    if (!policy) return payload
+    return {
+        ...payload,
+        ...(policy.botId !== undefined ? { botId: policy.botId } : {}),
+        ...(policy.claimToken !== undefined ? { claimToken: policy.claimToken } : {}),
+        ...(policy.workingDirectory !== undefined ? { workingDirectory: policy.workingDirectory } : {}),
+        ...(policy.clearProjectContext !== undefined ? { clearProjectContext: policy.clearProjectContext } : {}),
+        ...(policy.modelId !== undefined ? { modelId: policy.modelId } : {}),
+        ...(policy.reasoningEffort !== undefined ? { reasoningEffort: policy.reasoningEffort } : {}),
+        ...(policy.customSystemPrompt !== undefined ? { customSystemPrompt: policy.customSystemPrompt } : {}),
+        ...(policy.appendSystemPrompt !== undefined ? { appendSystemPrompt: policy.appendSystemPrompt } : {}),
+        ...(policy.systemPromptRevision !== undefined ? { systemPromptRevision: policy.systemPromptRevision } : {}),
+        ...(policy.expectedPromptRevision !== undefined ? { expectedPromptRevision: policy.expectedPromptRevision } : {}),
+        ...(policy.ignoreGlobalSystemFiles !== undefined ? { ignoreGlobalSystemFiles: policy.ignoreGlobalSystemFiles } : {}),
+        ...(policy.allowedToolNames !== undefined ? { allowedToolNames: policy.allowedToolNames } : {}),
+        ...(policy.requestApproval !== undefined ? { requestApproval: policy.requestApproval } : {}),
+        ...(policy.retryDelaysMs !== undefined ? { retryDelaysMs: policy.retryDelaysMs } : {}),
+        ...(policy.retryOnAllErrors !== undefined ? { retryOnAllErrors: policy.retryOnAllErrors } : {}),
+        ...(policy.turnVisibility !== undefined ? { turnVisibility: policy.turnVisibility } : {}),
+        ...(policy.subagentExecutionMode !== undefined ? { subagentExecutionMode: policy.subagentExecutionMode } : {}),
+        ...(policy.ensureSubagentsEnabled !== undefined ? { ensureSubagentsEnabled: policy.ensureSubagentsEnabled } : {}),
+        ...(policy.subagentRoles !== undefined ? { subagentRoles: policy.subagentRoles } : {}),
+        onRunFinish: combineRunFinishCallbacks(payload.onRunFinish, policy.onRunFinish),
+    }
+}
+
+function isRemoteSessionRunActive(sessionId: string): boolean {
+    const status = useSessionRunStore.getState().activeRuns[sessionId]?.status
+    return Boolean(status && status !== 'idle')
+}
+
+async function waitAbortableMs(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) {
+        throw createAbortError()
+    }
+    if (ms <= 0) return
+    await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+            signal.removeEventListener('abort', onAbort)
+            resolve()
+        }, ms)
+        const onAbort = () => {
+            clearTimeout(timer)
+            reject(createAbortError())
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+    })
+}
+
+async function prepareWithRetry(
+    service: AgentService,
+    input: Parameters<AgentService['prepare']>[0],
+    signal: AbortSignal,
+): Promise<{ prepared: PreparedAgentRun; attemptsUsed: number }> {
+    const retrySchedule =
+        input.retryOnAllErrors && Array.isArray(input.retryDelaysMs)
+            ? input.retryDelaysMs
+            : []
+    let attempt = 0
+    while (true) {
+        const remainingRetryDelays =
+            input.retryDelaysMs !== undefined
+                ? input.retryDelaysMs.slice(attempt)
+                : undefined
+        try {
+            const prepared = await abortable(
+                service.prepare({
+                    ...input,
+                    ...(remainingRetryDelays !== undefined ? { retryDelaysMs: remainingRetryDelays } : {}),
+                }),
+                signal,
+            )
+            return { prepared, attemptsUsed: attempt }
+        } catch (prepError) {
+            const isPrepAborted =
+                signal.aborted ||
+                isAbortError(prepError) ||
+                (prepError instanceof AgentPreflightError && prepError.code === 'aborted')
+            if (isPrepAborted || attempt >= retrySchedule.length) {
+                throw prepError
+            }
+            const delayMs = retrySchedule[attempt] ?? 0
+            attempt += 1
+            await waitAbortableMs(delayMs, signal)
         }
     }
 }
@@ -953,9 +2370,19 @@ function handleSessionAbort(
     service.cancelSessionWarmers?.(sessionId)
 
     const flight = rt.runs.get(sessionId)
-    if (flight) {
-        abortFlightAndCleanup(rt, service, sessionId, flight)
+    const abortFinishPromise = flight
+        ? abortFlightAndCleanup(rt, service, sessionId, flight)
+        : undefined
+    if (abortFinishPromise) {
+        // Ensure async lease settlement (e.g. bot:settleRun) finishes before the next queued action runs.
+        void queueSessionAction(sessionId, async () => {
+            await abortFinishPromise
+        })
     }
+
+    rt.inFlightResumes.delete(sessionId)
+    clearPendingSubAgentCallbackState(rt, sessionId)
+    service.subAgents?.abortAllForParent(sessionId)
 
     for (const [t, p] of rt.pendingPreflights) {
         if (p.targetSessionId === sessionId) {
@@ -975,7 +2402,7 @@ function handleSessionAbort(
             if (cbs) {
                 for (const cb of cbs) {
                     try {
-                        cb(false)
+                        cb(false, 'Aborted', { aborted: true })
                     } catch {
                         // ignore
                     }
@@ -990,7 +2417,7 @@ function handleSessionAbort(
         for (const item of queue) {
             removeStoppedFollowUp(sessionId, item.entry.id, flight?.runId)
             try {
-                item.payload.onRunFinish?.(false)
+                item.payload.onRunFinish?.(false, 'Aborted', { aborted: true })
             } catch {
                 // ignore
             }
@@ -1023,6 +2450,10 @@ function handleSessionDeleted(
     if (flight) {
         abortFlightAndCleanup(rt, service, sessionId, flight)
     }
+
+    rt.inFlightResumes.delete(sessionId)
+    clearPendingSubAgentCallbackState(rt, sessionId)
+    service.subAgents?.abortAllForParent(sessionId)
 
     for (const [t, p] of rt.pendingPreflights) {
         if (p.targetSessionId === sessionId) {
@@ -1257,6 +2688,38 @@ async function executeDelegateRun(
             isNewSession: req.isNewSession,
             skillReferences: req.skillReferences,
             followUpMode: req.followUpMode,
+            ...(req.subagentExecutionMode !== undefined
+                ? { subagentExecutionMode: req.subagentExecutionMode }
+                : {}),
+            ...(req.ensureSubagentsEnabled !== undefined
+                ? { ensureSubagentsEnabled: req.ensureSubagentsEnabled }
+                : {}),
+            ...(Array.isArray(req.subagentRoles)
+                ? {
+                      subagentRoles: req.subagentRoles.filter(
+                          (item): item is SubagentRole =>
+                              Boolean(
+                                  item &&
+                                      typeof item === 'object' &&
+                                      typeof item.id === 'string' &&
+                                      typeof item.name === 'string' &&
+                                      typeof item.description === 'string' &&
+                                      typeof item.modelId === 'string' &&
+                                      typeof item.reasoningEffort === 'string',
+                              ),
+                      ),
+                  }
+                : {}),
+            ...(req.turnVisibility !== undefined
+                ? { turnVisibility: req.turnVisibility }
+                : {}),
+            ...(req.userEntryVisibility !== undefined
+                ? { userEntryVisibility: req.userEntryVisibility }
+                : {}),
+            ...(req.preserveTitle !== undefined ? { preserveTitle: req.preserveTitle } : {}),
+            ...(req.updateProjectDefaults !== undefined
+                ? { updateProjectDefaults: req.updateProjectDefaults }
+                : {}),
             onRunFinish: markDelegateRunFinished,
         })
         if (!sendResult) {
@@ -1398,6 +2861,9 @@ export function getRuntime(service: AgentService): ServiceRuntime {
     if (!rt) {
         rt = createRuntime()
         runtimes.set(service, rt)
+    }
+    if (!rt.disposed) {
+        activeCallbackRuntime = rt
     }
     return rt
 }
@@ -1561,33 +3027,28 @@ function processNextQueuedMessage(rt: ServiceRuntime, sessionId: string): void {
         rt.sessionQueues.delete(sessionId)
 
         const executionStartTime = Date.now()
-        const entries = useMessageStore.getState().getEntries(sessionId)
-        const queuedUserEntryIds: string[] = []
-
-        queuedItems.forEach((item, idx) => {
-            queuedUserEntryIds.push(item.entry.id)
-            const existing = entries.find((e) => e.id === item.entry.id)
-            if (existing && existing.kind === 'user') {
-                useMessageStore.getState().replaceEntry({
-                    ...existing,
-                    pendingStatus: undefined,
-                    createdAt: executionStartTime + idx,
-                })
-            }
-        })
+        const queuedUserEntryIds: string[] = queuedItems.map((item) => item.entry.id)
 
         const firstItem = queuedItems[0]
         const lastItem = queuedItems[queuedItems.length - 1]
 
         const callbacks = queuedItems
             .map((item) => item.payload.onRunFinish)
-            .filter((cb): cb is (succeeded: boolean) => void => typeof cb === 'function')
+            .filter(
+                (
+                    cb,
+                ): cb is (
+                    succeeded: boolean,
+                    errorMessage?: string,
+                    meta?: SessionRunFinishMeta,
+                ) => void | Promise<void> => typeof cb === 'function',
+            )
 
         const combinedOnRunFinish = callbacks.length > 0
-            ? (succeeded: boolean) => {
+            ? (succeeded: boolean, errorMessage?: string, meta?: SessionRunFinishMeta) => {
                   for (const cb of callbacks) {
                       try {
-                          cb(succeeded)
+                          void cb(succeeded, errorMessage, meta)
                       } catch (err) {
                           console.error('[AgentStream] Error in queued onRunFinish:', err)
                       }
@@ -1595,12 +3056,47 @@ function processNextQueuedMessage(rt: ServiceRuntime, sessionId: string): void {
               }
             : undefined
 
+        const hasAnyVisibility = queuedItems.some(
+            (item) => item.payload.turnVisibility !== undefined,
+        )
+        const hasVisibleTurn = queuedItems.some(
+            (item) => item.payload.turnVisibility !== 'internal',
+        )
+        const hasAnyTrigger = queuedItems.some((item) => item.payload.trigger !== undefined)
+        const hasUserTrigger = queuedItems.some(
+            (item) =>
+                item.payload.trigger !== 'subagent-callback' &&
+                !(item.payload.botId && item.payload.claimToken),
+        )
+        const combinedTurnVisibility = hasAnyVisibility
+            ? (hasVisibleTurn ? ('visible' as const) : ('internal' as const))
+            : lastItem.payload.turnVisibility
+        const combinedTrigger = hasAnyTrigger
+            ? (hasUserTrigger ? ('user' as const) : lastItem.payload.trigger)
+            : lastItem.payload.trigger
+        const combinedDeliveryIds = Array.from(
+            new Set(
+                queuedItems.flatMap(
+                    (item) => item.payload.subagentCallbackDeliveryIds ?? [],
+                ),
+            ),
+        )
+
         try {
             const handler = rt.sendInternalHandler ?? rt.sendHandler
             if (handler) {
                 await handler(
                     {
                         ...lastItem.payload,
+                        ...(combinedTurnVisibility !== undefined
+                            ? { turnVisibility: combinedTurnVisibility }
+                            : {}),
+                        ...(combinedTrigger !== undefined
+                            ? { trigger: combinedTrigger }
+                            : {}),
+                        ...(combinedDeliveryIds.length > 0
+                            ? { subagentCallbackDeliveryIds: combinedDeliveryIds }
+                            : {}),
                         sessionId,
                         userEntryId: firstItem.entry.id,
                         queuedUserEntryIds,
@@ -1732,7 +3228,7 @@ function abortFlightAndCleanup(
     service: AgentService,
     sessionId: string,
     flight: SessionRunFlight,
-): void {
+): Promise<void> | undefined {
     const runId = flight.runId
     flight.abortController.abort()
     if (runId) {
@@ -1788,7 +3284,9 @@ function abortFlightAndCleanup(
         '',
     )
     rt.runs.delete(sessionId)
+    const finishPromise = flushFlightFinishCallbacks(rt, flight.flightToken, false, 'Aborted', { aborted: true })
     emit(rt)
+    return finishPromise
 }
 
 /** Test helper — reset a service runtime (or no-op when service is null). */
@@ -1814,6 +3312,7 @@ export function __resetAgentStreamForTests(service?: AgentService | null): void 
             }
         }
         rt.pendingPreflights.clear()
+        rt.inFlightResumes.clear()
         for (const flight of rt.runs.values()) {
             try {
                 flight.abortController.abort()
@@ -1826,7 +3325,9 @@ export function __resetAgentStreamForTests(service?: AgentService | null): void 
         rt.disposed = false
         rt.hostedRunIds.clear()
         rt.pendingTakeoverAborts.clear()
+        clearPendingSubAgentCallbackState(rt)
         rt.sendHandler = undefined
+        rt.sendInternalHandler = undefined
         rt.compactHandler = undefined
         rt.resumeHandler = undefined
         rt.skills = []
@@ -1857,6 +3358,17 @@ export async function disposeAgentRuntime(service: AgentService): Promise<void> 
             }
         }
         rt.pendingPreflights.clear()
+        rt.inFlightResumes.clear()
+        for (const timer of rt.subAgentCallbackRetryTimers.values()) {
+            clearTimeout(timer)
+        }
+        rt.subAgentCallbackRetryTimers.clear()
+        if (rt.pendingCallbacksHydrateRetryTimer !== undefined) {
+            clearTimeout(rt.pendingCallbacksHydrateRetryTimer)
+            rt.pendingCallbacksHydrateRetryTimer = undefined
+        }
+        rt.pendingCallbacksSessionUnsub?.()
+        rt.pendingCallbacksSessionUnsub = undefined
         for (const [sessionId, flight] of rt.runs) {
             const runId = flight.runId
             try {
@@ -1892,6 +3404,17 @@ export async function disposeAgentRuntime(service: AgentService): Promise<void> 
         // Keep the set so unsubscribe still works; do not delete WeakMap entry
         // (tombstone prevents a fresh non-disposed runtime for this service).
     }
+    if (activeCallbackRuntime === rt) {
+        activeCallbackRuntime = null
+    }
+    clearPendingCallbacksPersistRetry(rt)
+    await rt.pendingCallbacksPersistChain.catch(() => {})
+    if (rt.pendingCallbacksPersistedVersion < rt.pendingCallbacksMutationVersion) {
+        // Perform one final flush so any unconfirmed revoke/cleanup mutation is durably
+        // persisted to KVStore before clearing in-memory state.
+        await persistPendingSubAgentCallbacks(rt).catch(() => {})
+    }
+    clearPendingSubAgentCallbackState(rt)
     await Promise.resolve(service.dispose())
 }
 
@@ -1982,6 +3505,12 @@ function buildUserEntry(
     images: readonly ComposerImage[],
     reasoningEffort?: string,
     skillReferences?: { start: number; name: string }[],
+    visibility?: EntryVisibility,
+    metadata?: {
+        turnVisibility?: EntryVisibility
+        runTrigger?: UserEntry['runTrigger']
+        subagentCallbackDeliveryIds?: string[]
+    },
 ): UserEntry {
     const content: ContentBlock[] = []
     const trimmed = text.trim()
@@ -2000,6 +3529,12 @@ function buildUserEntry(
         sessionId,
         createdAt: Date.now(),
         kind: 'user',
+        ...(visibility ? { visibility } : {}),
+        ...(metadata?.turnVisibility ? { turnVisibility: metadata.turnVisibility } : {}),
+        ...(metadata?.runTrigger ? { runTrigger: metadata.runTrigger } : {}),
+        ...(metadata?.subagentCallbackDeliveryIds && metadata.subagentCallbackDeliveryIds.length > 0
+            ? { subagentCallbackDeliveryIds: metadata.subagentCallbackDeliveryIds }
+            : {}),
         content,
         ...(skillReferences ? { skillReferences } : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
@@ -2167,6 +3702,22 @@ interface PrepareExecutionRunParams {
     branch?: string | null
     environmentId?: string | null
     scheduleId?: string | null
+    workingDirectory?: string | null
+    allowedToolNames?: readonly string[]
+    customSystemPrompt?: string
+    appendSystemPrompt?: string
+    ignoreGlobalSystemFiles?: boolean
+    requestApproval?: boolean
+    retryDelaysMs?: readonly number[]
+    retryOnAllErrors?: boolean
+    claimToken?: string
+    systemPromptRevision?: string
+    expectedPromptRevision?: number
+    preserveTitle?: boolean
+    updateProjectDefaults?: boolean
+    subagentExecutionMode?: 'sync' | 'async'
+    ensureSubagentsEnabled?: boolean
+    subagentRoles?: readonly SubagentRole[]
     signal: AbortSignal
     allowSetup?: boolean
     resumeSubAgentsOnly?: boolean
@@ -2187,8 +3738,9 @@ async function prepareExecutionRun(
     const isWorktree = effectiveWorkLocation === 'worktree'
 
     if (!isWorktree) {
-        const prepared = await abortable(
-            params.service.prepare({
+        const { prepared } = await prepareWithRetry(
+            params.service,
+            {
                 baseUrl: params.settings.cliProxyApi.baseUrl,
                 apiKey: params.settings.cliProxyApi.apiKey,
                 modelId: params.settings.modelId,
@@ -2216,11 +3768,25 @@ async function prepareExecutionRun(
                 gitSettings: params.settings.git,
                 modelSettings: params.settings.modelSettings,
                 systemPromptEnhancement: params.settings.systemPromptEnhancement,
+                ...(params.workingDirectory !== undefined ? { workingDirectory: params.workingDirectory } : {}),
+                ...(params.allowedToolNames !== undefined ? { allowedToolNames: params.allowedToolNames } : {}),
+                ...(params.customSystemPrompt !== undefined ? { customSystemPrompt: params.customSystemPrompt } : {}),
+                ...(params.appendSystemPrompt !== undefined ? { appendSystemPrompt: params.appendSystemPrompt } : {}),
+                ...(params.ignoreGlobalSystemFiles ? { ignoreGlobalSystemFiles: true } : {}),
+                ...(params.requestApproval !== undefined ? { requestApproval: params.requestApproval } : {}),
+                ...(params.retryDelaysMs !== undefined ? { retryDelaysMs: params.retryDelaysMs } : {}),
+                ...(params.retryOnAllErrors !== undefined ? { retryOnAllErrors: params.retryOnAllErrors } : {}),
+                ...(params.claimToken ? { claimToken: params.claimToken } : {}),
+                ...(params.systemPromptRevision ? { systemPromptRevision: params.systemPromptRevision } : {}),
+                ...(typeof params.expectedPromptRevision === 'number' ? { expectedPromptRevision: params.expectedPromptRevision } : {}),
+                ...(params.preserveTitle ? { preserveTitle: true } : {}),
+                ...(params.subagentExecutionMode ? { subagentExecutionMode: params.subagentExecutionMode } : {}),
+                ...(params.ensureSubagentsEnabled ? { ensureSubagentsEnabled: true } : {}),
+                ...(params.subagentRoles !== undefined ? { subagentRoles: params.subagentRoles } : {}),
                 getEntries: async (sid: string) => {
-                    await ensureSessionLoaded(sid)
-                    return useMessageStore.getState().getEntries(sid)
+                    return ensureSessionLoadedStrict(sid)
                 },
-            }),
+            },
             params.signal,
         )
         return { ok: true, prepared }
@@ -2251,6 +3817,7 @@ async function prepareExecutionRun(
                     sourceTreePath: sourcePath,
                     branch: params.branch,
                     environmentId: params.environmentId ?? undefined,
+                    ...(params.updateProjectDefaults !== undefined ? { updateProjectDefaults: params.updateProjectDefaults } : {}),
                 }),
                 params.signal,
             )
@@ -2286,9 +3853,12 @@ async function prepareExecutionRun(
     }
 
     if (recovered.sourceTreePathRecovered) {
-        useWorktreeSetupStore.getState().setSetupState(params.sessionId, {
-            sourceTreePath: recovered.policy.sourceTreePath,
-        })
+        const shouldUpdateProject = params.updateProjectDefaults !== false
+        useWorktreeSetupStore.getState().setSetupState(
+            params.sessionId,
+            { sourceTreePath: recovered.policy.sourceTreePath },
+            { updateProject: shouldUpdateProject },
+        )
         if (liveSession && !liveSession.worktreeSetup?.sourceTreePath) {
             useSessionStore.getState().setSessionWorktreeSetup?.(
                 params.sessionId,
@@ -2305,6 +3875,7 @@ async function prepareExecutionRun(
                     }),
                     sourceTreePath: recovered.policy.sourceTreePath,
                 },
+                { updateProject: shouldUpdateProject },
             )
         }
     }
@@ -2322,8 +3893,9 @@ async function prepareExecutionRun(
         )
     }
 
-    const prepared = await abortable(
-        params.service.prepare({
+    const { prepared } = await prepareWithRetry(
+        params.service,
+        {
             baseUrl: params.settings.cliProxyApi.baseUrl,
             apiKey: params.settings.cliProxyApi.apiKey,
             modelId: params.settings.modelId,
@@ -2352,11 +3924,25 @@ async function prepareExecutionRun(
             gitSettings: params.settings.git,
             modelSettings: params.settings.modelSettings,
             systemPromptEnhancement: params.settings.systemPromptEnhancement,
+            ...(params.workingDirectory !== undefined ? { workingDirectory: params.workingDirectory } : {}),
+            ...(params.allowedToolNames !== undefined ? { allowedToolNames: params.allowedToolNames } : {}),
+            ...(params.customSystemPrompt !== undefined ? { customSystemPrompt: params.customSystemPrompt } : {}),
+            ...(params.appendSystemPrompt !== undefined ? { appendSystemPrompt: params.appendSystemPrompt } : {}),
+            ...(params.ignoreGlobalSystemFiles ? { ignoreGlobalSystemFiles: true } : {}),
+            ...(params.requestApproval !== undefined ? { requestApproval: params.requestApproval } : {}),
+            ...(params.retryDelaysMs !== undefined ? { retryDelaysMs: params.retryDelaysMs } : {}),
+            ...(params.retryOnAllErrors !== undefined ? { retryOnAllErrors: params.retryOnAllErrors } : {}),
+            ...(params.claimToken ? { claimToken: params.claimToken } : {}),
+            ...(params.systemPromptRevision ? { systemPromptRevision: params.systemPromptRevision } : {}),
+            ...(typeof params.expectedPromptRevision === 'number' ? { expectedPromptRevision: params.expectedPromptRevision } : {}),
+            ...(params.preserveTitle ? { preserveTitle: true } : {}),
+            ...(params.subagentExecutionMode ? { subagentExecutionMode: params.subagentExecutionMode } : {}),
+            ...(params.ensureSubagentsEnabled ? { ensureSubagentsEnabled: true } : {}),
+            ...(params.subagentRoles !== undefined ? { subagentRoles: params.subagentRoles } : {}),
             getEntries: async (sid: string) => {
-                await ensureSessionLoaded(sid)
-                return useMessageStore.getState().getEntries(sid)
+                return ensureSessionLoadedStrict(sid)
             },
-        }),
+        },
         params.signal,
     )
 
@@ -2384,7 +3970,15 @@ export interface UseAgentStreamResult {
     approveTool: (toolId: string, sessionId?: string) => void
     rejectTool: (toolId: string, sessionId?: string) => void
     compact: (focus: string, sessionId?: string) => Promise<void>
-    resumeSession: (sessionId?: string) => Promise<string | null>
+    resumeSession: (
+        sessionId?: string,
+        onRunFinishOrOptions?:
+            | ((succeeded: boolean) => void)
+            | {
+                  onRunFinish?: (succeeded: boolean) => void
+                  allowedSubAgentIds?: readonly string[]
+              },
+    ) => Promise<string | null>
     retrySession: (sessionId?: string, messageId?: string) => Promise<string | null>
     isReady?: boolean
 }
@@ -2444,21 +4038,25 @@ export function useAgentStream(
                 const rt = getRuntime(service)
                 if (target) {
                     const hadLocalFlight = rt.runs.has(target)
+                    const hadLocalResume = rt.inFlightResumes.has(target)
                     const hadLocalPreflight = Array.from(rt.pendingPreflights.values()).some(
                         (p) => p.targetSessionId === target,
                     )
                     const hadLocalSteer = (rt.pendingSteers.get(target)?.length ?? 0) > 0
                     const hadLocalQueue = (rt.sessionQueues.get(target)?.length ?? 0) > 0
                     const hadSessionActionQueue = sessionActionQueues.has(target)
+                    const hadLiveSubAgents = Boolean(service.subAgents?.hasLiveForParent?.(target))
 
                     handleSessionAbort(rt, service, target)
 
                     if (
                         hadLocalFlight ||
+                        hadLocalResume ||
                         hadLocalPreflight ||
                         hadLocalSteer ||
                         hadLocalQueue ||
-                        hadSessionActionQueue
+                        hadSessionActionQueue ||
+                        hadLiveSubAgents
                     ) {
                         return
                     }
@@ -2470,6 +4068,10 @@ export function useAgentStream(
                             abortFlightAndCleanup(rt, service, sId, flight)
                             handledLocally = true
                         }
+                    }
+                    if (rt.inFlightResumes.size > 0) {
+                        rt.inFlightResumes.clear()
+                        handledLocally = true
                     }
                     if (rt.pendingPreflights.size > 0) {
                         for (const p of rt.pendingPreflights.values()) {
@@ -2617,6 +4219,7 @@ export function useAgentStream(
                         updatedAt: Date.now(),
                     })
                     try {
+                        await flushPendingSettingsSaves()
                         await bridge.SessionDelegateRun({
                             requestId: `compact-${createId()}`,
                             sessionId,
@@ -2663,20 +4266,119 @@ export function useAgentStream(
             // Activate adapter before compact so agent-start is received.
             const adapter = createAgentEventAdapter(useMessageStore)
             let terminalEventBroadcasted = false
+            let compactPolicy: SessionRunPolicy | undefined
+            let compactPolicySettled = false
+            const settleCompactPolicy = (
+                succeeded: boolean,
+                errorMessage?: string,
+                meta?: SessionRunFinishMeta,
+            ) => {
+                if (compactPolicySettled) return
+                compactPolicySettled = true
+                void Promise.resolve(
+                    compactPolicy?.onRunFinish?.(succeeded, errorMessage, meta),
+                ).catch(() => {})
+            }
 
             try {
+                if (HookProvider.hasBeforeSessionRunHooks()) {
+                    const policyOutcome = await HookProvider.executeBeforeSessionRun({
+                        sessionId,
+                        payload: {
+                            session: session
+                                ? {
+                                      id: session.id,
+                                      botId: session.botId ?? null,
+                                      scheduleId: session.scheduleId ?? null,
+                                      title: session.title,
+                                      modelId: session.modelId,
+                                      reasoningEffort: session.reasoningEffort,
+                                  }
+                                : { id: sessionId },
+                            trigger: 'compact',
+                            readOnlyPolicy: true,
+                            botId: session?.botId ?? null,
+                        },
+                        signal: ac.signal,
+                    })
+                    compactPolicy = policyOutcome.sessionRunPolicy
+                    if (!policyOutcome.continue) {
+                        const blockedMsg = policyOutcome.message || 'Session compaction was blocked by policy'
+                        settleCompactPolicy(false, blockedMsg, { aborted: true })
+                        throw new Error(blockedMsg)
+                    }
+                }
+
+                const isolateCompactProjectContext =
+                    compactPolicy?.clearProjectContext === true ||
+                    Boolean(compactPolicy?.botId) ||
+                    Boolean(session?.botId)
+                const effectiveSessionForCompact =
+                    session && (compactPolicy?.modelId || compactPolicy?.reasoningEffort !== undefined)
+                        ? {
+                              ...session,
+                              ...(compactPolicy.modelId ? { modelId: compactPolicy.modelId } : {}),
+                              ...(compactPolicy.reasoningEffort !== undefined
+                                  ? { reasoningEffort: compactPolicy.reasoningEffort }
+                                  : {}),
+                          }
+                        : session
+                const effectiveCompactSettings = effectiveSessionForCompact
+                    ? resolveSettingsForSession(effectiveSessionForCompact)
+                    : {
+                          ...settings,
+                          ...(compactPolicy?.modelId ? { modelId: compactPolicy.modelId } : {}),
+                          ...(compactPolicy?.reasoningEffort !== undefined
+                              ? { reasoningLevel: compactPolicy.reasoningEffort }
+                              : {}),
+                      }
+                const effectiveCompactProjectPaths = isolateCompactProjectContext ? [] : projectPaths
+
                 const prepResult = await prepareExecutionRun({
                     service,
                     sessionId,
-                    session,
-                    settings,
+                    session: effectiveSessionForCompact,
+                    settings: effectiveCompactSettings,
                     catalog,
-                    workLocation: session?.workLocation,
-                    projectPaths,
-                    branch: session?.branch,
+                    workLocation: isolateCompactProjectContext ? 'local' : session?.workLocation,
+                    projectPaths: effectiveCompactProjectPaths,
+                    branch: isolateCompactProjectContext ? null : session?.branch,
                     isNewSession: false,
-                    environmentId: session?.environmentId,
+                    environmentId: isolateCompactProjectContext ? null : session?.environmentId,
                     scheduleId: session?.scheduleId ?? null,
+                    ...(compactPolicy?.workingDirectory !== undefined
+                        ? { workingDirectory: compactPolicy.workingDirectory }
+                        : {}),
+                    ...(compactPolicy?.allowedToolNames !== undefined
+                        ? { allowedToolNames: compactPolicy.allowedToolNames }
+                        : {}),
+                    ...(compactPolicy?.customSystemPrompt !== undefined
+                        ? { customSystemPrompt: compactPolicy.customSystemPrompt }
+                        : {}),
+                    ...(compactPolicy?.appendSystemPrompt !== undefined
+                        ? { appendSystemPrompt: compactPolicy.appendSystemPrompt }
+                        : {}),
+                    ...(compactPolicy?.systemPromptRevision !== undefined
+                        ? { systemPromptRevision: compactPolicy.systemPromptRevision }
+                        : {}),
+                    ...(compactPolicy?.expectedPromptRevision !== undefined
+                        ? { expectedPromptRevision: compactPolicy.expectedPromptRevision }
+                        : {}),
+                    ...(compactPolicy?.ignoreGlobalSystemFiles
+                        ? { ignoreGlobalSystemFiles: true }
+                        : {}),
+                    ...(compactPolicy?.requestApproval !== undefined
+                        ? { requestApproval: compactPolicy.requestApproval }
+                        : {}),
+                    ...(compactPolicy?.subagentExecutionMode
+                        ? { subagentExecutionMode: compactPolicy.subagentExecutionMode }
+                        : {}),
+                    ...(compactPolicy?.ensureSubagentsEnabled
+                        ? { ensureSubagentsEnabled: true }
+                        : {}),
+                    ...(compactPolicy?.subagentRoles !== undefined
+                        ? { subagentRoles: compactPolicy.subagentRoles }
+                        : {}),
                     signal: ac.signal,
                     allowSetup: false,
                 })
@@ -2816,6 +4518,7 @@ export function useAgentStream(
                     }
                     throw new Error(result.message)
                 }
+                settleCompactPolicy(true)
             } catch (error) {
                 flushFlightFinishCallbacks(rt, token, false)
                 const isDeleted = rt.deletedSessionIds.has(sessionId)
@@ -2823,6 +4526,11 @@ export function useAgentStream(
                     ac.signal.aborted ||
                     isAbortError(error) ||
                     (error instanceof AgentPreflightError && error.code === 'aborted')
+                settleCompactPolicy(
+                    false,
+                    error instanceof Error ? error.message : String(error ?? 'Compact failed'),
+                    { aborted },
+                )
                 if (!isDeleted && !aborted) {
                     if (!terminalEventBroadcasted) {
                         const preflightCode =
@@ -2949,12 +4657,13 @@ export function useAgentStream(
                 }
             }
 
+            const isBotSession = Boolean(payload.botId) || Boolean(targetSession?.botId)
             if (targetSessionId && rt.runs.has(targetSessionId) && !payload.editMessageId && !payload.isQueuedExecution) {
                 const activeFlight = rt.runs.get(targetSessionId)!
                 const isCompacting = activeFlight.runStatus === 'compacting'
                 const effectiveFollowUpMode: 'steer' | 'queue' =
-                    isCompacting
-                        ? 'queue' // Compaction cannot accept steer messages mid-stream; force queue
+                    isCompacting || isBotSession
+                        ? 'queue' // Compaction and Bot sessions always queue follow-up messages
                         : (payload.followUpMode ??
                             (settings.editor?.followUpMode === 'queue' ? 'queue' : 'steer'))
 
@@ -2976,7 +4685,7 @@ export function useAgentStream(
                     pendingStatus: effectiveFollowUpMode,
                     ...(payload.reasoningEffort !== undefined ? { reasoningEffort: effectiveEffort } : {}),
                 } : {
-                    ...buildUserEntry(targetSessionId, trimmed, images, effectiveEffort, payload.skillReferences),
+                    ...buildUserEntry(targetSessionId, trimmed, images, effectiveEffort, payload.skillReferences, payload.userEntryVisibility ?? payload.turnVisibility, { turnVisibility: payload.turnVisibility, runTrigger: payload.trigger, subagentCallbackDeliveryIds: payload.subagentCallbackDeliveryIds }),
                     ...(payload.userEntryId ? { id: payload.userEntryId } : {}),
                     pendingStatus: effectiveFollowUpMode,
                 }
@@ -3048,53 +4757,21 @@ export function useAgentStream(
                         rt.sessionQueues.set(targetSessionId, queue)
                     }
                     queue.push({
-                        entry: buildUserEntry(targetSessionId, payload.text, payload.images ?? [], undefined, payload.skillReferences),
+                        entry: buildUserEntry(targetSessionId, payload.text, payload.images ?? [], undefined, payload.skillReferences, payload.userEntryVisibility ?? payload.turnVisibility, { turnVisibility: payload.turnVisibility, runTrigger: payload.trigger, subagentCallbackDeliveryIds: payload.subagentCallbackDeliveryIds }),
                         payload,
                         options: opts,
                     })
                     return targetSessionId
                 }
+                if (isBotSession) {
+                    // Running background Bot turns must not be aborted from dialog actions.
+                    return null
+                }
                 // Local flight interrupt for this specific session
                 const existing = rt.runs.get(targetSessionId)!
                 abortFlightAndCleanup(rt, service, targetSessionId, existing)
             }
-            const catalog = useModelCatalogStore.getState().models.slice()
-            const capturedProjectId =
-                payload.projectId !== undefined
-                    ? payload.projectId
-                    : (resolveProjectIdForSession(capturedSessionId) ??
-                       useUiStore.getState().pendingSessionContext.projectId)
-            const capturedBranch =
-                payload.branch !== undefined
-                    ? payload.branch
-                    : capturedSessionId
-                      ? (sessionState.sessions.find(
-                            (s) => s.id === capturedSessionId,
-                        )?.branch ?? null)
-                      : useUiStore.getState().pendingSessionContext.branch
-            const capturedWorkLocation =
-                payload.workLocation !== undefined
-                    ? payload.workLocation
-                    : (capturedSessionId
-                        ? (sessionState.sessions.find(
-                              (s) => s.id === capturedSessionId,
-                          )?.workLocation ?? 'local')
-                        : (useUiStore.getState().pendingSessionContext.workLocation ?? 'local'))
-            const capturedEnvironmentId =
-                payload.environmentId !== undefined
-                    ? payload.environmentId
-                    : (capturedSessionId
-                        ? (sessionState.sessions.find(
-                              (s) => s.id === capturedSessionId,
-                          )?.environmentId ?? null)
-                        : (useUiStore.getState().pendingSessionContext.environmentId ?? null))
-            const capturedProjectPaths =
-                resolveProjectPathsById(capturedProjectId)
-
             const token = ++rt.flightToken
-            if (payload.onRunFinish) {
-                registerFlightFinishCallback(rt, token, payload.onRunFinish)
-            }
             const ac = new AbortController()
             for (const [t, p] of rt.pendingPreflights) {
                 if (
@@ -3112,6 +4789,171 @@ export function useAgentStream(
                 targetSessionId: capturedSessionId,
             })
             emit(rt)
+
+            if (HookProvider.hasBeforeSessionRunHooks()) {
+                let policyOutcome: Awaited<ReturnType<typeof HookProvider.executeBeforeSessionRun>>
+                try {
+                    policyOutcome = await HookProvider.executeBeforeSessionRun({
+                        sessionId: capturedSessionId ?? '',
+                        payload: {
+                            session: targetSession
+                                ? {
+                                      id: targetSession.id,
+                                      botId: targetSession.botId ?? null,
+                                      scheduleId: targetSession.scheduleId ?? null,
+                                      title: targetSession.title,
+                                      modelId: targetSession.modelId,
+                                      reasoningEffort: targetSession.reasoningEffort,
+                                  }
+                                : null,
+                            trigger: (() => {
+                                const raw: string = String(
+                                    payload.trigger ??
+                                        (payload.botId && payload.claimToken ? 'bot' : 'user'),
+                                )
+                                // Only allow execution triggers on chat send; read-only triggers
+                                // ('compact', 'resume-subagents') are strictly host-controlled.
+                                return raw === 'user' ||
+                                    raw === 'bot' ||
+                                    raw === 'timer' ||
+                                    raw === 'subagent-callback' ||
+                                    raw === 'resume'
+                                    ? raw
+                                    : 'user'
+                            })(),
+                            readOnlyPolicy: false,
+                            botId: payload.botId ?? targetSession?.botId ?? null,
+                            claimToken: payload.claimToken,
+                            ...(payload.turnVisibility !== undefined
+                                ? { turnVisibility: payload.turnVisibility }
+                                : {}),
+                        },
+                        signal: ac.signal,
+                    })
+                } catch (policyError) {
+                    rt.pendingPreflights.delete(token)
+                    emit(rt)
+                    const msg =
+                        policyError instanceof Error
+                            ? policyError.message
+                            : String(policyError ?? 'BeforeSessionRun hook failed')
+                    payload.onRunFinish?.(false, msg, { aborted: ac.signal.aborted })
+                    throw policyError
+                }
+                if (!policyOutcome.continue || ac.signal.aborted || !rt.pendingPreflights.has(token) || rt.disposed) {
+                    const wasPendingRemoved = !rt.pendingPreflights.has(token)
+                    rt.pendingPreflights.delete(token)
+                    emit(rt)
+                    const aborted = ac.signal.aborted || wasPendingRemoved || rt.disposed
+                    const blockedMsg = policyOutcome.message ?? (aborted ? 'Aborted before session run' : 'Session run blocked by policy')
+                    if (policyOutcome.continue) {
+                        // Hook returned an acquired lease right as abort/dispose arrived during resumption; release it immediately.
+                        try {
+                            policyOutcome.sessionRunPolicy?.onRunFinish?.(false, blockedMsg, { aborted: true })
+                        } catch {
+                            // Isolate plugin rollback failure so outer completion callback still receives abort status
+                        }
+                    }
+                    if (!aborted && payload.turnVisibility !== 'internal') {
+                        useUiStore.getState().pushToast(blockedMsg)
+                    }
+                    // If a queued execution was blocked before starting (e.g. retryable busy-bot denial),
+                    // remove its unexecuted pending user entries so retry does not accumulate duplicate entries.
+                    if (payload.isQueuedExecution && capturedSessionId) {
+                        const blockedIds =
+                            payload.queuedUserEntryIds && payload.queuedUserEntryIds.length > 0
+                                ? payload.queuedUserEntryIds
+                                : payload.userEntryId
+                                  ? [payload.userEntryId]
+                                  : []
+                        const currentEntries = useMessageStore.getState().getEntries(capturedSessionId)
+                        for (const blockedId of blockedIds) {
+                            const entry = currentEntries.find(
+                                (e) => e.id === blockedId && e.kind === 'user' && e.pendingStatus === 'queue',
+                            )
+                            if (entry) {
+                                removeStoppedFollowUp(capturedSessionId, blockedId)
+                            }
+                        }
+                    }
+                    payload.onRunFinish?.(false, blockedMsg, {
+                        aborted,
+                        ...(!aborted && policyOutcome.retryable ? { retryable: true } : {}),
+                    })
+                    return null
+                }
+                payload = applySessionRunPolicy(payload, policyOutcome.sessionRunPolicy)
+                if (policyOutcome.sessionRunPolicy?.botId && capturedSessionId) {
+                    const existingLocal = useSessionStore
+                        .getState()
+                        .sessions.find((s) => s.id === capturedSessionId)
+                    if (existingLocal && existingLocal.botId !== policyOutcome.sessionRunPolicy.botId) {
+                        useSessionStore.getState().upsertRemoteSession({
+                            ...existingLocal,
+                            botId: policyOutcome.sessionRunPolicy.botId,
+                            projectId: undefined,
+                            branch: undefined,
+                            workLocation: 'local',
+                            worktreePath: undefined,
+                            environmentId: null,
+                        })
+                    }
+                }
+                const effectiveSettings = {
+                    ...resolveSettingsForPayload(targetSession, payload),
+                    ...(!capturedSessionId && payload.speed === undefined && pendingSessionContext.speed
+                        ? { speed: pendingSessionContext.speed }
+                        : {}),
+                }
+                Object.assign(settings, effectiveSettings)
+            }
+
+            if (payload.onRunFinish) {
+                registerFlightFinishCallback(rt, token, payload.onRunFinish)
+            }
+
+            const isolateProjectContext =
+                payload.clearProjectContext === true ||
+                Boolean(payload.botId) ||
+                Boolean(targetSession?.botId)
+            const catalog = useModelCatalogStore.getState().models.slice()
+            const capturedProjectId = isolateProjectContext
+                ? null
+                : payload.projectId !== undefined
+                    ? payload.projectId
+                    : capturedSessionId
+                      ? resolveProjectIdForSession(capturedSessionId)
+                      : useUiStore.getState().pendingSessionContext.projectId
+            const capturedBranch = isolateProjectContext
+                ? null
+                : payload.branch !== undefined
+                    ? payload.branch
+                    : capturedSessionId
+                      ? (sessionState.sessions.find(
+                            (s) => s.id === capturedSessionId,
+                        )?.branch ?? null)
+                      : useUiStore.getState().pendingSessionContext.branch
+            const capturedWorkLocation = isolateProjectContext
+                ? 'local'
+                : payload.workLocation !== undefined
+                    ? payload.workLocation
+                    : (capturedSessionId
+                        ? (sessionState.sessions.find(
+                              (s) => s.id === capturedSessionId,
+                          )?.workLocation ?? 'local')
+                        : (useUiStore.getState().pendingSessionContext.workLocation ?? 'local'))
+            const capturedEnvironmentId = isolateProjectContext
+                ? null
+                : payload.environmentId !== undefined
+                    ? payload.environmentId
+                    : (capturedSessionId
+                        ? (sessionState.sessions.find(
+                              (s) => s.id === capturedSessionId,
+                          )?.environmentId ?? null)
+                        : (useUiStore.getState().pendingSessionContext.environmentId ?? null))
+            const capturedProjectPaths = isolateProjectContext
+                ? []
+                : resolveProjectPathsById(capturedProjectId)
 
             let boundSessionId: string | null = null
             let boundRunId: string | null = null
@@ -3137,8 +4979,9 @@ export function useAgentStream(
                 // Preflight first — no session/user side effects on failure.
                 // Pass signal into prepare (service aborts each await) and keep
                 // outer abortable race as a double-guard for never-resolving loads.
-                let prepared: PreparedAgentRun = await abortable(
-                    service.prepare({
+                const initialPrepare = await prepareWithRetry(
+                    service,
+                    {
                         baseUrl: settings.cliProxyApi.baseUrl,
                         apiKey: settings.cliProxyApi.apiKey,
                         modelId: settings.modelId,
@@ -3165,13 +5008,33 @@ export function useAgentStream(
                         gitSettings: settings.git,
                         modelSettings: settings.modelSettings,
                         systemPromptEnhancement: settings.systemPromptEnhancement,
+                        ...(payload.workingDirectory !== undefined ? { workingDirectory: payload.workingDirectory } : {}),
+                        ...(payload.allowedToolNames !== undefined ? { allowedToolNames: payload.allowedToolNames } : {}),
+                        ...(payload.customSystemPrompt !== undefined ? { customSystemPrompt: payload.customSystemPrompt } : {}),
+                        ...(payload.appendSystemPrompt !== undefined ? { appendSystemPrompt: payload.appendSystemPrompt } : {}),
+                        ...(payload.systemPromptRevision !== undefined ? { systemPromptRevision: payload.systemPromptRevision } : {}),
+                        ...(typeof payload.expectedPromptRevision === 'number' ? { expectedPromptRevision: payload.expectedPromptRevision } : {}),
+                        ...(payload.ignoreGlobalSystemFiles ? { ignoreGlobalSystemFiles: true } : {}),
+                        ...(payload.requestApproval !== undefined ? { requestApproval: payload.requestApproval } : {}),
+                        ...(payload.retryDelaysMs !== undefined ? { retryDelaysMs: payload.retryDelaysMs } : {}),
+                        ...(payload.retryOnAllErrors !== undefined ? { retryOnAllErrors: payload.retryOnAllErrors } : {}),
+                        ...(payload.claimToken ? { claimToken: payload.claimToken } : {}),
+                        ...(payload.preserveTitle ? { preserveTitle: true } : {}),
+                        ...(payload.subagentExecutionMode ? { subagentExecutionMode: payload.subagentExecutionMode } : {}),
+                        ...(payload.ensureSubagentsEnabled ? { ensureSubagentsEnabled: true } : {}),
+                        ...(payload.subagentRoles !== undefined ? { subagentRoles: payload.subagentRoles } : {}),
                         getEntries: async (sid: string) => {
-                            await ensureSessionLoaded(sid)
-                            return useMessageStore.getState().getEntries(sid)
+                            return ensureSessionLoadedStrict(sid)
                         },
-                    }),
+                    },
                     ac.signal,
                 )
+
+                let prepared: PreparedAgentRun = initialPrepare.prepared
+                const remainingRetryDelaysAfterInitial =
+                    payload.retryDelaysMs !== undefined
+                        ? payload.retryDelaysMs.slice(initialPrepare.attemptsUsed)
+                        : undefined
 
                 // Abort after prepare must throw (not bare return) so draft is kept.
                 // disposed/flight token guards block late session submit after runtime dispose.
@@ -3221,7 +5084,7 @@ export function useAgentStream(
                             'agent.preflight.message_gone',
                         )
                     }
-                    if (existing.length === 0) {
+                    if (existing.length === 0 && !isolateProjectContext && !payload.preserveTitle) {
                         useSessionStore
                             .getState()
                             .renameSession(sessionId, title)
@@ -3245,6 +5108,7 @@ export function useAgentStream(
                                 capturedWorkLocation,
                                 still.worktreePath,
                                 capturedEnvironmentId,
+                                { updateProject: payload.updateProjectDefaults !== false },
                             )
                     }
                 } else {
@@ -3258,6 +5122,7 @@ export function useAgentStream(
                     sessionId = useSessionStore.getState().createSession({
                         title,
                         projectId: capturedProjectId ?? undefined,
+                        botId: payload.botId ?? undefined,
                         branch: capturedBranch ?? undefined,
                         workLocation: capturedWorkLocation,
                         environmentId: capturedEnvironmentId,
@@ -3321,6 +5186,12 @@ export function useAgentStream(
                                 pendingStatus: undefined,
                                 createdAt: executionStartTime + idx,
                                 reasoningEffort: effectiveEffort,
+                                ...(payload.turnVisibility !== undefined
+                                    ? { turnVisibility: payload.turnVisibility }
+                                    : {}),
+                                ...(payload.trigger !== undefined
+                                    ? { runTrigger: payload.trigger }
+                                    : {}),
                             }
                             useMessageStore.getState().replaceEntry(updated)
                             activatedUserEntries.push(updated)
@@ -3336,7 +5207,7 @@ export function useAgentStream(
 
                     userEntry =
                         activatedUserEntries[0] ?? {
-                            ...buildUserEntry(sessionId, trimmed, images, undefined, payload.skillReferences),
+                            ...buildUserEntry(sessionId, trimmed, images, undefined, payload.skillReferences, payload.userEntryVisibility ?? payload.turnVisibility, { turnVisibility: payload.turnVisibility, runTrigger: payload.trigger, subagentCallbackDeliveryIds: payload.subagentCallbackDeliveryIds }),
                             createdAt: executionStartTime,
                         }
                     if (activatedUserEntries.length === 0) {
@@ -3392,7 +5263,19 @@ export function useAgentStream(
                     pruneHistoricalSubAgents(service, sessionId, keptEntries)
                 } else {
                     priorEntries = existingEntries
-                    userEntry = buildUserEntry(sessionId, trimmed, images, effectiveEffort, payload.skillReferences)
+                    userEntry = buildUserEntry(
+                        sessionId,
+                        trimmed,
+                        images,
+                        effectiveEffort,
+                        payload.skillReferences,
+                        payload.userEntryVisibility ?? payload.turnVisibility,
+                        {
+                            turnVisibility: payload.turnVisibility,
+                            runTrigger: payload.trigger,
+                            subagentCallbackDeliveryIds: payload.subagentCallbackDeliveryIds,
+                        },
+                    )
                     if (payload.userEntryId) {
                         userEntry.id = payload.userEntryId
                     }
@@ -3427,6 +5310,22 @@ export function useAgentStream(
                         branch: capturedBranch,
                         environmentId: capturedEnvironmentId,
                         scheduleId: payload.scheduleId ?? targetSession?.scheduleId ?? null,
+                        workingDirectory: payload.workingDirectory,
+                        allowedToolNames: payload.allowedToolNames,
+                        customSystemPrompt: payload.customSystemPrompt,
+                        appendSystemPrompt: payload.appendSystemPrompt,
+                        ignoreGlobalSystemFiles: payload.ignoreGlobalSystemFiles,
+                        requestApproval: payload.requestApproval,
+                        retryDelaysMs: remainingRetryDelaysAfterInitial,
+                        retryOnAllErrors: payload.retryOnAllErrors,
+                        claimToken: payload.claimToken,
+                        systemPromptRevision: payload.systemPromptRevision,
+                        expectedPromptRevision: payload.expectedPromptRevision,
+                        preserveTitle: payload.preserveTitle,
+                        updateProjectDefaults: payload.updateProjectDefaults,
+                        subagentExecutionMode: payload.subagentExecutionMode,
+                        ensureSubagentsEnabled: payload.ensureSubagentsEnabled,
+                        subagentRoles: payload.subagentRoles,
                         signal: ac.signal,
                         allowSetup: true,
                         isNewSession: isFreshMainSession,
@@ -3476,7 +5375,9 @@ export function useAgentStream(
                 const runId = createId()
                 rememberHostedRunId(rt, runId)
 
-                useUiStore.getState().setPinnedSummaryVisible(true)
+                if (!isolateProjectContext && sessionId === useSessionStore.getState().currentSessionId) {
+                    useUiStore.getState().setPinnedSummaryVisible(true)
+                }
 
                 const entries: ConversationEntry[] = [
                     ...priorEntries,
@@ -3525,12 +5426,15 @@ export function useAgentStream(
                     }
                 }
 
+                const isSilentInternalTurn = payload.turnVisibility === 'internal'
+
                 // Background lifecycle — callers may navigate immediately after accept.
                 void (async () => {
                     let currentBroadcastStatus: 'running' | 'thinking' | 'tool' | 'idle' =
                         'running'
                     let runSucceeded = false
                     let hasError = false
+                    let lastErrorMessage: string | undefined
                     try {
                         for await (const event of service.streamChat({
                             prepared,
@@ -3539,6 +5443,7 @@ export function useAgentStream(
                             entries,
                             userEntry,
                             isNewSession: isFreshMainSession,
+                            turnVisibility: payload.turnVisibility,
                             signal: ac.signal,
                             onSystemPromptBuildChange: reportSystemPromptBuild(rt, boundSessionId!, boundRunId!, token),
                             getRuntimeSettings: createRuntimeSettingsResolver(boundSessionId!),
@@ -3598,6 +5503,9 @@ export function useAgentStream(
                         })) {
                             if (event.type === 'error') {
                                 hasError = true
+                                if (typeof event.message === 'string' && event.message.trim()) {
+                                    lastErrorMessage = event.message.trim()
+                                }
                             }
                             if (
                                 rt.runs.get(boundSessionId!)?.flightToken !== token ||
@@ -3665,26 +5573,31 @@ export function useAgentStream(
                                     : error instanceof Error
                                       ? error.message
                                       : String(error ?? 'stream error')
-                            const failure: Extract<AgentRunEvent, { type: 'error' }> = {
-                                type: 'error', runId: boundRunId!, sessionId: boundSessionId!, message,
-                                ...(error instanceof AgentPreflightError ? { preflightCode: error.code } : {}),
-                                ...(payload.userEntryId ? { userEntryId: payload.userEntryId } : {}),
-                                ...(payload.requestId ? { requestId: payload.requestId } : {}),
+                            lastErrorMessage = message
+                            if (!isSilentInternalTurn) {
+                                const failure: Extract<AgentRunEvent, { type: 'error' }> = {
+                                    type: 'error', runId: boundRunId!, sessionId: boundSessionId!, message,
+                                    ...(error instanceof AgentPreflightError ? { preflightCode: error.code } : {}),
+                                    ...(payload.userEntryId ? { userEntryId: payload.userEntryId } : {}),
+                                    ...(payload.requestId ? { requestId: payload.requestId } : {}),
+                                }
+                                adapter.apply(failure)
+                                if (isEnhancementFailure(failure.preflightCode)) recordEnhancementFailure(failure)
+                                void getHostBridge()?.SessionBroadcastStreamEvent(boundSessionId!, boundRunId!, failure)
+                                schedulePersist(true)
+                                if (boundSessionId !== useSessionStore.getState().currentSessionId && typeof window !== 'undefined' && getHashRoutePathname() !== `/chat/${boundSessionId}`) {
+                                    useSessionStore.getState().markUnread(boundSessionId!, 'error')
+                                }
+                                const errorToast =
+                                    error instanceof AgentPreflightError
+                                        ? message
+                                        : message
+                                          ? `${i18n.t('composer.sendFailed', { defaultValue: 'Send failed' })}: ${message}`
+                                          : i18n.t('composer.sendFailed', { defaultValue: 'Send failed' })
+                                useUiStore.getState().pushToast(errorToast)
+                            } else {
+                                schedulePersist(true)
                             }
-                            adapter.apply(failure)
-                            if (isEnhancementFailure(failure.preflightCode)) recordEnhancementFailure(failure)
-                            void getHostBridge()?.SessionBroadcastStreamEvent(boundSessionId!, boundRunId!, failure)
-                            schedulePersist(true)
-                            if (boundSessionId !== useSessionStore.getState().currentSessionId && typeof window !== 'undefined' && getHashRoutePathname() !== `/chat/${boundSessionId}`) {
-                                useSessionStore.getState().markUnread(boundSessionId!, 'error')
-                            }
-                            const errorToast =
-                                error instanceof AgentPreflightError
-                                    ? message
-                                    : message
-                                      ? `${i18n.t('composer.sendFailed', { defaultValue: 'Send failed' })}: ${message}`
-                                      : i18n.t('composer.sendFailed', { defaultValue: 'Send failed' })
-                            useUiStore.getState().pushToast(errorToast)
                         }
                     } finally {
                         const isDeleted = Boolean(boundSessionId && rt.deletedSessionIds.has(boundSessionId))
@@ -3702,7 +5615,13 @@ export function useAgentStream(
                                 runId: boundRunId,
                             })
                         }
-                        if (!isDeleted && boundSessionId !== useSessionStore.getState().currentSessionId && typeof window !== 'undefined' && getHashRoutePathname() !== `/chat/${boundSessionId}`) {
+                        if (
+                            !isSilentInternalTurn &&
+                            !isDeleted &&
+                            boundSessionId !== useSessionStore.getState().currentSessionId &&
+                            typeof window !== 'undefined' &&
+                            getHashRoutePathname() !== `/chat/${boundSessionId}`
+                        ) {
                             const session = useSessionStore.getState().sessions.find((s) => s.id === boundSessionId)
                             if (session && session.unread !== 'error') {
                                 useSessionStore.getState().markUnread(boundSessionId!, true)
@@ -3714,7 +5633,7 @@ export function useAgentStream(
                             boundRunId!,
                             '',
                         )
-                        if (!isDeleted && !ac.signal.aborted && runSucceeded && boundSessionId) {
+                        if (!isSilentInternalTurn && !isDeleted && !ac.signal.aborted && runSucceeded && boundSessionId) {
                             const session = useSessionStore.getState().sessions.find((s) => s.id === boundSessionId)
                             const title = session?.title || ''
                             void getHostBridge()?.NotificationTaskCompleted?.({
@@ -3771,9 +5690,28 @@ export function useAgentStream(
                                 schedulePersist(true)
                             }
                         }
-                        releaseFlight(rt, boundSessionId!, token, ac.signal.aborted)
+                        const ownerFlight = rt.runs.get(boundSessionId!)
+                        const isOwnerFlightToRelease = Boolean(ownerFlight && ownerFlight.flightToken === token)
+                        if (isOwnerFlightToRelease) {
+                            rt.runs.delete(boundSessionId!)
+                            emit(rt)
+                        }
                         const succeeded = !ac.signal.aborted && !hasError && runSucceeded
-                        flushFlightFinishCallbacks(rt, token, succeeded)
+                        const finishPromise = flushFlightFinishCallbacks(rt, token, succeeded, lastErrorMessage, {
+                            aborted: ac.signal.aborted,
+                        })
+                        if (finishPromise && boundSessionId) {
+                            // Keep queued follow-ups ordered behind async run settlement (e.g. bot:settleRun).
+                            void queueSessionAction(boundSessionId, async () => {
+                                await finishPromise
+                            })
+                        }
+                        if (isOwnerFlightToRelease && !ac.signal.aborted) {
+                            processNextQueuedMessage(rt, boundSessionId!)
+                            if (rt.pendingSubAgentCallbacks.get(boundSessionId!)?.length) {
+                                flushPendingSubAgentCallbacks(rt, boundSessionId!)
+                            }
+                        }
                     }
                 })()
 
@@ -3781,7 +5719,18 @@ export function useAgentStream(
             } catch (error) {
                 rt.pendingPreflights.delete(token)
                 emit(rt)
-                flushFlightFinishCallbacks(rt, token, false)
+                const preflightAborted =
+                    ac.signal.aborted ||
+                    isAbortError(error) ||
+                    (error instanceof AgentPreflightError && error.code === 'aborted')
+                const preflightErrMsg =
+                    error instanceof Error ? error.message : String(error ?? 'preflight error')
+                const preflightFinishPromise = flushFlightFinishCallbacks(rt, token, false, preflightErrMsg, {
+                    aborted: preflightAborted,
+                })
+                if (preflightFinishPromise) {
+                    await preflightFinishPromise
+                }
                 const sid = boundSessionId || targetSessionId
                 const isDeleted = Boolean(sid && rt.deletedSessionIds.has(sid))
                 if (sid) {
@@ -3792,10 +5741,11 @@ export function useAgentStream(
                         '',
                     )
                 }
-                if (!isDeleted && !isAbortError(error)) {
+                const isInternalTurn = payload.turnVisibility === 'internal'
+                if (!isDeleted && !preflightAborted && !isInternalTurn) {
                     toastPreflight(error)
                 }
-                if (!isDeleted && sid && error instanceof AgentPreflightError && isEnhancementFailure(error.code)) {
+                if (!isDeleted && !isInternalTurn && sid && error instanceof AgentPreflightError && isEnhancementFailure(error.code)) {
                     const failure: Extract<AgentRunEvent, { type: 'error' }> = {
                         type: 'error', sessionId: sid, runId: boundRunId ?? createId(),
                         message: String(i18n.t(error.i18nKey, { defaultValue: error.message })),
@@ -3838,6 +5788,7 @@ export function useAgentStream(
                 }
                 if (
                     !isDeleted &&
+                    !isInternalTurn &&
                     boundSessionId &&
                     error instanceof AgentPreflightError &&
                     isEnhancementFailure(error.code)
@@ -3890,6 +5841,27 @@ export function useAgentStream(
                           modelId: input.modelId,
                           reasoningEffort: input.reasoningEffort,
                           speed: input.speed,
+                          botId: input.botId,
+                          claimToken: input.claimToken,
+                          workingDirectory: input.workingDirectory,
+                          clearProjectContext: input.clearProjectContext,
+                          allowedToolNames: input.allowedToolNames,
+                          customSystemPrompt: input.customSystemPrompt,
+                          appendSystemPrompt: input.appendSystemPrompt,
+                          systemPromptRevision: input.systemPromptRevision,
+                          expectedPromptRevision: input.expectedPromptRevision,
+                          ignoreGlobalSystemFiles: input.ignoreGlobalSystemFiles,
+                          requestApproval: input.requestApproval,
+                          retryDelaysMs: input.retryDelaysMs,
+                          retryOnAllErrors: input.retryOnAllErrors,
+                          turnVisibility: input.turnVisibility,
+                          userEntryVisibility: input.userEntryVisibility,
+                          trigger: input.trigger,
+                          subagentExecutionMode: input.subagentExecutionMode,
+                          ensureSubagentsEnabled: input.ensureSubagentsEnabled,
+                          subagentRoles: input.subagentRoles,
+                          preserveTitle: input.preserveTitle,
+                          updateProjectDefaults: input.updateProjectDefaults,
                           onSessionAccepted: input.onSessionAccepted ?? opts?.onSessionAccepted,
                           onRunFinish: input.onRunFinish,
                       }
@@ -3915,29 +5887,38 @@ export function useAgentStream(
                     ? sessionState.sessions.find((s) => s.id === targetSessionId)
                     : undefined
                 const settings = resolveSettingsForPayload(targetSession, payload)
-                const capturedProjectId =
-                    payload.projectId !== undefined
+                const isolateProjectContext =
+                    payload.clearProjectContext === true ||
+                    Boolean(payload.botId) ||
+                    Boolean(targetSession?.botId)
+                const capturedProjectId = isolateProjectContext
+                    ? null
+                    : payload.projectId !== undefined
                         ? payload.projectId
-                        : (resolveProjectIdForSession(targetSessionId) ??
-                           useUiStore.getState().pendingSessionContext.projectId)
-                const capturedBranch =
-                    payload.branch !== undefined
+                        : targetSessionId
+                          ? resolveProjectIdForSession(targetSessionId)
+                          : useUiStore.getState().pendingSessionContext.projectId
+                const capturedBranch = isolateProjectContext
+                    ? null
+                    : payload.branch !== undefined
                         ? payload.branch
                         : targetSessionId
                           ? (sessionState.sessions.find(
                                 (s) => s.id === targetSessionId,
                             )?.branch ?? null)
                           : useUiStore.getState().pendingSessionContext.branch
-                const capturedWorkLocation =
-                    payload.workLocation !== undefined
+                const capturedWorkLocation = isolateProjectContext
+                    ? 'local'
+                    : payload.workLocation !== undefined
                         ? payload.workLocation
                         : (targetSessionId
                             ? (sessionState.sessions.find(
                                   (s) => s.id === targetSessionId,
                               )?.workLocation ?? 'local')
                             : (useUiStore.getState().pendingSessionContext.workLocation ?? 'local'))
-                const capturedEnvironmentId =
-                    payload.environmentId !== undefined
+                const capturedEnvironmentId = isolateProjectContext
+                    ? null
+                    : payload.environmentId !== undefined
                         ? payload.environmentId
                         : (targetSessionId
                             ? (sessionState.sessions.find(
@@ -3972,7 +5953,7 @@ export function useAgentStream(
                         })
                     } else {
                         const existing = useMessageStore.getState().getEntries(sessionId)
-                        if (existing.length === 0) {
+                        if (existing.length === 0 && !isolateProjectContext && !payload.preserveTitle) {
                             useSessionStore.getState().renameSession(sessionId, title)
                         }
                         if (capturedProjectId) {
@@ -3988,7 +5969,13 @@ export function useAgentStream(
                             useSessionStore.getState().setSessionBranch(sessionId, capturedBranch)
                         }
                         if (capturedWorkLocation) {
-                            useSessionStore.getState().setSessionWorktree(sessionId, capturedWorkLocation, still.worktreePath, capturedEnvironmentId)
+                            useSessionStore.getState().setSessionWorktree(
+                                sessionId,
+                                capturedWorkLocation,
+                                still.worktreePath,
+                                capturedEnvironmentId,
+                                { updateProject: payload.updateProjectDefaults !== false },
+                            )
                         }
                     }
                 } else {
@@ -4022,6 +6009,19 @@ export function useAgentStream(
                     preMutationEntries,
                     payload,
                 )
+                const isBotSession =
+                    Boolean(payload.botId) ||
+                    Boolean(preMutationSession?.botId) ||
+                    Boolean(targetSession?.botId)
+                const previousRun = useSessionRunStore.getState().activeRuns[sessionId]
+                const isAlreadyRunning = Boolean(previousRun && previousRun.status !== 'idle')
+                if (isBotSession && payload.editMessageId && isAlreadyRunning) {
+                    return null
+                }
+                const optimisticPendingStatus =
+                    isBotSession && isAlreadyRunning && !payload.editMessageId
+                        ? ('queue' as const)
+                        : undefined
                 const effectiveEffort =
                     preMutationSession?.reasoningEffort ?? settings.reasoningLevel
                 let userEntry: UserEntry
@@ -4040,7 +6040,7 @@ export function useAgentStream(
                         const keptEntries = [...priorEntries, userEntry]
                         useMessageStore.getState().replaceSessionEntries(sessionId, keptEntries, { historyMutation: 'truncate' })
                     } else {
-                        userEntry = buildUserEntry(sessionId, trimmed, images, effectiveEffort, payload.skillReferences)
+                        userEntry = buildUserEntry(sessionId, trimmed, images, effectiveEffort, payload.skillReferences, payload.userEntryVisibility ?? payload.turnVisibility, { turnVisibility: payload.turnVisibility, runTrigger: payload.trigger })
                         useMessageStore.getState().appendEntry(userEntry)
                     }
                 } else if (
@@ -4062,12 +6062,16 @@ export function useAgentStream(
                         ...target,
                         createdAt: payload.userEntryCreatedAt ?? Date.now(),
                         reasoningEffort: effectiveEffort,
+                        ...(optimisticPendingStatus ? { pendingStatus: optimisticPendingStatus } : {}),
                     }
                     const priorEntries = existingEntries.slice(0, targetIndex)
                     const keptEntries = [...priorEntries, userEntry]
                     useMessageStore.getState().replaceSessionEntries(sessionId, keptEntries, { historyMutation: 'truncate' })
                 } else {
-                    userEntry = buildUserEntry(sessionId, trimmed, images, effectiveEffort, payload.skillReferences)
+                    userEntry = {
+                        ...buildUserEntry(sessionId, trimmed, images, effectiveEffort, payload.skillReferences, payload.userEntryVisibility ?? payload.turnVisibility, { turnVisibility: payload.turnVisibility, runTrigger: payload.trigger }),
+                        ...(optimisticPendingStatus ? { pendingStatus: optimisticPendingStatus } : {}),
+                    }
                     if (payload.userEntryId) {
                         userEntry.id = payload.userEntryId
                     }
@@ -4085,8 +6089,6 @@ export function useAgentStream(
                         .getState()
                         .setSessionFirstPromptAt(sessionId, userEntry.createdAt)
                 }
-                const previousRun = useSessionRunStore.getState().activeRuns[sessionId]
-                const isAlreadyRunning = Boolean(previousRun && previousRun.status !== 'idle')
                 if (!isAlreadyRunning) {
                     allowPreRunSessionFlush(sessionId)
                 }
@@ -4116,6 +6118,7 @@ export function useAgentStream(
                         })
                     }
                     try {
+                        await flushPendingSettingsSaves()
                         await bridge.SessionDelegateRun({
                             requestId: stableRequestId,
                             sessionId,
@@ -4131,9 +6134,40 @@ export function useAgentStream(
                             userEntryCreatedAt: userEntry.createdAt,
                             isNewSession: delegatedIsNewSession,
                             skillReferences: userEntry.skillReferences,
-                            followUpMode: payload.followUpMode,
+                            followUpMode: isBotSession ? 'queue' : payload.followUpMode,
+                            ...(payload.subagentExecutionMode !== undefined
+                                ? { subagentExecutionMode: payload.subagentExecutionMode }
+                                : {}),
+                            ...(payload.ensureSubagentsEnabled !== undefined
+                                ? { ensureSubagentsEnabled: payload.ensureSubagentsEnabled }
+                                : {}),
+                            ...(payload.subagentRoles !== undefined
+                                ? { subagentRoles: payload.subagentRoles }
+                                : {}),
+                            ...(payload.turnVisibility !== undefined
+                                ? { turnVisibility: payload.turnVisibility }
+                                : {}),
+                            ...(payload.userEntryVisibility !== undefined
+                                ? { userEntryVisibility: payload.userEntryVisibility }
+                                : {}),
+                            ...(payload.preserveTitle !== undefined ? { preserveTitle: payload.preserveTitle } : {}),
+                            ...(payload.updateProjectDefaults !== undefined
+                                ? { updateProjectDefaults: payload.updateProjectDefaults }
+                                : {}),
                         })
                     } catch (error) {
+                        if (optimisticPendingStatus) {
+                            const existing = useMessageStore
+                                .getState()
+                                .getEntries(sessionId)
+                                .find((e) => e.id === userEntry.id)
+                            if (existing && existing.kind === 'user' && existing.pendingStatus) {
+                                useMessageStore.getState().replaceEntry({
+                                    ...existing,
+                                    pendingStatus: undefined,
+                                })
+                            }
+                        }
                         if (!isAlreadyRunning) {
                             const current = useSessionRunStore.getState().activeRuns[sessionId]
                             if (current?.runId === optimisticRunId) {
@@ -4156,7 +6190,7 @@ export function useAgentStream(
                     }
                 }
 
-                if (!isMobileBrowser()) {
+                if (!isMobileBrowser() && !isolateProjectContext && sessionId === useSessionStore.getState().currentSessionId) {
                     useUiStore.getState().setPinnedSummaryVisible(true)
                 }
 
@@ -4218,6 +6252,7 @@ export function useAgentStream(
         session: Session,
         entries: ConversationEntry[],
         onRunFinish?: (succeeded: boolean) => void,
+        allowedSubAgentSet?: ReadonlySet<string> | null,
     ): Promise<string | null> => {
         if (!service) return null
         const rt = getRuntime(service)
@@ -4227,19 +6262,110 @@ export function useAgentStream(
             abortFlightAndCleanup(rt, service, sessionId, existing)
         }
 
-        // Preserve the settings that started this session when recovering it.
-        const settings = resolveSettingsForSession(session)
-        const catalog = useModelCatalogStore.getState().models.slice()
-        const capturedProjectId = session.projectId ?? null
-        const capturedProjectPaths = resolveProjectPathsById(capturedProjectId)
-
         const token = ++rt.flightToken
-        if (onRunFinish) {
-            registerFlightFinishCallback(rt, token, onRunFinish)
+        const ac = new AbortController()
+        rt.pendingPreflights.set(token, {
+            token,
+            abortController: ac,
+            targetSessionId: sessionId,
+        })
+        emit(rt)
+
+        const resumedRunTrigger = resolveResumedRunTrigger(entries)
+        const preHookTurnVisibility = resolveResumedTurnVisibility(entries)
+
+        let runPolicy: SessionRunPolicy | undefined
+        if (HookProvider.hasBeforeSessionRunHooks()) {
+            let policyOutcome: Awaited<ReturnType<typeof HookProvider.executeBeforeSessionRun>>
+            try {
+                policyOutcome = await HookProvider.executeBeforeSessionRun({
+                    sessionId,
+                    payload: {
+                        session: {
+                            id: session.id,
+                            botId: session.botId ?? null,
+                            scheduleId: session.scheduleId ?? null,
+                            title: session.title,
+                            modelId: session.modelId,
+                            reasoningEffort: session.reasoningEffort,
+                        },
+                        trigger: resumedRunTrigger,
+                        botId: session.botId ?? null,
+                        ...(preHookTurnVisibility !== undefined
+                            ? { turnVisibility: preHookTurnVisibility }
+                            : {}),
+                    },
+                    signal: ac.signal,
+                })
+            } catch (policyError) {
+                rt.pendingPreflights.delete(token)
+                emit(rt)
+                onRunFinish?.(false)
+                throw policyError
+            }
+            if (!policyOutcome.continue || ac.signal.aborted || !rt.pendingPreflights.has(token) || rt.disposed) {
+                const wasPendingRemoved = !rt.pendingPreflights.has(token)
+                rt.pendingPreflights.delete(token)
+                emit(rt)
+                const aborted = ac.signal.aborted || wasPendingRemoved || rt.disposed
+                const blockedMsg = policyOutcome.message ?? (aborted ? 'Aborted before session run' : 'Session run blocked by policy')
+                if (policyOutcome.continue) {
+                    try {
+                        policyOutcome.sessionRunPolicy?.onRunFinish?.(false, blockedMsg, { aborted: true })
+                    } catch {
+                        // Isolate plugin rollback failure so outer completion callback still receives abort status
+                    }
+                }
+                if (!aborted) {
+                    useUiStore.getState().pushToast(blockedMsg)
+                }
+                onRunFinish?.(false)
+                return null
+            }
+            runPolicy = policyOutcome.sessionRunPolicy
+            if (runPolicy?.botId && session.botId !== runPolicy.botId) {
+                useSessionStore.getState().upsertRemoteSession({
+                    ...session,
+                    botId: runPolicy.botId,
+                    projectId: undefined,
+                    branch: undefined,
+                    workLocation: 'local',
+                    worktreePath: undefined,
+                    environmentId: null,
+                })
+            }
+        }
+        rt.pendingPreflights.delete(token)
+
+        // Preserve the settings that started this session when recovering it.
+        const baseSettings = resolveSettingsForSession(session)
+        const settings = {
+            ...baseSettings,
+            ...(runPolicy?.modelId ? { modelId: runPolicy.modelId } : {}),
+            ...(runPolicy?.reasoningEffort ? { reasoningLevel: runPolicy.reasoningEffort } : {}),
+        }
+        const isolateProjectContext =
+            runPolicy?.clearProjectContext === true || Boolean(runPolicy?.botId) || Boolean(session.botId)
+        const resumedTurnVisibility = resolveResumedTurnVisibility(
+            entries,
+            runPolicy?.turnVisibility,
+        )
+        const isSilentInternalTurn = resumedTurnVisibility === 'internal'
+        const catalog = useModelCatalogStore.getState().models.slice()
+        const capturedProjectId = isolateProjectContext ? null : (session.projectId ?? null)
+        const capturedProjectPaths = isolateProjectContext
+            ? []
+            : resolveProjectPathsById(capturedProjectId)
+
+        const combinedRunFinish = combineRunFinishCallbacks(
+            onRunFinish ? (succeeded) => onRunFinish(succeeded) : undefined,
+            runPolicy?.onRunFinish,
+        )
+        if (combinedRunFinish) {
+            registerFlightFinishCallback(rt, token, combinedRunFinish)
         }
         const runId = createId()
         rememberHostedRunId(rt, runId)
-        const ac = new AbortController()
 
         const flight: SessionRunFlight = {
             sessionId,
@@ -4252,6 +6378,7 @@ export function useAgentStream(
         emit(rt)
 
         let streamStarted = false
+        let parentPreparedLease: { config?: any; release: () => void } | undefined
 
         try {
             const prepResult = await prepareExecutionRun({
@@ -4260,12 +6387,26 @@ export function useAgentStream(
                 session,
                 settings,
                 catalog,
-                workLocation: session.workLocation,
+                workLocation: isolateProjectContext ? 'local' : session.workLocation,
                 projectPaths: capturedProjectPaths,
-                branch: session.branch,
+                branch: isolateProjectContext ? null : session.branch,
                 isNewSession: false,
-                environmentId: session.environmentId,
+                environmentId: isolateProjectContext ? null : session.environmentId,
                 scheduleId: session.scheduleId ?? null,
+                ...(runPolicy?.workingDirectory !== undefined ? { workingDirectory: runPolicy.workingDirectory } : {}),
+                ...(runPolicy?.allowedToolNames !== undefined ? { allowedToolNames: runPolicy.allowedToolNames } : {}),
+                ...(runPolicy?.customSystemPrompt !== undefined ? { customSystemPrompt: runPolicy.customSystemPrompt } : {}),
+                ...(runPolicy?.appendSystemPrompt !== undefined ? { appendSystemPrompt: runPolicy.appendSystemPrompt } : {}),
+                ...(runPolicy?.systemPromptRevision !== undefined ? { systemPromptRevision: runPolicy.systemPromptRevision } : {}),
+                ...(typeof runPolicy?.expectedPromptRevision === 'number' ? { expectedPromptRevision: runPolicy.expectedPromptRevision } : {}),
+                ...(runPolicy?.ignoreGlobalSystemFiles ? { ignoreGlobalSystemFiles: true } : {}),
+                ...(runPolicy?.requestApproval !== undefined ? { requestApproval: runPolicy.requestApproval } : {}),
+                ...(runPolicy?.retryDelaysMs !== undefined ? { retryDelaysMs: runPolicy.retryDelaysMs } : {}),
+                ...(runPolicy?.retryOnAllErrors !== undefined ? { retryOnAllErrors: runPolicy.retryOnAllErrors } : {}),
+                ...(runPolicy?.claimToken ? { claimToken: runPolicy.claimToken } : {}),
+                ...(runPolicy?.subagentExecutionMode ? { subagentExecutionMode: runPolicy.subagentExecutionMode } : {}),
+                ...(runPolicy?.ensureSubagentsEnabled ? { ensureSubagentsEnabled: true } : {}),
+                ...(runPolicy?.subagentRoles !== undefined ? { subagentRoles: runPolicy.subagentRoles } : {}),
                 signal: ac.signal,
                 allowSetup: false,
             })
@@ -4277,6 +6418,10 @@ export function useAgentStream(
                 )
             }
             const prepared: PreparedAgentRun = prepResult.prepared
+            // Retain ownership of the prepared generation snapshot continuously from prepare success
+            // through detached async subagent resumption AND parent streamChat startup/completion so
+            // an immediately exiting subagent can never drop the refcount to zero before streamChat starts.
+            parentPreparedLease = service.prepareSubAgentResume?.(sessionId, prepared)
 
             if (
                 rt.runs.get(sessionId)?.flightToken !== token ||
@@ -4285,6 +6430,80 @@ export function useAgentStream(
                 rt.deletedSessionIds.has(sessionId)
             ) {
                 throw createAbortError()
+            }
+
+            // If detached async subagents were already dispatched (their spawn_agent tool_call
+            // already has a toolResult, matched via normalized toolCallId) before the parent turn
+            // crashed, resume them in the background under this prepared config alongside the parent turn.
+            if (service.subAgents) {
+                const detachedAsyncSubAgents = useSubAgentStore
+                    .getState()
+                    .agents.filter((a) => {
+                        if (
+                            a.parentSessionId !== sessionId ||
+                            a.executionMode !== 'async' ||
+                            a.startHookState === 'rejected' ||
+                            (a.status !== 'running' && a.status !== 'queued') ||
+                            (allowedSubAgentSet != null && !allowedSubAgentSet.has(a.id)) ||
+                            service.subAgents?.isLive?.(a.id)
+                        ) {
+                            return false
+                        }
+                        const callState = subAgentParentCallState(a, entries)
+                        return callState === 'fulfilled' || (!a.parentToolCallId && callState === 'unknown')
+                    })
+                for (const subAgent of detachedAsyncSubAgents) {
+                    let childRaw: ConversationEntry[]
+                    try {
+                        childRaw = await ensureSessionLoadedStrict(subAgent.sessionId)
+                    } catch {
+                        continue
+                    }
+                    if (
+                        rt.runs.get(sessionId)?.flightToken !== token ||
+                        ac.signal.aborted ||
+                        rt.disposed ||
+                        rt.deletedSessionIds.has(sessionId)
+                    ) {
+                        throw createAbortError()
+                    }
+                    const latestSubAgent = useSubAgentStore
+                        .getState()
+                        .agents.find((a) => a.id === subAgent.id)
+                    if (
+                        !latestSubAgent ||
+                        latestSubAgent.startHookState === 'rejected' ||
+                        (latestSubAgent.status !== 'running' && latestSubAgent.status !== 'queued') ||
+                        service.subAgents?.isLive?.(latestSubAgent.id) ||
+                        !isSubAgentUnfinished(latestSubAgent, childRaw)
+                    ) {
+                        continue
+                    }
+                    const childWithPause = applyTurnPauseDelta(childRaw)
+                    const childEntries = cleanUnfinishedEntries(childWithPause)
+                    if (
+                        childEntries.length !== childRaw.length ||
+                        childEntries.some((e, i) => e !== childRaw[i])
+                    ) {
+                        useMessageStore
+                            .getState()
+                            .replaceSessionEntries(latestSubAgent.sessionId, childEntries, {
+                                historyMutation: 'truncate',
+                            })
+                        schedulePersist(true)
+                    }
+                    try {
+                        await service.subAgents.resumeSubAgent(latestSubAgent.id, {
+                            entries: childEntries,
+                            background: true,
+                            ...(parentPreparedLease?.config
+                                ? { config: parentPreparedLease.config }
+                                : {}),
+                        })
+                    } catch (e) {
+                        console.error('Failed to resume detached async subagent alongside parent:', e)
+                    }
+                }
             }
 
             rt.skills = prepared.skills
@@ -4308,6 +6527,7 @@ export function useAgentStream(
                 let currentBroadcastStatus: 'running' | 'thinking' | 'tool' | 'idle' = 'running'
                 let runSucceeded = false
                 let hasError = false
+                let lastErrorMessage: string | undefined
                 try {
                     for await (const event of service.streamChat({
                         prepared,
@@ -4315,6 +6535,7 @@ export function useAgentStream(
                         runId: boundRunId,
                         entries,
                         isNewSession: false,
+                        ...(resumedTurnVisibility ? { turnVisibility: resumedTurnVisibility } : {}),
                         signal: ac.signal,
                         onSystemPromptBuildChange: reportSystemPromptBuild(rt, boundSessionId, boundRunId, token),
                         getRuntimeSettings: createRuntimeSettingsResolver(boundSessionId),
@@ -4374,6 +6595,7 @@ export function useAgentStream(
                     })) {
                         if (event.type === 'error') {
                             hasError = true
+                            lastErrorMessage = event.message
                         }
                         if (
                             rt.runs.get(boundSessionId)?.flightToken !== token ||
@@ -4423,35 +6645,41 @@ export function useAgentStream(
                                 : error instanceof Error
                                   ? error.message
                                   : String(error ?? 'stream error')
-                        const failure: Extract<AgentRunEvent, { type: 'error' }> = {
-                            type: 'error',
-                            runId: boundRunId,
-                            sessionId: boundSessionId,
-                            message,
-                            ...(preflightCode ? { preflightCode } : {}),
+                        lastErrorMessage = message
+                        if (!isSilentInternalTurn) {
+                            const failure: Extract<AgentRunEvent, { type: 'error' }> = {
+                                type: 'error',
+                                runId: boundRunId,
+                                sessionId: boundSessionId,
+                                message,
+                                ...(preflightCode ? { preflightCode } : {}),
+                            }
+                            adapter.apply(failure)
+                            if (isEnhancementFailure(failure.preflightCode)) {
+                                recordEnhancementFailure(failure)
+                            }
+                            void getHostBridge()?.SessionBroadcastStreamEvent(
+                                boundSessionId,
+                                boundRunId,
+                                failure,
+                            )
+                            schedulePersist(true)
+                            if (boundSessionId !== useSessionStore.getState().currentSessionId && typeof window !== 'undefined' && getHashRoutePathname() !== `/chat/${boundSessionId}`) {
+                                useSessionStore.getState().markUnread(boundSessionId, 'error')
+                            }
+                            const errorToast =
+                                error instanceof AgentPreflightError
+                                    ? message
+                                    : message
+                                      ? `${i18n.t('composer.sendFailed', { defaultValue: 'Send failed' })}: ${message}`
+                                      : i18n.t('composer.sendFailed', { defaultValue: 'Send failed' })
+                            useUiStore.getState().pushToast(errorToast)
+                        } else {
+                            schedulePersist(true)
                         }
-                        adapter.apply(failure)
-                        if (isEnhancementFailure(failure.preflightCode)) {
-                            recordEnhancementFailure(failure)
-                        }
-                        void getHostBridge()?.SessionBroadcastStreamEvent(
-                            boundSessionId,
-                            boundRunId,
-                            failure,
-                        )
-                        schedulePersist(true)
-                        if (boundSessionId !== useSessionStore.getState().currentSessionId && typeof window !== 'undefined' && getHashRoutePathname() !== `/chat/${boundSessionId}`) {
-                            useSessionStore.getState().markUnread(boundSessionId, 'error')
-                        }
-                        const errorToast =
-                            error instanceof AgentPreflightError
-                                ? message
-                                : message
-                                  ? `${i18n.t('composer.sendFailed', { defaultValue: 'Send failed' })}: ${message}`
-                                  : i18n.t('composer.sendFailed', { defaultValue: 'Send failed' })
-                        useUiStore.getState().pushToast(errorToast)
                     }
                 } finally {
+                    parentPreparedLease?.release()
                     const isDeleted = rt.deletedSessionIds.has(boundSessionId)
                     if (!isDeleted && boundSessionId && boundRunId && adapter.getActiveRunId(boundSessionId) === boundRunId) {
                         if (ac.signal.aborted) {
@@ -4467,7 +6695,7 @@ export function useAgentStream(
                             runId: boundRunId,
                         })
                     }
-                    if (!isDeleted && boundSessionId !== useSessionStore.getState().currentSessionId && typeof window !== 'undefined' && getHashRoutePathname() !== `/chat/${boundSessionId}`) {
+                    if (!isSilentInternalTurn && !isDeleted && boundSessionId !== useSessionStore.getState().currentSessionId && typeof window !== 'undefined' && getHashRoutePathname() !== `/chat/${boundSessionId}`) {
                         const session = useSessionStore.getState().sessions.find((s) => s.id === boundSessionId)
                         if (session && session.unread !== 'error') {
                             useSessionStore.getState().markUnread(boundSessionId, true)
@@ -4479,7 +6707,7 @@ export function useAgentStream(
                         boundRunId,
                         '',
                     )
-                    if (!isDeleted && !ac.signal.aborted && runSucceeded && boundSessionId) {
+                    if (!isSilentInternalTurn && !isDeleted && !ac.signal.aborted && runSucceeded && boundSessionId) {
                         const session = useSessionStore.getState().sessions.find((s) => s.id === boundSessionId)
                         const title = session?.title || ''
                         void getHostBridge()?.NotificationTaskCompleted?.({
@@ -4536,27 +6764,53 @@ export function useAgentStream(
                             schedulePersist(true)
                         }
                     }
-                    releaseFlight(rt, boundSessionId, token, ac.signal.aborted)
-                    const succeeded = !ac.signal.aborted && runSucceeded
-                    flushFlightFinishCallbacks(rt, token, succeeded)
+                    const ownerFlight = rt.runs.get(boundSessionId)
+                    const isOwnerFlightToRelease = Boolean(ownerFlight && ownerFlight.flightToken === token)
+                    if (isOwnerFlightToRelease) {
+                        rt.runs.delete(boundSessionId)
+                        emit(rt)
+                    }
+                    const succeeded = !ac.signal.aborted && !hasError && runSucceeded
+                    const finishPromise = flushFlightFinishCallbacks(rt, token, succeeded, lastErrorMessage, {
+                        aborted: ac.signal.aborted,
+                    })
+                    if (finishPromise && boundSessionId) {
+                        void queueSessionAction(boundSessionId, async () => {
+                            await finishPromise
+                        })
+                    }
+                    if (isOwnerFlightToRelease && !ac.signal.aborted) {
+                        processNextQueuedMessage(rt, boundSessionId)
+                        if (rt.pendingSubAgentCallbacks.get(boundSessionId)?.length) {
+                            flushPendingSubAgentCallbacks(rt, boundSessionId)
+                        }
+                    }
                 }
             })()
 
             return sessionId
         } catch (error) {
-            flushFlightFinishCallbacks(rt, token, false)
+            if (!streamStarted) {
+                parentPreparedLease?.release()
+            }
             const isDeleted = rt.deletedSessionIds.has(sessionId)
             const aborted =
                 ac.signal.aborted ||
                 isAbortError(error) ||
                 (error instanceof AgentPreflightError && error.code === 'aborted')
+            const resumeErrMsg =
+                error instanceof Error ? error.message : String(error ?? 'Resume failed')
+            const resumeFinishPromise = flushFlightFinishCallbacks(rt, token, false, resumeErrMsg, { aborted })
+            if (resumeFinishPromise) {
+                await resumeFinishPromise
+            }
             void getHostBridge()?.SessionBroadcastRunStatus(
                 sessionId,
                 'idle',
                 '',
                 '',
             )
-            if (!isDeleted && !aborted) {
+            if (!isDeleted && !aborted && !isSilentInternalTurn) {
                 const preflightCode =
                     error instanceof AgentPreflightError ? error.code : undefined
                 const message =
@@ -4591,6 +6845,64 @@ export function useAgentStream(
             }
         }
     }
+
+function isInternalPreparationNoticeEntry(entry: ConversationEntry): boolean {
+    if (entry.kind !== 'user' || entry.visibility !== 'internal') return false
+    if (!Array.isArray(entry.content) || entry.content.length !== 1) return false
+    const first = entry.content[0]
+    return first?.type === 'text' && typeof first.text === 'string' && first.text.trimStart().startsWith('[System notice]')
+}
+
+function resolveResumedRunTrigger(
+    entries: readonly ConversationEntry[],
+): 'subagent-callback' | 'resume' {
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const entry = entries[i]
+        if (!entry || entry.kind !== 'user') continue
+        if (isInternalPreparationNoticeEntry(entry)) continue
+        if (entry.runTrigger === 'subagent-callback') {
+            return 'subagent-callback'
+        }
+        if (entry.runTrigger) {
+            return 'resume'
+        }
+        if (entry.visibility === 'internal') {
+            const text = joinUserEntryText(entry)
+            if (text.startsWith(SUBAGENT_CALLBACK_PREFIX)) {
+                return 'subagent-callback'
+            }
+        }
+        return 'resume'
+    }
+    return 'resume'
+}
+
+function resolveResumedTurnVisibility(
+    entries: readonly ConversationEntry[],
+    fallbackVisibility?: EntryVisibility,
+): EntryVisibility | undefined {
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const entry = entries[i]
+        if (!entry || entry.kind !== 'user') continue
+        if (isInternalPreparationNoticeEntry(entry)) continue
+        if (entry.turnVisibility === 'visible' || entry.turnVisibility === 'internal') {
+            return entry.turnVisibility
+        }
+        if (entry.visibility === 'internal') {
+            // Legacy fallback for callback entries persisted before UserEntry.turnVisibility existed.
+            const text = joinUserEntryText(entry)
+            if (text.startsWith(SUBAGENT_CALLBACK_PREFIX) && text.includes('Origin: user_request')) {
+                return 'visible'
+            }
+            return 'internal'
+        }
+        if (entry.visibility === 'visible') {
+            return 'visible'
+        }
+        return fallbackVisibility
+    }
+    return fallbackVisibility
+}
 
 function applyTurnPauseDelta(entries: readonly ConversationEntry[]): ConversationEntry[] {
     if (!entries || entries.length === 0) return []
@@ -4648,8 +6960,23 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
     const resumeSession = useCallback(
         async (
             targetSessionId?: string,
-            onRunFinish?: (succeeded: boolean) => void,
+            onRunFinishOrOptions?:
+                | ((succeeded: boolean) => void)
+                | {
+                      onRunFinish?: (succeeded: boolean) => void
+                      allowedSubAgentIds?: readonly string[]
+                  },
         ): Promise<string | null> => {
+            const onRunFinish =
+                typeof onRunFinishOrOptions === 'function'
+                    ? onRunFinishOrOptions
+                    : onRunFinishOrOptions?.onRunFinish
+            const allowedSubAgentIds =
+                typeof onRunFinishOrOptions === 'object' && onRunFinishOrOptions !== null
+                    ? onRunFinishOrOptions.allowedSubAgentIds
+                    : undefined
+            const allowedSubAgentSet =
+                allowedSubAgentIds !== undefined ? new Set(allowedSubAgentIds) : null
             if (!service) return null
             const rt = getRuntime(service)
             if (rt.disposed) return null
@@ -4661,145 +6988,394 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
                     ? scopedSessionId
                     : sessionState.currentSessionId)
             if (!sessionId) return null
-            if (rt.runs.has(sessionId)) return null
+            if (rt.runs.has(sessionId) || rt.inFlightResumes.has(sessionId)) return null
 
             const session = sessionState.sessions.find((s) => s.id === sessionId)
             if (!session) return null
 
-            const startEpoch = getSessionActionEpoch(sessionId)
-            const isResumeCancelled = () =>
-                rt.disposed ||
-                rt.deletedSessionIds.has(sessionId) ||
-                !isEpochValid(sessionId, startEpoch) ||
-                rt.runs.has(sessionId)
-
-            await ensureSessionLoaded(sessionId)
-            if (isResumeCancelled()) return null
-            const rawEntries = useMessageStore.getState().getEntries(sessionId)
-            const unfinishedSubAgents = useSubAgentStore.getState().agents.filter(
-                (a) =>
-                    a.parentSessionId === sessionId &&
-                    (a.status === 'running' || a.status === 'queued' || a.status === 'aborted'),
-            )
-
-            if (!isSessionResumable(rawEntries) && unfinishedSubAgents.length === 0) {
+            if (isBrowserEnvironment() && !getHostBridge()?.SessionDelegateRun) {
+                onRunFinish?.(false)
                 return null
             }
 
-            const entriesWithPause = applyTurnPauseDelta(rawEntries)
-            const entries = cleanUnfinishedEntries(entriesWithPause)
-            if (entries.length !== rawEntries.length || entries.some((e, i) => e !== rawEntries[i])) {
-                useMessageStore.getState().replaceSessionEntries(sessionId, entries, { historyMutation: 'truncate' })
-                schedulePersist(true)
-            }
+            rt.inFlightResumes.add(sessionId)
+            emit(rt)
 
-            // Ensure child subagent sessions are loaded and cleaned
-            for (const subAgent of unfinishedSubAgents) {
-                await ensureSessionLoaded(subAgent.sessionId)
+            try {
+                const startEpoch = getSessionActionEpoch(sessionId)
+                const isResumeCancelled = () =>
+                    rt.disposed ||
+                    rt.deletedSessionIds.has(sessionId) ||
+                    !rt.inFlightResumes.has(sessionId) ||
+                    !isEpochValid(sessionId, startEpoch) ||
+                    rt.runs.has(sessionId) ||
+                    (isBrowserEnvironment() && isRemoteSessionRunActive(sessionId)) ||
+                    !useSessionStore.getState().sessions.some((s) => s.id === sessionId)
+
+                await ensureSessionLoaded(sessionId)
                 if (isResumeCancelled()) return null
-                const childRaw = useMessageStore.getState().getEntries(subAgent.sessionId)
-                const childWithPause = applyTurnPauseDelta(childRaw)
-                const childEntries = cleanUnfinishedEntries(childWithPause)
-                if (childEntries.length !== childRaw.length || childEntries.some((e, i) => e !== childRaw[i])) {
-                    useMessageStore.getState().replaceSessionEntries(subAgent.sessionId, childEntries, { historyMutation: 'truncate' })
+                const rawEntries = useMessageStore.getState().getEntries(sessionId)
+                const candidateSubAgents = useSubAgentStore.getState().agents.filter(
+                    (a) =>
+                        a.parentSessionId === sessionId &&
+                        !service.subAgents?.isLive?.(a.id) &&
+                        (allowedSubAgentSet === null || allowedSubAgentSet.has(a.id)) &&
+                        (allowedSubAgentSet !== null || a.executionMode === 'async'
+                            ? (a.status === 'running' || a.status === 'queued')
+                            : (a.status === 'running' || a.status === 'queued' || a.status === 'aborted')),
+                )
+
+                if (!isSessionResumable(rawEntries) && candidateSubAgents.length === 0) {
+                    return null
+                }
+
+                const entriesWithPause = applyTurnPauseDelta(rawEntries)
+                const entries = cleanUnfinishedEntries(entriesWithPause)
+                if (entries.length !== rawEntries.length || entries.some((e, i) => e !== rawEntries[i])) {
+                    useMessageStore.getState().replaceSessionEntries(sessionId, entries, { historyMutation: 'truncate' })
                     schedulePersist(true)
                 }
-            }
-            if (isResumeCancelled()) return null
 
-            const refreshedEntries = useMessageStore.getState().getEntries(sessionId)
-            const cleanedRefreshed = cleanUnfinishedEntries(refreshedEntries)
-            if (cleanedRefreshed.length !== refreshedEntries.length || cleanedRefreshed.some((e, i) => e !== refreshedEntries[i])) {
-                useMessageStore.getState().replaceSessionEntries(sessionId, cleanedRefreshed, { historyMutation: 'truncate' })
-                schedulePersist(true)
-            }
-
-            // The host binds before lazy SQLite hydration, so refresh it immediately
-            // before replaying a pending spawn call or resuming a child directly.
-            hydrateSubAgentHost(service)
-
-            if (!isSessionResumable(cleanedRefreshed)) {
-                // If parent session is not unfinished, resume any unfinished subagents under prepared host
-                const settings = resolveSettingsForSession(session)
-                const catalog = useModelCatalogStore.getState().models.slice()
-                const capturedProjectId = session.projectId ?? null
-                const capturedProjectPaths = resolveProjectPathsById(capturedProjectId)
-                const ac = new AbortController()
-                let prepResult: PrepareExecutionRunResult
-                try {
-                    prepResult = await prepareExecutionRun({
-                        service,
-                        sessionId: session.id,
-                        session,
-                        settings,
-                        catalog,
-                        workLocation: session.workLocation,
-                        projectPaths: capturedProjectPaths,
-                        branch: session.branch,
-                        environmentId: session.environmentId,
-                        scheduleId: session.scheduleId ?? null,
-                        signal: ac.signal,
-                        allowSetup: false,
-                        resumeSubAgentsOnly: true,
-                    })
-                } catch (error) {
-                    const aborted =
-                        ac.signal.aborted ||
-                        isAbortError(error) ||
-                        (error instanceof AgentPreflightError && error.code === 'aborted')
-                    if (!isResumeCancelled() && !aborted) {
-                        if (error instanceof AgentPreflightError && isEnhancementFailure(error.code)) {
-                            const failureRunId = createId()
-                            rememberHostedRunId(rt, failureRunId)
-                            const failure: Extract<AgentRunEvent, { type: 'error' }> = {
-                                type: 'error',
-                                sessionId,
-                                runId: failureRunId,
-                                message: String(i18n.t(error.i18nKey, { defaultValue: error.message })),
-                                preflightCode: error.code,
-                            }
-                            createAgentEventAdapter(useMessageStore).apply(failure)
-                            recordEnhancementFailure(failure)
-                            void getHostBridge()?.SessionBroadcastStreamEvent(
-                                sessionId,
-                                failureRunId,
-                                failure,
-                            )
-                            schedulePersist(true)
-                        }
-                        toastPreflight(error)
+                // Strictly load and re-verify child subagents before dispatching resume:
+                // skip unreadable or already-completed running/queued children (while preserving
+                // manual resume semantics for aborted sync subagents).
+                const unfinishedSubAgents: SubAgentRecord[] = []
+                for (const subAgent of candidateSubAgents) {
+                    let childRaw: ConversationEntry[]
+                    try {
+                        childRaw = await ensureSessionLoadedStrict(subAgent.sessionId)
+                    } catch {
+                        continue
                     }
-                    onRunFinish?.(false)
-                    return null
-                }
-                if (!prepResult.ok || !prepResult.prepared || isResumeCancelled()) {
-                    onRunFinish?.(false)
-                    return null
-                }
-                let anySubAgentFailed = false
-                for (const subAgent of unfinishedSubAgents) {
                     if (isResumeCancelled()) return null
-                    const childEntries = useMessageStore.getState().getEntries(subAgent.sessionId)
-                    if (service.subAgents) {
+                    if (
+                        (allowedSubAgentSet !== null ||
+                            subAgent.executionMode === 'async' ||
+                            subAgent.status === 'running' ||
+                            subAgent.status === 'queued') &&
+                        (subAgent.startHookState === 'rejected' ||
+                            !isSubAgentUnfinished(subAgent, childRaw))
+                    ) {
+                        continue
+                    }
+                    const childWithPause = applyTurnPauseDelta(childRaw)
+                    const childEntries = cleanUnfinishedEntries(childWithPause)
+                    if (childEntries.length !== childRaw.length || childEntries.some((e, i) => e !== childRaw[i])) {
+                        useMessageStore.getState().replaceSessionEntries(subAgent.sessionId, childEntries, { historyMutation: 'truncate' })
+                        schedulePersist(true)
+                    }
+                    unfinishedSubAgents.push(subAgent)
+                }
+                if (isResumeCancelled()) return null
+                if (!isSessionResumable(rawEntries) && unfinishedSubAgents.length === 0) {
+                    return null
+                }
+
+                const refreshedEntries = useMessageStore.getState().getEntries(sessionId)
+                const cleanedRefreshed = cleanUnfinishedEntries(refreshedEntries)
+                if (cleanedRefreshed.length !== refreshedEntries.length || cleanedRefreshed.some((e, i) => e !== refreshedEntries[i])) {
+                    useMessageStore.getState().replaceSessionEntries(sessionId, cleanedRefreshed, { historyMutation: 'truncate' })
+                    schedulePersist(true)
+                }
+
+                if (isBrowserEnvironment()) {
+                    const bridge = getHostBridge()
+                    if (!bridge?.SessionDelegateRun) {
+                        onRunFinish?.(false)
+                        return null
+                    }
+                    try {
+                        await flushPendingPersistence()
+                    } catch (error) {
+                        onRunFinish?.(false)
+                        throw error
+                    }
+                    if (isResumeCancelled()) {
+                        onRunFinish?.(false)
+                        return null
+                    }
+                    const optimisticRunId = `delegated-resume-${Date.now()}`
+                    useSessionRunStore.getState().setRun(sessionId, {
+                        sessionId,
+                        status: 'running',
+                        runId: optimisticRunId,
+                        clientId: 'browser-local',
+                        updatedAt: Date.now(),
+                    })
+                    try {
+                        await bridge.SessionDelegateRun({
+                            requestId: createId(),
+                            sessionId,
+                            text: '',
+                            action: 'resume',
+                        })
+                    } catch (error) {
+                        const current = useSessionRunStore.getState().activeRuns[sessionId]
+                        if (current?.runId === optimisticRunId) {
+                            useSessionRunStore.getState().clearRun(sessionId)
+                        }
+                        onRunFinish?.(false)
+                        throw error
+                    }
+                    return sessionId
+                }
+
+                // The host binds before lazy SQLite hydration, so refresh it immediately
+                // before replaying a pending spawn call or resuming a child directly.
+                hydrateSubAgentHost(service)
+
+                if (!isSessionResumable(cleanedRefreshed)) {
+                    // If parent session is not unfinished, resume any unfinished subagents under prepared host
+                    const ac = new AbortController()
+                    let resumePolicy: SessionRunPolicy | undefined
+                    if (HookProvider.hasBeforeSessionRunHooks()) {
+                        let policyOutcome: Awaited<ReturnType<typeof HookProvider.executeBeforeSessionRun>>
                         try {
-                            const subRes = await service.subAgents.resumeSubAgent(subAgent.id, {
+                            policyOutcome = await HookProvider.executeBeforeSessionRun({
+                                sessionId: session.id,
+                                payload: {
+                                    session: {
+                                        id: session.id,
+                                        botId: session.botId ?? null,
+                                        scheduleId: session.scheduleId ?? null,
+                                        title: session.title,
+                                        modelId: session.modelId,
+                                        reasoningEffort: session.reasoningEffort,
+                                    },
+                                    trigger: 'resume-subagents',
+                                    readOnlyPolicy: true,
+                                    botId: session.botId ?? null,
+                                },
                                 signal: ac.signal,
-                                entries: childEntries,
                             })
-                            if (subRes?.isError) {
-                                anySubAgentFailed = true
+                        } catch {
+                            onRunFinish?.(false)
+                            return null
+                        }
+                        if (!policyOutcome.continue || isResumeCancelled()) {
+                            void Promise.resolve(
+                                policyOutcome.sessionRunPolicy?.onRunFinish?.(false, policyOutcome.message ?? 'Blocked', { aborted: true }),
+                            ).catch(() => {})
+                            onRunFinish?.(false)
+                            return null
+                        }
+                        resumePolicy = policyOutcome.sessionRunPolicy
+                    }
+                    const isolateProjectContext =
+                        resumePolicy?.clearProjectContext === true || Boolean(resumePolicy?.botId) || Boolean(session.botId)
+                    const effectiveSessionForResume =
+                        resumePolicy?.modelId || resumePolicy?.reasoningEffort
+                            ? {
+                                  ...session,
+                                  ...(resumePolicy.modelId ? { modelId: resumePolicy.modelId } : {}),
+                                  ...(resumePolicy.reasoningEffort !== undefined
+                                      ? { reasoningEffort: resumePolicy.reasoningEffort }
+                                      : {}),
+                              }
+                            : session
+                    const settings = resolveSettingsForSession(effectiveSessionForResume)
+                    const catalog = useModelCatalogStore.getState().models.slice()
+                    const capturedProjectId = isolateProjectContext ? null : (session.projectId ?? null)
+                    const capturedProjectPaths = isolateProjectContext ? [] : resolveProjectPathsById(capturedProjectId)
+                    let policySettled = false
+                    const settleResumePolicy = (
+                        succeeded: boolean,
+                        errorMessage?: string,
+                        meta?: SessionRunFinishMeta,
+                    ) => {
+                        if (policySettled) return
+                        policySettled = true
+                        void Promise.resolve(
+                            resumePolicy?.onRunFinish?.(succeeded, errorMessage, meta),
+                        ).catch(() => {})
+                    }
+                    let prepResult: PrepareExecutionRunResult
+                    try {
+                        prepResult = await prepareExecutionRun({
+                            service,
+                            sessionId: session.id,
+                            session: effectiveSessionForResume,
+                            settings,
+                            catalog,
+                            workLocation: isolateProjectContext ? 'local' : session.workLocation,
+                            projectPaths: capturedProjectPaths,
+                            branch: isolateProjectContext ? null : session.branch,
+                            environmentId: isolateProjectContext ? null : session.environmentId,
+                            scheduleId: session.scheduleId ?? null,
+                            ...(resumePolicy?.workingDirectory !== undefined ? { workingDirectory: resumePolicy.workingDirectory } : {}),
+                            ...(resumePolicy?.allowedToolNames !== undefined ? { allowedToolNames: resumePolicy.allowedToolNames } : {}),
+                            ...(resumePolicy?.customSystemPrompt !== undefined ? { customSystemPrompt: resumePolicy.customSystemPrompt } : {}),
+                            ...(resumePolicy?.appendSystemPrompt !== undefined ? { appendSystemPrompt: resumePolicy.appendSystemPrompt } : {}),
+                            ...(resumePolicy?.ignoreGlobalSystemFiles ? { ignoreGlobalSystemFiles: true } : {}),
+                            ...(resumePolicy?.requestApproval !== undefined ? { requestApproval: resumePolicy.requestApproval } : {}),
+                            ...(resumePolicy?.subagentExecutionMode ? { subagentExecutionMode: resumePolicy.subagentExecutionMode } : {}),
+                            ...(resumePolicy?.ensureSubagentsEnabled ? { ensureSubagentsEnabled: true } : {}),
+                            ...(resumePolicy?.subagentRoles !== undefined ? { subagentRoles: resumePolicy.subagentRoles } : {}),
+                            signal: ac.signal,
+                            allowSetup: false,
+                            resumeSubAgentsOnly: true,
+                        })
+                    } catch (error) {
+                        const aborted =
+                            ac.signal.aborted ||
+                            isAbortError(error) ||
+                            (error instanceof AgentPreflightError && error.code === 'aborted')
+                        const errMsg = error instanceof Error ? error.message : String(error ?? 'Prepare failed')
+                        settleResumePolicy(false, errMsg, { aborted })
+                        if (!isResumeCancelled() && !aborted) {
+                            if (error instanceof AgentPreflightError && isEnhancementFailure(error.code)) {
+                                const failureRunId = createId()
+                                rememberHostedRunId(rt, failureRunId)
+                                const failure: Extract<AgentRunEvent, { type: 'error' }> = {
+                                    type: 'error',
+                                    sessionId,
+                                    runId: failureRunId,
+                                    message: String(i18n.t(error.i18nKey, { defaultValue: error.message })),
+                                    preflightCode: error.code,
+                                }
+                                createAgentEventAdapter(useMessageStore).apply(failure)
+                                recordEnhancementFailure(failure)
+                                void getHostBridge()?.SessionBroadcastStreamEvent(
+                                    sessionId,
+                                    failureRunId,
+                                    failure,
+                                )
+                                schedulePersist(true)
                             }
-                        } catch (e) {
-                            anySubAgentFailed = true
-                            console.error('Failed to resume subagent:', e)
+                            toastPreflight(error)
+                        }
+                        onRunFinish?.(false)
+                        return null
+                    }
+                    // Take ownership of the prepared generation snapshot IMMEDIATELY before any cancel check
+                    // so cancellation/early return always disposes the snapshot with zero lease leaks.
+                    const resumeLease = prepResult.prepared
+                        ? service.prepareSubAgentResume?.(session.id, prepResult.prepared)
+                        : undefined
+                    let anySubAgentFailed = false
+                    let cancelledDuringResume = false
+                    try {
+                        if (!prepResult.ok || !prepResult.prepared || isResumeCancelled()) {
+                            cancelledDuringResume = true
+                            return null
+                        }
+                        const asyncToResume = unfinishedSubAgents.filter(
+                            (subAgent) =>
+                                subAgent.executionMode === 'async' ||
+                                resumePolicy?.subagentExecutionMode === 'async',
+                        )
+                        const syncToResume = unfinishedSubAgents.filter(
+                            (subAgent) =>
+                                subAgent.executionMode !== 'async' &&
+                                resumePolicy?.subagentExecutionMode !== 'async',
+                        )
+                        const resolveFreshResumableSubAgent = (
+                            candidate: SubAgentRecord,
+                        ): { record: SubAgentRecord; entries: ConversationEntry[] } | null => {
+                            const latest = useSubAgentStore
+                                .getState()
+                                .agents.find((a) => a.id === candidate.id)
+                            if (!latest || service.subAgents?.isLive?.(latest.id)) {
+                                return null
+                            }
+                            if (latest.startHookState === 'rejected') {
+                                return null
+                            }
+                            const isManualAbortedSync =
+                                allowedSubAgentSet === null &&
+                                candidate.executionMode !== 'async' &&
+                                candidate.status === 'aborted' &&
+                                latest.executionMode !== 'async' &&
+                                latest.status === 'aborted'
+                            if (
+                                !isManualAbortedSync &&
+                                latest.status !== 'running' &&
+                                latest.status !== 'queued'
+                            ) {
+                                return null
+                            }
+                            const childEntries = useMessageStore
+                                .getState()
+                                .getEntries(latest.sessionId)
+                            if (
+                                !isManualAbortedSync &&
+                                !isSubAgentUnfinished(latest, childEntries)
+                            ) {
+                                return null
+                            }
+                            return { record: latest, entries: childEntries }
+                        }
+                        // Launch all detached async subagents first so each retains its own config & snapshot before returning.
+                        for (const subAgent of asyncToResume) {
+                            if (isResumeCancelled()) {
+                                cancelledDuringResume = true
+                                return null
+                            }
+                            const fresh = resolveFreshResumableSubAgent(subAgent)
+                            if (!fresh) continue
+                            if (service.subAgents) {
+                                try {
+                                    const subRes = await service.subAgents.resumeSubAgent(fresh.record.id, {
+                                        entries: fresh.entries,
+                                        background: true,
+                                        ...(resumeLease?.config ? { config: resumeLease.config } : {}),
+                                    })
+                                    if (subRes?.isError) {
+                                        anySubAgentFailed = true
+                                    }
+                                } catch (e) {
+                                    anySubAgentFailed = true
+                                    console.error('Failed to resume async subagent:', e)
+                                }
+                            }
+                        }
+                        for (const subAgent of syncToResume) {
+                            if (isResumeCancelled()) {
+                                cancelledDuringResume = true
+                                return null
+                            }
+                            const fresh = resolveFreshResumableSubAgent(subAgent)
+                            if (!fresh) continue
+                            if (service.subAgents) {
+                                try {
+                                    const subRes = await service.subAgents.resumeSubAgent(fresh.record.id, {
+                                        signal: ac.signal,
+                                        entries: fresh.entries,
+                                        ...(resumeLease?.config ? { config: resumeLease.config } : {}),
+                                    })
+                                    if (subRes?.isError) {
+                                        anySubAgentFailed = true
+                                    }
+                                } catch (e) {
+                                    anySubAgentFailed = true
+                                    console.error('Failed to resume subagent:', e)
+                                }
+                            }
+                        }
+                    } finally {
+                        resumeLease?.release()
+                        if (cancelledDuringResume) {
+                            settleResumePolicy(false, 'Resume cancelled or preflight failed', { aborted: true })
+                            onRunFinish?.(false)
                         }
                     }
+                    settleResumePolicy(!anySubAgentFailed, undefined, { aborted: false })
+                    onRunFinish?.(!anySubAgentFailed)
+                    return sessionId
                 }
-                onRunFinish?.(!anySubAgentFailed)
-                return sessionId
-            }
 
-            return runPreparedChat(sessionId, session, cleanedRefreshed, onRunFinish)
+                return await runPreparedChat(
+                    sessionId,
+                    session,
+                    cleanedRefreshed,
+                    onRunFinish,
+                    allowedSubAgentSet,
+                )
+            } finally {
+                if (rt.inFlightResumes.delete(sessionId)) {
+                    emit(rt)
+                }
+            }
         },
         [service, scopedSessionId],
     )
@@ -4825,7 +7401,21 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
             const session = sessionState.sessions.find((s) => s.id === sessionId)
             if (!session) return null
 
+            if (isBrowserEnvironment() && !getHostBridge()?.SessionDelegateRun) {
+                return null
+            }
+
+            const startEpoch = getSessionActionEpoch(sessionId)
+            const isRetryCancelled = () =>
+                rt.disposed ||
+                rt.deletedSessionIds.has(sessionId) ||
+                !isEpochValid(sessionId, startEpoch) ||
+                rt.runs.has(sessionId) ||
+                (isBrowserEnvironment() && isRemoteSessionRunActive(sessionId)) ||
+                !useSessionStore.getState().sessions.some((s) => s.id === sessionId)
+
             await ensureSessionLoaded(sessionId)
+            if (isRetryCancelled()) return null
             const rawEntries = useMessageStore.getState().getEntries(sessionId)
             if (rawEntries.length === 0) return null
 
@@ -4877,6 +7467,41 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
                 .getState()
                 .replaceSessionEntries(sessionId, refreshedEntries, { historyMutation: 'truncate' })
             schedulePersist(true)
+
+            if (isBrowserEnvironment()) {
+                const bridge = getHostBridge()
+                if (!bridge?.SessionDelegateRun) {
+                    return null
+                }
+                await flushPendingPersistence()
+                if (isRetryCancelled()) {
+                    return null
+                }
+                const optimisticRunId = `delegated-retry-${Date.now()}`
+                useSessionRunStore.getState().setRun(sessionId, {
+                    sessionId,
+                    status: 'running',
+                    runId: optimisticRunId,
+                    clientId: 'browser-local',
+                    updatedAt: Date.now(),
+                })
+                try {
+                    await bridge.SessionDelegateRun({
+                        requestId: createId(),
+                        sessionId,
+                        text: '',
+                        action: 'resume',
+                    })
+                } catch (error) {
+                    const current = useSessionRunStore.getState().activeRuns[sessionId]
+                    if (current?.runId === optimisticRunId) {
+                        useSessionRunStore.getState().clearRun(sessionId)
+                    }
+                    throw error
+                }
+                return sessionId
+            }
+
             hydrateSubAgentHost(service)
 
             return runPreparedChat(sessionId, session, refreshedEntries)
@@ -4898,6 +7523,7 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
                     void queueDelegateRun(rt, req)
                 }
             }
+            void hydratePendingSubAgentCallbacks(rt)
             if (!isBrowserEnvironment()) {
                 void (async () => {
                     try {
@@ -4937,6 +7563,8 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
                 resumeSession: async (targetSessionId: string) => {
                     return await resumeSession(targetSessionId)
                 },
+                isSubAgentLive: (agentId: string) =>
+                    Boolean(service.subAgents?.isLive?.(agentId)),
                 approveTool,
                 rejectTool,
                 dequeueMessage: (sId: string, mId: string) => {

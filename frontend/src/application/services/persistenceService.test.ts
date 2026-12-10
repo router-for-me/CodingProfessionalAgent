@@ -26,6 +26,7 @@ import {
   detectEntriesPersistUrgency,
   disposePersistence,
   ensureSessionLoaded,
+  ensureSessionLoadedStrict,
   flushPendingPersistence,
   hydrateEmptySessionFromDisk,
   invalidateSessionDiskCache,
@@ -5264,6 +5265,84 @@ describe('persist pure helpers', () => {
       await flushPendingPersistence()
       await flushWrites()
       expect(writtenState?.settings?.systemPromptEnhancement.appliedModelIds).toBeNull()
+    })
+  })
+
+  describe('async subagent & callback metadata persistence round-trip', () => {
+    it('preserves UserEntry callback/trigger/toolCall fields and SubAgentRecord executionMode/triggerOrigin/startHookState across save/load', async () => {
+      const persistedBySession = new Map<string, any>()
+      setHostBridge({
+        SessionSet: vi.fn(async (sid: string, payload: any) => {
+          persistedBySession.set(sid, JSON.parse(JSON.stringify(payload)))
+        }),
+        SessionGet: vi.fn(async (sid: string) => {
+          const data = persistedBySession.get(sid)
+          return data ? JSON.parse(JSON.stringify(data)) : null
+        }),
+      } as any)
+
+      const userEntry: ConversationEntry = {
+        id: 'u-cb-rt-1',
+        sessionId: 'sess-rt-1',
+        createdAt: 1000,
+        kind: 'user',
+        version: 1,
+        visibility: 'internal',
+        turnVisibility: 'visible',
+        runTrigger: 'subagent-callback',
+        pendingStatus: 'queue',
+        subagentCallbackDeliveryIds: ['sa-turn:sa-1:a-1', 'sa-turn:sa-2:a-2'],
+        parentToolCallId: 'tc-send-42',
+        content: [{ type: 'text', text: '[Subagent Completed]' }],
+      }
+      const subAgent = {
+        id: 'sa-rt-1',
+        name: 'WorkerRT',
+        color: '#fff',
+        icon: 'sparkle' as const,
+        parentSessionId: 'sess-rt-1',
+        parentToolCallId: 'tc-spawn-1',
+        sessionId: 'sa-rt-1',
+        modelId: 'gpt-6.2-sol',
+        status: 'running' as const,
+        executionMode: 'async' as const,
+        triggerOrigin: 'internal' as const,
+        startHookState: 'pending' as const,
+        createdAt: 1000,
+        updatedAt: 1001,
+      }
+
+      const { saveSessionData } = await import('./persistenceService')
+      await saveSessionData('sess-rt-1', [userEntry], [subAgent])
+      const loaded = await loadSessionData('sess-rt-1')
+      expect(loaded).not.toBeNull()
+      expect(loaded!.entries[0]).toMatchObject({
+        id: 'u-cb-rt-1',
+        visibility: 'internal',
+        turnVisibility: 'visible',
+        runTrigger: 'subagent-callback',
+        pendingStatus: 'queue',
+        subagentCallbackDeliveryIds: ['sa-turn:sa-1:a-1', 'sa-turn:sa-2:a-2'],
+        parentToolCallId: 'tc-send-42',
+      })
+      expect(loaded!.subAgents?.[0]).toMatchObject({
+        id: 'sa-rt-1',
+        executionMode: 'async',
+        triggerOrigin: 'internal',
+        startHookState: 'pending',
+      })
+    })
+
+    it('re-throws SessionGet transport/storage errors from ensureSessionLoadedStrict instead of returning []', async () => {
+      setHostBridge({
+        SessionGet: vi.fn(async () => {
+          throw new Error('SQLite disk I/O error')
+        }),
+      } as any)
+
+      await expect(ensureSessionLoadedStrict('sess-strict-fail')).rejects.toThrow(
+        'SQLite disk I/O error',
+      )
     })
   })
 })

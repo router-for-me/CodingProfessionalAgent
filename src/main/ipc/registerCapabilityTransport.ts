@@ -346,6 +346,10 @@ const STANDARD_CAPABILITY_EVENTS: ReadonlyArray<{ event: string; capability: str
     { event: 'projects:updated', capability: 'projects.read' },
     { event: 'schedule:updated', capability: 'schedule.read' },
     { event: 'schedule:triggered', capability: 'schedule.read' },
+    { event: 'bot:updated', capability: 'bot.read' },
+    { event: 'bot:due', capability: 'bot.read' },
+    { event: 'bot:abort-run', capability: 'bot.read' },
+    { event: 'notification:system-alert', capability: 'notification.show' },
     // Operational native stream used by PTY/process/websocket capability clients.
     { event: 'native-event', capability: 'pty.spawn' },
     { event: 'update:status-changed', capability: 'system.update' },

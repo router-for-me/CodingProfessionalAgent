@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 import { useParams, useNavigate } from '@tanstack/react-router'
 import {
     ExtensionSlot,
     useActiveRun,
     useAgentRunState,
     useChatMessageService,
+    useChatRenderers,
     useDisplayMessages,
     useHostServices,
     useIsBuildingSystemPrompt,
@@ -15,7 +16,10 @@ import {
     useWorktreeSetup,
 } from '@cpa/plugin-ui'
 import type { DisplayMessage } from '../types.js'
-import { MessageList } from './MessageList.js'
+import {
+    findLastVisibleBotAssistantMessageId,
+    MessageList,
+} from './MessageList.js'
 
 export interface ChatViewProps {
     sessionId?: string
@@ -61,6 +65,60 @@ export function ChatView(props: ChatViewProps) {
     const isRemoteRunning = Boolean(activeRun && activeRun.status !== 'idle')
     const isLocalRunning = Boolean(isStreaming)
     const isRunActive = isLocalRunning || isRemoteRunning
+    const rawEntries = chatService?.getEntries?.(sessionId) ?? []
+    const isInternalPreparationNotice = (candidate: {
+        kind?: string
+        visibility?: string
+        content?: Array<{ type?: string; text?: string }>
+    }): boolean => {
+        if (candidate.kind !== 'user' || candidate.visibility !== 'internal') return false
+        const content = candidate.content
+        if (!Array.isArray(content) || content.length !== 1) return false
+        const first = content[0]
+        return first?.type === 'text' && typeof first.text === 'string' && first.text.trimStart().startsWith('[System notice]')
+    }
+
+    const isSilentInternalTurn = (() => {
+        if (!isRunActive) return false
+        let activeEntry:
+            | {
+                  id?: string
+                  kind?: string
+                  visibility?: string
+                  pendingStatus?: string
+                  content?: Array<{ type?: string; text?: string }>
+              }
+            | undefined
+        for (let index = rawEntries.length - 1; index >= 0; index -= 1) {
+            const candidate = rawEntries[index] as
+                | {
+                      id?: string
+                      kind?: string
+                      visibility?: string
+                      pendingStatus?: string
+                      content?: Array<{ type?: string; text?: string }>
+                  }
+                | undefined
+            if (!candidate) continue
+            if (candidate.kind === 'toolResult' || candidate.kind === 'compaction') continue
+            if (candidate.kind === 'user' && candidate.pendingStatus) continue
+            // Runtime preparation notices are injected mid-turn and do not make a visible user turn silent.
+            if (isInternalPreparationNotice(candidate)) continue
+            activeEntry = candidate
+            break
+        }
+        if (activeEntry?.visibility !== 'internal') return false
+        const lastVisible = messages[messages.length - 1]
+        if (
+            activeEntry.kind === 'assistant' &&
+            lastVisible &&
+            lastVisible.kind === 'message' &&
+            lastVisible.id === activeEntry.id
+        ) {
+            return false
+        }
+        return true
+    })()
 
     const [worktreeRestart, setWorktreeRestart] = useState<WorktreeRestartState>()
     const isRestartingWorktree = worktreeRestart !== undefined
@@ -268,14 +326,36 @@ export function ChatView(props: ChatViewProps) {
         [chatService, services, sessionId, t],
     )
 
+    const chatRenderers = useChatRenderers()
     const currentSession = sessions.find((item) => item.id === sessionId)
+    const isBotSession = Boolean(currentSession?.botId)
     const isCurrentSessionUnread = Boolean(currentSession?.unread)
     const isCurrentSessionManuallyMarkedUnread = Boolean(
         services?.sessions?.isManuallyMarkedUnread?.(sessionId),
     )
+    const unreadRevealRequest = useSyncExternalStore(
+        useCallback(
+            (onStoreChange) =>
+                services?.sessions?.subscribe?.(() => onStoreChange()) ?? (() => {}),
+            [services],
+        ),
+        () =>
+            sessionId
+                ? services?.sessions?.getUnreadRevealRequest?.(sessionId)
+                : undefined,
+        () => undefined,
+    )
+    const [loadedSessionId, setLoadedSessionId] = useState<string | null>(() =>
+        typeof chatService?.ensureSessionLoaded === 'function'
+            ? null
+            : sessionId || null,
+    )
 
     useEffect(() => {
-        if (!sessionId) return
+        if (!sessionId) {
+            setLoadedSessionId(null)
+            return
+        }
         const session = services?.sessions?.getSnapshot?.()?.find((item) => item.id === sessionId)
         if (session && session.archivedAt !== undefined) {
             if (services?.navigation?.navigate) {
@@ -290,7 +370,22 @@ export function ChatView(props: ChatViewProps) {
             services?.sessions?.markRead?.(sessionId)
             chatService?.schedulePersist?.(true)
         }
-        void chatService?.ensureSessionLoaded?.(sessionId)
+        if (typeof chatService?.ensureSessionLoaded !== 'function') {
+            setLoadedSessionId(sessionId)
+            return
+        }
+        let cancelled = false
+        setLoadedSessionId(null)
+        void Promise.resolve(chatService.ensureSessionLoaded(sessionId))
+            .catch(() => undefined)
+            .finally(() => {
+                if (!cancelled) {
+                    setLoadedSessionId(sessionId)
+                }
+            })
+        return () => {
+            cancelled = true
+        }
     }, [sessionId])
 
     useEffect(() => {
@@ -299,6 +394,41 @@ export function ChatView(props: ChatViewProps) {
             chatService?.schedulePersist?.(true)
         }
     }, [sessionId, isCurrentSessionUnread, isCurrentSessionManuallyMarkedUnread])
+
+    useEffect(() => {
+        if (!sessionId || !isBotSession) return
+        if (loadedSessionId !== sessionId) return
+        // Preserve the pre-unread baseline until the pending unread reveal is handled.
+        if (unreadRevealRequest) return
+        const lastVisibleAssistantId = findLastVisibleBotAssistantMessageId(
+            messages as DisplayMessage[],
+            toolOverlays,
+            chatRenderers,
+        )
+        if (lastVisibleAssistantId) {
+            services?.sessions?.setLastReadAssistantMessageId?.(
+                sessionId,
+                lastVisibleAssistantId,
+            )
+        }
+    }, [
+        sessionId,
+        isBotSession,
+        loadedSessionId,
+        unreadRevealRequest,
+        messages,
+        toolOverlays,
+        chatRenderers,
+        services,
+    ])
+
+    const handleConsumeUnreadReveal = useCallback(
+        (nonce: number) => {
+            if (!sessionId) return
+            services?.sessions?.consumeUnreadRevealRequest?.(sessionId, nonce)
+        },
+        [services, sessionId],
+    )
 
     const approveTool = useCallback(
         (toolId: string) => {
@@ -320,6 +450,10 @@ export function ChatView(props: ChatViewProps) {
             <div className="flex-1 min-h-0">
                 <MessageList
                     sessionKey={sessionId}
+                    isBotSession={isBotSession}
+                    unreadRevealRequest={isBotSession ? unreadRevealRequest : undefined}
+                    isSessionReady={loadedSessionId === sessionId}
+                    onConsumeUnreadReveal={handleConsumeUnreadReveal}
                     messages={messages as DisplayMessage[]}
                     worktreeSetup={worktreeSetup}
                     onRetryWorktreeSetup={handleRetryWorktree}
@@ -328,16 +462,17 @@ export function ChatView(props: ChatViewProps) {
                     onToggleWorktreeSetupDetails={handleToggleWorktreeDetails}
                     onApproveTool={approveTool}
                     onRejectTool={rejectTool}
-                    onEditMessage={handleEditMessage}
+                    onEditMessage={isBotSession && isRunActive ? undefined : handleEditMessage}
                     onRetryMessage={handleRetryMessage}
                     onForkMessage={handleForkMessage}
                     onExecuteHook={handleExecuteHook}
                     toolOverlays={toolOverlays}
                     compactActivity
-                    isRunActive={isRunActive || isRestartingWorktree}
+                    isRunActive={(isRunActive && !isSilentInternalTurn) || isRestartingWorktree}
+                    suppressPendingPlaceholder={isSilentInternalTurn}
                     activeTurnStartedAt={worktreeRestart?.startedAt}
-                    isCompacting={isCompacting}
-                    isBuildingSystemPrompt={isBuildingSystemPrompt}
+                    isCompacting={isCompacting && !isSilentInternalTurn}
+                    isBuildingSystemPrompt={isBuildingSystemPrompt && !isSilentInternalTurn}
                     contentTestId="message-list-content"
                 />
             </div>

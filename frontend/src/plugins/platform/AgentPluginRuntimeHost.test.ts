@@ -202,7 +202,10 @@ describe('AgentPluginRuntimeHost lifecycle, capabilities, and SPI integration', 
         await host.activateAll()
         expect(host.isPluginActive('cpa.core.hooks')).toBe(true)
 
-        const hookContributions = host.contributionRegistry.list<HookContribution>('hook').map((item) => item.value)
+        const hookContributions = host.contributionRegistry
+            .list<HookContribution>('hook')
+            .filter((item) => item.owner.id === 'cpa.core.hooks')
+            .map((item) => item.value)
         expect(hookContributions).toHaveLength(11)
 
         const events = hookContributions.map((h) => h.event).sort()

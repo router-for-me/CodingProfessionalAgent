@@ -996,6 +996,50 @@ describe('ComposerContainer Integration', () => {
         expect(composerDraftsState[`session:${s1}`]).toBe('Keep draft on early reject')
     })
 
+    it('does not show Stop button or abort Bot session on composer:stop while Bot is running in background', async () => {
+        const user = userEvent.setup()
+        let releaseHold: () => void = () => {}
+        mockAgent.streamHold = new Promise<void>((resolve) => {
+            releaseHold = resolve
+        })
+
+        const botSessionId = 'bot-session-bg-run'
+        setPathname(`/chat/${botSessionId}`)
+        sessionsState = [
+            {
+                id: botSessionId,
+                botId: 'bot-bg-1',
+                title: 'Background Monitor Bot',
+                pinned: false,
+                createdAt: Date.now(),
+                updatedAt: Date.now(),
+            },
+        ]
+        notifySessions()
+
+        render(<ComposerContainer />)
+
+        const textarea = screen.getByTestId('composer-input')
+        await user.type(textarea, 'Initial Bot message')
+        await user.keyboard('{Enter}')
+
+        await waitFor(() => {
+            expect(mockAgent.streamChatCalls).toHaveLength(1)
+        })
+        expect(mockAgent.streamChatCalls[0]?.followUpMode).toBe('queue')
+
+        // Even while running, button remains Send (disabled when empty) and Stop button never appears
+        expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
+        expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+
+        // Emitting composer:stop (e.g. ESC shortcut) must NOT stop the running Bot
+        rendererEventBus.emit('composer:stop')
+        expect(mockServices.chatMessages.stop).not.toHaveBeenCalled()
+        expect(mockAgent.abortCalls).toHaveLength(0)
+
+        releaseHold()
+    })
+
     it('returns null when route is not home or chat', () => {
         setPathname('/scheduled')
         const { container } = render(<ComposerContainer />)

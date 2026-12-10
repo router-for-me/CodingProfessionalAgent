@@ -396,6 +396,53 @@ describe('AppShell host slot skeleton', () => {
         expect(screen.queryByTestId('pinned-summary')).not.toBeInTheDocument()
     })
 
+    it('hides pinned-summary and pinned-summary-toggle on bot sessions and restores them on normal sessions', () => {
+        useSessionStore.setState({
+            sessions: [
+                {
+                    id: 'bot-sess-1',
+                    title: 'Health Bot',
+                    botId: 'bot-1',
+                    pinned: false,
+                    createdAt: 1,
+                    updatedAt: 1,
+                },
+                {
+                    id: 'normal-sess-1',
+                    title: 'Normal Chat',
+                    pinned: false,
+                    createdAt: 2,
+                    updatedAt: 2,
+                },
+            ],
+        })
+
+        // Start on a bot session with right sidebar collapsed (WindowToolbar hosts the toggle)
+        mockPathname = '/chat/bot-sess-1'
+        useUiStore.setState({ pinnedSummaryVisible: true, rightSidebarCollapsed: true })
+
+        const { rerender } = render(<AppShell />)
+
+        expect(useUiStore.getState().pinnedSummaryVisible).toBe(false)
+        expect(screen.queryByTestId('pinned-summary-toggle')).not.toBeInTheDocument()
+        expect(screen.queryByTestId('pinned-summary')).not.toBeInTheDocument()
+
+        // Also stays hidden on a bot session when right sidebar is open (MainTitleBar hosts the toggle)
+        act(() => {
+            useUiStore.setState({ pinnedSummaryVisible: true, rightSidebarCollapsed: false })
+        })
+        expect(screen.queryByTestId('pinned-summary-toggle')).not.toBeInTheDocument()
+        expect(screen.queryByTestId('pinned-summary')).not.toBeInTheDocument()
+
+        // Switch to a normal session -> both pinned-summary-toggle and pinned-summary appear again
+        mockPathname = '/chat/normal-sess-1'
+        rerender(<AppShell />)
+
+        expect(useUiStore.getState().pinnedSummaryVisible).toBe(true)
+        expect(screen.getByTestId('pinned-summary-toggle')).toBeInTheDocument()
+        expect(screen.getByTestId('pinned-summary')).toBeInTheDocument()
+    })
+
     it('does NOT open pinned summary, left sidebar, or bottom panel by default on mobile browser when switching sessions', () => {
         const originalUserAgent = navigator.userAgent
         try {

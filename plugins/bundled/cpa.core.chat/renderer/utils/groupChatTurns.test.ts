@@ -164,6 +164,7 @@ describe('mergeAssistantTurn', () => {
       10,
     )
     expect(merged.createdAt).toBe(10)
+    expect(merged.lastMessageCreatedAt).toBe(40)
     expect((merged as any).completedAt).toBe(80)
     expect(merged.status).toBe('done')
     expect(merged.parts).toHaveLength(3)
@@ -235,5 +236,20 @@ describe('mergeAssistantTurn', () => {
     const merged = mergeAssistantTurn(aTurn.items.map((i: any) => i.message), aTurn.startedAt)
     expect(merged.createdAt).toBe(1000)
     expect((merged as any).completedAt).toBe(5000)
+  })
+
+  it('splits consecutive assistant messages when turnBoundaryId changes across hidden internal triggers', () => {
+    const messages: DisplayMessage[] = [
+      user('u1', 1000),
+      assistant('a-reply', 1100, 'done', { content: 'Direct reply' }),
+      assistant('a-notify-1', 2000, 'done', { content: '', turnBoundaryId: 'u-wake-1' }),
+      assistant('a-notify-2', 3000, 'done', { content: '', turnBoundaryId: 'u-wake-2' }),
+    ]
+
+    const turns = groupChatTurns(messages)
+    expect(turns.map((t) => t.type)).toEqual(['user', 'assistant', 'assistant', 'assistant'])
+    expect(turns[1]).toMatchObject({ type: 'assistant', startedAt: 1000 })
+    expect(turns[2]).toMatchObject({ type: 'assistant', startedAt: 2000 })
+    expect(turns[3]).toMatchObject({ type: 'assistant', startedAt: 3000 })
   })
 })

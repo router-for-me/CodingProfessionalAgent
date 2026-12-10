@@ -74,6 +74,18 @@ export const RENDERER_CAPABILITY_DESCRIPTORS: readonly RendererCapabilityDescrip
     { name: 'ScheduleSettleRun', method: 'schedule:settleRun', capability: 'schedule.manage' },
     { name: 'ScheduleRecoverRun', method: 'schedule:recoverRun', capability: 'schedule.manage' },
 
+    // Bot
+    { name: 'BotList', method: 'bot:list', capability: 'bot.read' },
+    { name: 'BotGet', method: 'bot:get', capability: 'bot.read' },
+    { name: 'BotCreate', method: 'bot:create', capability: 'bot.write' },
+    { name: 'BotUpdate', method: 'bot:update', capability: 'bot.write' },
+    { name: 'BotPause', method: 'bot:pause', capability: 'bot.manage' },
+    { name: 'BotResume', method: 'bot:resume', capability: 'bot.manage' },
+    { name: 'BotDelete', method: 'bot:delete', capability: 'bot.write' },
+    { name: 'BotSetTimer', method: 'bot:setTimer', capability: 'bot.manage' },
+    { name: 'BotClaimRun', method: 'bot:claimRun', capability: 'bot.manage' },
+    { name: 'BotSettleRun', method: 'bot:settleRun', capability: 'bot.manage' },
+
     // Sessions
     { name: 'SessionGet', method: 'session:get', capability: 'sessions.read' },
     { name: 'SessionSet', method: 'session:set', capability: 'sessions.write' },
@@ -108,6 +120,7 @@ export const RENDERER_CAPABILITY_DESCRIPTORS: readonly RendererCapabilityDescrip
     // Notification & Badge
     { name: 'NotificationTaskCompleted', method: 'notification:taskCompleted', capability: 'notification.show' },
     { name: 'NotificationAskRequested', method: 'notification:askRequested', capability: 'notification.show' },
+    { name: 'NotificationSystemAlert', method: 'notification:systemAlert', capability: 'notification.show' },
     { name: 'NotificationClearBadge', method: 'notification:clearBadge', capability: 'notification.manage' },
     { name: 'NotificationRegisterClient', method: 'notification:registerClient', capability: 'notification.manage' },
     { name: 'NotificationUnregisterClient', method: 'notification:unregisterClient', capability: 'notification.manage' },

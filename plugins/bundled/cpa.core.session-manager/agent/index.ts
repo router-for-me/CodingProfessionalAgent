@@ -70,6 +70,7 @@ export const sessionManagerAgentEntry = definePluginEntry({
                             ? { ...(ctx?.services ?? {}), sessions: sessionsService }
                             : ctx?.services,
                         capabilityClient: context.capabilityClient,
+                        preserveTitle: ctx?.preserveTitle === true,
                     })
                 },
             },

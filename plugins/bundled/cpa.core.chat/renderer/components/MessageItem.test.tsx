@@ -7,6 +7,7 @@ import type { DisplayChatMessage } from '../types.js'
 import {
   AssistantMessageRenderer,
   AssistantText,
+  formatExactDateTime,
   MessageItem,
   UserMessageRenderer,
 } from './MessageItem.js'
@@ -1150,6 +1151,877 @@ export FOO=bar
     expect(inlineCodes).toContain('line1 $$ line2')
     expect(inlineCodes).toContain('bq1 $$ bq2')
     expect(inlineCodes).toContain('li1 $$ li2')
+  })
+
+  it('renders standalone plugin chat renderer parts visibly even when a completed turn is collapsed under compactActivity', () => {
+    const StandaloneCard = ({ part }: { part: any }) => (
+      <div data-testid="standalone-notify-card">{part.args?.message}</div>
+    )
+    const services = {
+      rendererContributions: {
+        getChatRenderers: () => [
+          {
+            id: 'standalone-notify',
+            target: 'part',
+            priority: 40,
+            groupKey: 'standalone',
+            matches: (part: any) =>
+              part?.type === 'tool_call' && part?.name === 'bot_notify_user',
+            component: StandaloneCard,
+          },
+        ],
+        subscribeChatRenderers: () => () => {},
+      },
+    }
+    render(
+      <HostServicesProvider services={services as any}>
+        <MessageItem
+          compactActivity
+          message={{
+            id: 'a-done-standalone',
+            sessionId: 's-1',
+            role: 'assistant',
+            status: 'done',
+            content: '',
+            createdAt: 1000,
+            parts: [
+              {
+                type: 'tool_call',
+                id: 'tc-standalone-1',
+                name: 'bot_notify_user',
+                args: { message: 'Actionable alert survives reopen' },
+                status: 'done',
+              },
+            ],
+          } as any}
+        />
+      </HostServicesProvider>,
+    )
+    expect(screen.getByTestId('standalone-notify-card')).toHaveTextContent(
+      'Actionable alert survives reopen',
+    )
+  })
+
+  it('renders Bot assistant replies inside a left-aligned bubble and hides assistant-message-actions', () => {
+    const { container } = render(
+      <HostServicesProvider services={{} as any}>
+        <MessageItem
+          compactActivity
+          isBotSession
+          message={{
+            kind: 'message',
+            id: 'a-bot-1',
+            sessionId: 'bot-sess-1',
+            role: 'assistant',
+            status: 'done',
+            content: 'Everything looks healthy.',
+            createdAt: 1000,
+            completedAt: 2000,
+            parts: [
+              { type: 'thinking', thinking: 'Internal reasoning' },
+              { type: 'text', text: 'Everything looks healthy.' },
+            ],
+          } as any}
+        />
+      </HostServicesProvider>,
+    )
+
+    const bubble = screen.getByTestId('bot-message-bubble')
+    expect(bubble).toBeInTheDocument()
+    expect(bubble).toHaveAttribute('tabindex', '0')
+    expect(bubble).toHaveTextContent('Everything looks healthy.')
+    expect(bubble.className).toContain('bg-[var(--bg-elevated)]')
+    expect(bubble.className).toContain('rounded-[var(--radius-card)]')
+    expect(bubble.className).toContain('border-[var(--border-subtle)]')
+    expect(container.firstElementChild?.className).toContain('items-start')
+    expect(screen.queryByTestId('assistant-message-actions')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('turn-header')).not.toBeInTheDocument()
+  })
+
+  it('wraps standalone Bot notification cards and streaming Bot states inside the left-aligned bubble without actions', () => {
+    const StandaloneCard = ({ part }: { part: any }) => (
+      <div data-testid="standalone-notify-card">{part.args?.message}</div>
+    )
+    const services = {
+      sessions: {
+        getSnapshot: () => [{ id: 'bot-sess-2', botId: 'bot-2', title: 'Monitor' }],
+      },
+      rendererContributions: {
+        getChatRenderers: () => [
+          {
+            id: 'bot-notify-card',
+            target: 'part',
+            priority: 40,
+            groupKey: 'standalone',
+            matches: (part: any) =>
+              part?.type === 'tool_call' && part?.name === 'bot_notify_user',
+            component: StandaloneCard,
+          },
+        ],
+        subscribeChatRenderers: () => () => {},
+      },
+    }
+
+    render(
+      <HostServicesProvider services={services as any}>
+        <MessageItem
+          compactActivity
+          message={{
+            kind: 'message',
+            id: 'a-bot-notify',
+            sessionId: 'bot-sess-2',
+            role: 'assistant',
+            status: 'done',
+            content: '',
+            createdAt: 1000,
+            parts: [
+              {
+                type: 'tool_call',
+                id: 'tc-notify-bot',
+                name: 'bot_notify_user',
+                args: { message: 'Deploy completed' },
+                status: 'done',
+              },
+            ],
+          } as any}
+        />
+        <MessageItem
+          compactActivity
+          isBotSession
+          message={{
+            kind: 'message',
+            id: 'a-bot-streaming',
+            sessionId: 'bot-sess-2',
+            role: 'assistant',
+            status: 'streaming',
+            content: '',
+            createdAt: 2000,
+            parts: [],
+          } as any}
+        />
+      </HostServicesProvider>,
+    )
+
+    const bubbles = screen.getAllByTestId('bot-message-bubble')
+    expect(bubbles).toHaveLength(2)
+    expect(bubbles[0]).toContainElement(screen.getByTestId('standalone-notify-card'))
+    expect(bubbles[0]).toHaveTextContent('Deploy completed')
+    expect(bubbles[1]).toContainElement(screen.getByTestId('bot-processing-indicator'))
+    expect(screen.getAllByTestId('bot-processing-dot')).toHaveLength(3)
+    expect(screen.queryByTestId('turn-header')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('assistant-message-actions')).not.toBeInTheDocument()
+  })
+
+  it('shows three-dot background processing indicator inside bot-message-bubble even when compactActivity is false', () => {
+    render(
+      <HostServicesProvider services={{} as any}>
+        <MessageItem
+          compactActivity={false}
+          isBotSession
+          message={{
+            kind: 'message',
+            id: 'a-bot-noncompact-stream',
+            sessionId: 'bot-sess-nc',
+            role: 'assistant',
+            status: 'streaming',
+            content: '',
+            createdAt: 1000,
+            parts: [],
+          } as any}
+        />
+      </HostServicesProvider>,
+    )
+
+    const bubble = screen.getByTestId('bot-message-bubble')
+    const indicator = screen.getByTestId('bot-processing-indicator')
+    expect(bubble).toContainElement(indicator)
+    expect(screen.getAllByTestId('bot-processing-dot')).toHaveLength(3)
+    expect(screen.queryByTestId('turn-header')).not.toBeInTheDocument()
+    expect(indicator).toHaveAttribute('role', 'status')
+    expect(bubble.textContent?.trim().length).toBeGreaterThan(0)
+  })
+
+  it('hides streaming TurnHeader at the top of bot-message-bubble while visible Bot content is streaming', () => {
+    render(
+      <HostServicesProvider services={{} as any}>
+        <MessageItem
+          compactActivity
+          isBotSession
+          message={{
+            kind: 'message',
+            id: 'a-bot-streaming-visible',
+            sessionId: 'bot-sess-visible',
+            role: 'assistant',
+            status: 'streaming',
+            content: 'Checking cluster status...',
+            createdAt: 1000,
+            parts: [
+              {
+                type: 'tool_call',
+                id: 'tc-bot-read',
+                name: 'read',
+                args: { path: '/tmp/status.log' },
+                status: 'running',
+              },
+              { type: 'text', text: 'Checking cluster status...' },
+            ],
+          } as any}
+        />
+      </HostServicesProvider>,
+    )
+
+    const bubble = screen.getByTestId('bot-message-bubble')
+    expect(bubble).toHaveTextContent('Checking cluster status...')
+    expect(bubble).not.toHaveTextContent('status.log')
+    expect(screen.queryByTestId('tool-activity-stack')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('turn-header')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('bot-processing-indicator')).not.toBeInTheDocument()
+  })
+
+  it('keeps three-dot processing indicator and hides all tool calls in Bot sessions when streaming has no body text yet', () => {
+    const services = {
+      rendererContributions: {
+        getChatRenderers: () => [
+          {
+            id: 'bot-notify-card',
+            target: 'part',
+            priority: 40,
+            groupKey: 'standalone',
+            matches: (part: any) =>
+              part?.type === 'tool_call' && part?.name === 'bot_notify_user',
+            component: ({ part }: { part: any }) =>
+              part?.args?.message ? (
+                <div data-testid="standalone-notify-card">{part.args.message}</div>
+              ) : null,
+          },
+        ],
+        subscribeChatRenderers: () => () => {},
+      },
+    }
+
+    const toolOnlyStreamingMessage = {
+      kind: 'message',
+      id: 'a-bot-tools-only-stream',
+      sessionId: 'bot-sess-tools',
+      role: 'assistant',
+      status: 'streaming',
+      content: '',
+      createdAt: 1000,
+      parts: [
+        { type: 'thinking', thinking: 'Inspecting logs...' },
+        {
+          type: 'tool_call',
+          id: 'tc-bash-1',
+          name: 'bash',
+          args: { command: 'uptime' },
+          status: 'running',
+        },
+        {
+          type: 'tool_call',
+          id: 'tc-spawn-1',
+          name: 'spawn_agent',
+          args: { name: 'helper', prompt: 'Check node' },
+          status: 'running',
+        },
+        {
+          type: 'tool_call',
+          id: 'tc-notify-pending',
+          name: 'bot_notify_user',
+          args: {},
+          status: 'running',
+        },
+      ],
+    } as any
+
+    const { rerender } = render(
+      <HostServicesProvider services={services as any}>
+        <MessageItem
+          compactActivity
+          isBotSession
+          message={toolOnlyStreamingMessage}
+        />
+      </HostServicesProvider>,
+    )
+
+    let bubble = screen.getByTestId('bot-message-bubble')
+    expect(bubble).toContainElement(screen.getByTestId('bot-processing-indicator'))
+    expect(screen.getAllByTestId('bot-processing-dot')).toHaveLength(3)
+    expect(screen.queryByTestId('tool-activity-stack')).not.toBeInTheDocument()
+    expect(bubble).not.toHaveTextContent('uptime')
+    expect(bubble).not.toHaveTextContent('Inspecting logs')
+
+    // Non-compact mode also suppresses tool cards/thinking and keeps three dots until body text arrives
+    rerender(
+      <HostServicesProvider services={services as any}>
+        <MessageItem
+          compactActivity={false}
+          isBotSession
+          message={toolOnlyStreamingMessage}
+        />
+      </HostServicesProvider>,
+    )
+
+    bubble = screen.getByTestId('bot-message-bubble')
+    expect(bubble).toContainElement(screen.getByTestId('bot-processing-indicator'))
+    expect(screen.getAllByTestId('bot-processing-dot')).toHaveLength(3)
+    expect(screen.queryByTestId('tool-activity-stack')).not.toBeInTheDocument()
+    expect(bubble).not.toHaveTextContent('uptime')
+    expect(bubble).not.toHaveTextContent('Inspecting logs')
+  })
+
+  it('hides interleaved tool calls in Bot sessions and displays only body text across streaming and completed states', () => {
+    const baseParts = [
+      {
+        type: 'tool_call',
+        id: 'tc-read-1',
+        name: 'read',
+        args: { path: '/etc/hosts' },
+        status: 'done',
+      },
+      { type: 'text', text: 'First finding.' },
+      {
+        type: 'tool_call',
+        id: 'tc-bash-2',
+        name: 'bash',
+        args: { command: 'df -h' },
+        status: 'done',
+      },
+      { type: 'text', text: 'Second finding.' },
+      {
+        type: 'tool_call',
+        id: 'tc-timer-3',
+        name: 'bot_set_timer',
+        args: { delay_seconds: 300 },
+        status: 'done',
+      },
+    ]
+
+    const { rerender } = render(
+      <HostServicesProvider services={{} as any}>
+        <MessageItem
+          compactActivity
+          isBotSession
+          message={{
+            kind: 'message',
+            id: 'a-bot-interleaved',
+            sessionId: 'bot-sess-interleaved',
+            role: 'assistant',
+            status: 'streaming',
+            content: 'First finding.Second finding.',
+            createdAt: 1000,
+            parts: baseParts,
+          } as any}
+        />
+      </HostServicesProvider>,
+    )
+
+    let bubble = screen.getByTestId('bot-message-bubble')
+    expect(bubble).toHaveTextContent('First finding.')
+    expect(bubble).toHaveTextContent('Second finding.')
+    expect(bubble).not.toHaveTextContent('/etc/hosts')
+    expect(bubble).not.toHaveTextContent('df -h')
+    expect(bubble).not.toHaveTextContent('bot_set_timer')
+    expect(screen.queryByTestId('tool-activity-stack')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('bot-processing-indicator')).not.toBeInTheDocument()
+
+    // Completed state preserves body text even when collapsedText is empty due to trailing tool-only step
+    rerender(
+      <HostServicesProvider services={{} as any}>
+        <MessageItem
+          compactActivity
+          isBotSession
+          collapsedText=""
+          message={{
+            kind: 'message',
+            id: 'a-bot-interleaved',
+            sessionId: 'bot-sess-interleaved',
+            role: 'assistant',
+            status: 'done',
+            content: 'First finding.Second finding.',
+            createdAt: 1000,
+            completedAt: 2000,
+            parts: baseParts,
+          } as any}
+        />
+      </HostServicesProvider>,
+    )
+
+    bubble = screen.getByTestId('bot-message-bubble')
+    expect(bubble).toHaveTextContent('First finding.')
+    expect(bubble).toHaveTextContent('Second finding.')
+    expect(bubble).not.toHaveTextContent('/etc/hosts')
+    expect(bubble).not.toHaveTextContent('df -h')
+    expect(screen.queryByTestId('tool-activity-stack')).not.toBeInTheDocument()
+  })
+
+  it('does not leave an empty bot-message-bubble when built-in AssistantMessageRenderer is registered for a tool-only completed turn', () => {
+    const services = {
+      rendererContributions: {
+        getChatRenderers: () => [
+          {
+            id: 'assistant-message',
+            priority: 100,
+            matches: (msg: any) => msg?.role === 'assistant',
+            component: AssistantMessageRenderer,
+          },
+        ],
+        subscribeChatRenderers: () => () => {},
+      },
+    }
+
+    render(
+      <HostServicesProvider services={services as any}>
+        <MessageItem
+          compactActivity
+          isBotSession
+          message={{
+            kind: 'message',
+            id: 'a-bot-builtin-empty',
+            sessionId: 'bot-sess-builtin',
+            role: 'assistant',
+            status: 'done',
+            content: '',
+            createdAt: 1000,
+            completedAt: 2000,
+            parts: [
+              {
+                type: 'tool_call',
+                id: 'tc-only-1',
+                name: 'bash',
+                args: { command: 'ls' },
+                status: 'done',
+              },
+            ],
+          } as any}
+        />
+      </HostServicesProvider>,
+    )
+
+    expect(screen.queryByTestId('bot-message-bubble')).not.toBeInTheDocument()
+  })
+
+  it('renders three-dot processing indicator in Bot sessions when streaming only has hidden thinking content', () => {
+    render(
+      <HostServicesProvider services={{} as any}>
+        <MessageItem
+          compactActivity
+          isBotSession
+          message={{
+            kind: 'message',
+            id: 'a-bot-thinking-only',
+            sessionId: 'bot-sess-thinking',
+            role: 'assistant',
+            status: 'streaming',
+            content: '',
+            createdAt: 1000,
+            parts: [{ type: 'thinking', thinking: 'Planning steps...' }],
+          } as any}
+        />
+      </HostServicesProvider>,
+    )
+
+    const bubble = screen.getByTestId('bot-message-bubble')
+    expect(bubble).toContainElement(screen.getByTestId('bot-processing-indicator'))
+    expect(screen.getAllByTestId('bot-processing-dot')).toHaveLength(3)
+    expect(screen.queryByTestId('turn-header')).not.toBeInTheDocument()
+  })
+
+  it('hides completed TurnHeader and top divider in compact Bot turns even with tools or standalone cards', () => {
+    const StandaloneCard = ({ part }: { part: any }) => (
+      <div data-testid="standalone-notify-card">{part.args?.message}</div>
+    )
+    const services = {
+      rendererContributions: {
+        getChatRenderers: () => [
+          {
+            id: 'bot-notify-card',
+            target: 'part',
+            priority: 40,
+            groupKey: 'standalone',
+            matches: (part: any) =>
+              part?.type === 'tool_call' && part?.name === 'bot_notify_user',
+            component: StandaloneCard,
+          },
+        ],
+        subscribeChatRenderers: () => () => {},
+      },
+    }
+
+    render(
+      <HostServicesProvider services={services as any}>
+        <MessageItem
+          compactActivity
+          isBotSession
+          collapsedText=""
+          message={{
+            kind: 'message',
+            id: 'a-bot-text-then-card',
+            sessionId: 'bot-sess-mixed',
+            role: 'assistant',
+            status: 'done',
+            content: 'Earlier explanation text',
+            createdAt: 1000,
+            completedAt: 2000,
+            parts: [
+              {
+                type: 'tool_call',
+                id: 'tc-bot-check',
+                name: 'read',
+                args: { path: '/tmp/report.log' },
+                status: 'done',
+              },
+              { type: 'text', text: 'Earlier explanation text' },
+              {
+                type: 'tool_call',
+                id: 'tc-notify-trailing',
+                name: 'bot_notify_user',
+                args: { message: 'Alert card' },
+                status: 'done',
+              },
+            ],
+          } as any}
+        />
+      </HostServicesProvider>,
+    )
+
+    const bubble = screen.getByTestId('bot-message-bubble')
+    expect(screen.queryByTestId('turn-header')).not.toBeInTheDocument()
+    expect(bubble.querySelector('.border-t')).toBeNull()
+    expect(screen.getByTestId('standalone-notify-card')).toHaveTextContent('Alert card')
+  })
+
+  it('does not render an empty bot-message-bubble when a completed compact Bot turn has no visible body', () => {
+    render(
+      <HostServicesProvider services={{} as any}>
+        <MessageItem
+          compactActivity
+          isBotSession
+          message={{
+            kind: 'message',
+            id: 'a-bot-done-tool-only',
+            sessionId: 'bot-sess-empty',
+            role: 'assistant',
+            status: 'done',
+            content: '',
+            createdAt: 1000,
+            completedAt: 2000,
+            parts: [
+              {
+                type: 'tool_call',
+                id: 'tc-bot-only',
+                name: 'read',
+                args: { path: '/tmp/status.log' },
+                status: 'done',
+              },
+            ],
+          } as any}
+        />
+      </HostServicesProvider>,
+    )
+
+    expect(screen.queryByTestId('bot-message-bubble')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('turn-header')).not.toBeInTheDocument()
+  })
+
+  it('wraps third-party target=message renderers inside bot-message-bubble in Bot sessions', () => {
+    const CustomMessageRenderer = ({ message }: { message: any }) => (
+      <div data-testid="custom-plugin-bot-message">{message.content}</div>
+    )
+    const services = {
+      rendererContributions: {
+        getChatRenderers: () => [
+          {
+            id: 'custom-bot-message-renderer',
+            target: 'message',
+            priority: 100,
+            matches: (msg: any) => msg?.id === 'a-custom-bot-msg',
+            component: CustomMessageRenderer,
+          },
+        ],
+        subscribeChatRenderers: () => () => {},
+      },
+    }
+
+    render(
+      <HostServicesProvider services={services as any}>
+        <MessageItem
+          compactActivity
+          isBotSession
+          message={{
+            kind: 'message',
+            id: 'a-custom-bot-msg',
+            sessionId: 'bot-sess-custom',
+            role: 'assistant',
+            status: 'done',
+            content: 'Custom plugin content',
+            createdAt: 1000,
+            parts: [{ type: 'text', text: 'Custom plugin content' }],
+          } as any}
+        />
+      </HostServicesProvider>,
+    )
+
+    const bubble = screen.getByTestId('bot-message-bubble')
+    expect(bubble).toContainElement(screen.getByTestId('custom-plugin-bot-message'))
+    expect(bubble).toHaveTextContent('Custom plugin content')
+  })
+
+  it('renders queued user messages in Bot sessions identically to already-sent messages without queued visual effects or recall button', () => {
+    const queuedBotUserMsg: DisplayChatMessage = {
+      kind: 'message',
+      id: 'u-bot-queued-1',
+      sessionId: 'bot-sess-queued',
+      role: 'user',
+      status: 'done',
+      createdAt: 1000,
+      content: 'Check cluster metrics',
+      parts: [{ type: 'text', text: 'Check cluster metrics' }],
+      pendingStatus: 'queue',
+      images: [{ data: 'aW1nMQ==', mimeType: 'image/png' }],
+    }
+
+    const services = {
+      sessions: {
+        getSnapshot: () => [{ id: 'bot-sess-queued', botId: 'bot-1', title: 'Cluster Bot' }],
+      },
+    }
+
+    const { container } = render(
+      <HostServicesProvider services={services as any}>
+        <MessageItem
+          message={queuedBotUserMsg}
+          onApproveTool={() => undefined}
+          onRejectTool={() => undefined}
+          onEditMessage={() => undefined}
+        />
+      </HostServicesProvider>,
+    )
+
+    const bubble = screen.getByTestId('user-message-bubble')
+    expect(bubble).toHaveTextContent('Check cluster metrics')
+    expect(bubble.className).not.toContain('border-dashed')
+    expect(bubble.className).not.toContain('animate-pulse')
+    expect(bubble.className).not.toContain('opacity-80')
+    expect(container.firstElementChild?.className).not.toContain('pt-1.5')
+
+    // No queued/steering status badge and no recall button
+    expect(screen.queryByText('Queued')).not.toBeInTheDocument()
+    expect(screen.queryByText('Steering')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /recall/i })).not.toBeInTheDocument()
+
+    // Normal sent-message copy action is rendered
+    expect(screen.getByRole('button', { name: /Copy/i })).toBeInTheDocument()
+  })
+})
+
+describe('MessageItem hover exact timestamp', () => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('zh-CN')
+  })
+
+  it('formats timestamps strictly as YYYY-MM-DD HH:mm:ss with zero padding', () => {
+    const sample = new Date(2026, 11, 9, 23, 2, 23).getTime()
+    const midnight = new Date(2026, 0, 5, 0, 7, 9).getTime()
+
+    expect(formatExactDateTime(sample)).toBe('2026-12-09 23:02:23')
+    expect(formatExactDateTime(midnight)).toBe('2026-01-05 00:07:09')
+    expect(formatExactDateTime(Number.NaN)).toBe('')
+    expect(formatExactDateTime(Number.POSITIVE_INFINITY)).toBe('')
+  })
+
+  it('renders hover bottom-right exact timestamp for user message bubbles in both zh-CN and en locales', async () => {
+    const sentAt = new Date(2026, 11, 9, 23, 2, 23).getTime()
+    const userMsg: DisplayChatMessage = {
+      kind: 'message',
+      id: 'u-ts-1',
+      sessionId: 'bot-sess-ts',
+      role: 'user',
+      content: 'Check deployment status',
+      parts: [{ type: 'text', text: 'Check deployment status' }],
+      createdAt: sentAt,
+    }
+
+    const { rerender } = render(
+      <MessageItem
+        isBotSession
+        message={userMsg}
+        onEditMessage={() => undefined}
+      />,
+    )
+
+    const timeEl = screen.getByTestId('user-message-timestamp')
+    expect(timeEl.tagName).toBe('TIME')
+    expect(timeEl).toHaveTextContent('2026-12-09 23:02:23')
+    expect(timeEl).toHaveAttribute('dateTime', new Date(sentAt).toISOString())
+    const footer = timeEl.parentElement!
+    expect(footer.className).toContain('opacity-0')
+    expect(footer.className).toContain('group-hover/bubble:opacity-100')
+    expect(footer.className).toContain('group-focus-within/bubble:opacity-100')
+    // Timestamp stays at the bottom-right after action buttons
+    expect(footer.lastElementChild).toBe(timeEl)
+
+    await act(async () => {
+      await i18n.changeLanguage('en')
+    })
+    rerender(
+      <MessageItem
+        isBotSession
+        message={userMsg}
+        onEditMessage={() => undefined}
+      />,
+    )
+    expect(screen.getByTestId('user-message-timestamp')).toHaveTextContent('2026-12-09 23:02:23')
+  })
+
+  it('renders hover bottom-right exact timestamp for Bot message bubbles preferring completedAt and lastMessageCreatedAt', () => {
+    const turnStartedAt = new Date(2026, 11, 9, 23, 0, 0).getTime()
+    const botCreatedAt = new Date(2026, 11, 9, 23, 2, 10).getTime()
+    const botCompletedAt = new Date(2026, 11, 9, 23, 2, 23).getTime()
+
+    const { rerender } = render(
+      <HostServicesProvider services={{} as any}>
+        <MessageItem
+          compactActivity
+          isBotSession
+          message={{
+            kind: 'message',
+            id: 'a-bot-ts-1',
+            sessionId: 'bot-sess-ts',
+            role: 'assistant',
+            status: 'done',
+            content: 'Deployment succeeded.',
+            parts: [{ type: 'text', text: 'Deployment succeeded.' }],
+            createdAt: turnStartedAt,
+            lastMessageCreatedAt: botCreatedAt,
+            completedAt: botCompletedAt,
+          }}
+        />
+      </HostServicesProvider>,
+    )
+
+    const bubble = screen.getByTestId('bot-message-bubble')
+    const timeEl = screen.getByTestId('bot-message-timestamp')
+    expect(bubble).not.toContainElement(timeEl)
+    expect(timeEl.tagName).toBe('TIME')
+    expect(timeEl).toHaveTextContent('2026-12-09 23:02:23')
+    expect(timeEl).toHaveAttribute('dateTime', new Date(botCompletedAt).toISOString())
+    const footer = timeEl.parentElement!
+    expect(footer.className).toContain('justify-end')
+    expect(footer.className).toContain('opacity-0')
+    expect(footer.className).toContain('group-hover/bubble:opacity-100')
+    expect(footer.className).toContain('group-focus-within/bubble:opacity-100')
+
+    // Falls back to lastMessageCreatedAt when completedAt is absent (e.g. legacy or streaming visible reply)
+    rerender(
+      <HostServicesProvider services={{} as any}>
+        <MessageItem
+          compactActivity
+          isBotSession
+          message={{
+            kind: 'message',
+            id: 'a-bot-ts-1',
+            sessionId: 'bot-sess-ts',
+            role: 'assistant',
+            status: 'streaming',
+            content: 'Streaming reply...',
+            parts: [{ type: 'text', text: 'Streaming reply...' }],
+            createdAt: turnStartedAt,
+            lastMessageCreatedAt: botCreatedAt,
+          }}
+        />
+      </HostServicesProvider>,
+    )
+
+    expect(screen.getByTestId('bot-message-timestamp')).toHaveTextContent('2026-12-09 23:02:10')
+  })
+
+  it('omits bot-message-timestamp on three-dot processing placeholders and non-Bot assistant messages', () => {
+    const { rerender } = render(
+      <HostServicesProvider services={{} as any}>
+        <MessageItem
+          compactActivity
+          isBotSession
+          message={{
+            kind: 'message',
+            id: 'a-bot-pending',
+            sessionId: 'bot-sess-ts',
+            role: 'assistant',
+            status: 'streaming',
+            content: '',
+            parts: [],
+            createdAt: new Date(2026, 11, 9, 23, 2, 23).getTime(),
+          }}
+        />
+      </HostServicesProvider>,
+    )
+
+    expect(screen.getByTestId('bot-processing-indicator')).toBeInTheDocument()
+    expect(screen.queryByTestId('bot-message-timestamp')).not.toBeInTheDocument()
+
+    rerender(
+      <HostServicesProvider services={{} as any}>
+        <MessageItem
+          compactActivity
+          isBotSession={false}
+          message={{
+            kind: 'message',
+            id: 'a-normal-1',
+            sessionId: 'normal-sess',
+            role: 'assistant',
+            status: 'done',
+            content: 'Regular response',
+            parts: [{ type: 'text', text: 'Regular response' }],
+            createdAt: new Date(2026, 11, 9, 23, 2, 23).getTime(),
+            completedAt: new Date(2026, 11, 9, 23, 2, 25).getTime(),
+          }}
+        />
+      </HostServicesProvider>,
+    )
+
+    expect(screen.queryByTestId('bot-message-timestamp')).not.toBeInTheDocument()
+  })
+
+  it('renders hover bottom-right exact timestamp for third-party target=message renderers in Bot sessions', () => {
+    const sentAt = new Date(2026, 11, 9, 23, 2, 23).getTime()
+    const CustomMessageRenderer = ({ message }: { message: any }) => (
+      <div data-testid="custom-plugin-ts-message">{message.content}</div>
+    )
+    const services = {
+      rendererContributions: {
+        getChatRenderers: () => [
+          {
+            id: 'custom-bot-ts-renderer',
+            target: 'message',
+            priority: 100,
+            matches: (msg: any) => msg?.id === 'a-custom-bot-ts',
+            component: CustomMessageRenderer,
+          },
+        ],
+        subscribeChatRenderers: () => () => {},
+      },
+    }
+
+    render(
+      <HostServicesProvider services={services as any}>
+        <MessageItem
+          compactActivity
+          isBotSession
+          message={{
+            kind: 'message',
+            id: 'a-custom-bot-ts',
+            sessionId: 'bot-sess-custom',
+            role: 'assistant',
+            status: 'done',
+            content: 'Custom Bot card',
+            createdAt: sentAt,
+            completedAt: sentAt,
+            parts: [{ type: 'text', text: 'Custom Bot card' }],
+          }}
+        />
+      </HostServicesProvider>,
+    )
+
+    expect(screen.getByTestId('bot-message-timestamp')).toHaveTextContent('2026-12-09 23:02:23')
   })
 })
 

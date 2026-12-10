@@ -119,7 +119,7 @@ export function SidebarSessionList() {
     const entriesBySession = sessionService?.getEntriesBySession?.()
 
     const activeSessions = useMemo(
-        () => sessions.filter((session: SessionItem) => session.archivedAt === undefined),
+        () => sessions.filter((session: SessionItem) => session.archivedAt === undefined && !session.botId),
         [sessions],
     )
 
@@ -386,12 +386,12 @@ function ProjectGroup({
             project
                 ? allSessions.filter(
                       (session: SessionItem) =>
-                          session.projectId === project.id && session.archivedAt === undefined,
+                          session.projectId === project.id && !session.botId && session.archivedAt === undefined,
                   )
                 : isUncategorized
                   ? allSessions.filter(
                         (session: SessionItem) =>
-                            !session.projectId && session.archivedAt === undefined,
+                            !session.projectId && !session.botId && session.archivedAt === undefined,
                     )
                   : [],
         [allSessions, project, isUncategorized],
@@ -444,7 +444,7 @@ function ProjectGroup({
         const snapshot = sessionService.getSnapshot?.() ?? allSessions
         const remaining = snapshot.filter(
             (session: SessionItem) =>
-                session.archivedAt === undefined && !succeededIds.includes(session.id),
+                session.archivedAt === undefined && !session.botId && !succeededIds.includes(session.id),
         )
         if (remaining.length > 0) {
             const nextId = remaining[0].id

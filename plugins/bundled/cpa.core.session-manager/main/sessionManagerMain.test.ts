@@ -331,4 +331,41 @@ describe('cpa.core.session-manager main entry', () => {
         }
     })
 
+    it('persists and reads sessions.bot_id across setMeta/set/listSessions/getMeta and exposes active getRawDatabase()', async () => {
+        const service = new SessionService({ dbPath: ':memory:' })
+        try {
+            await service.setMeta({
+                id: 'sess-bot-1',
+                title: 'Monitor Bot',
+                botId: 'bot-1',
+            } as any)
+
+            const meta = await service.getMeta('sess-bot-1')
+            expect((meta as any)?.botId).toBe('bot-1')
+
+            const listed = await service.listSessions()
+            expect(listed.find((s) => s.id === 'sess-bot-1')).toMatchObject({
+                id: 'sess-bot-1',
+                title: 'Monitor Bot',
+                botId: 'bot-1',
+            })
+
+            await service.set('sess-bot-2', {
+                title: 'Alert Bot',
+                botId: 'bot-2',
+                entries: [],
+            })
+            expect(((await service.getMeta('sess-bot-2')) as any)?.botId).toBe('bot-2')
+
+            const rawDb = (service as any).getRawDatabase()
+            expect(rawDb).toBeDefined()
+            expect(rawDb.open).toBe(true)
+            const row = rawDb.prepare('SELECT bot_id FROM sessions WHERE id = ?').get('sess-bot-1') as { bot_id: string | null }
+            expect(row?.bot_id).toBe('bot-1')
+            expect((service.getDatabaseService() as any).getRawDatabase()).toBe(rawDb)
+        } finally {
+            service.close()
+        }
+    })
+
 })

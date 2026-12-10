@@ -36,9 +36,10 @@ export interface SubAgentExecutionCoordinator {
         agentId: string,
         message: string,
         signal?: AbortSignal,
+        options?: { parentSessionId?: string; toolCallId?: string },
     ): Promise<ToolResult>
-    stop?(agentId: string): Promise<ToolResult> | ToolResult
-    stopAgent?(agentId: string): Promise<ToolResult> | ToolResult
+    stop?(agentId: string, options?: { parentSessionId?: string }): Promise<ToolResult> | ToolResult
+    stopAgent?(agentId: string, options?: { parentSessionId?: string }): Promise<ToolResult> | ToolResult
 }
 
 export type SpawnAgentArgs = {
@@ -107,10 +108,16 @@ function resolveCoordinator(
     return undefined
 }
 
+export interface SubAgentToolOptions {
+    executionMode?: 'sync' | 'async'
+}
+
 export function createSpawnAgentTool(
     host?: SubAgentExecutionCoordinator,
     models: readonly ModelCatalogEntry[] = [],
+    options?: SubAgentToolOptions,
 ): AgentTool<SpawnAgentArgs> {
+    const isAsync = options?.executionMode === 'async'
     const choices = formatModelChoices(models)
     const modelProperty: Record<string, unknown> = {
         type: 'string',
@@ -125,8 +132,9 @@ export function createSpawnAgentTool(
         name: 'spawn_agent',
         exposure: 'direct',
         label: 'spawn_agent',
-        description:
-            'Dispatch a sub-agent to work on an independent task. Choose a short, human-readable name randomly and pass it in name. If a pre-configured role is specified via role, model is optional and defaults to the role\'s configured model. If no role is specified, always pass model as a catalog model id. Waits until the sub-agent finishes and returns its last message, prefixed with the agent id and the sub-agent model\'s context metrics (context_tokens, max_context_tokens, context_usage): exact token counts when upstream usage and catalog context window are known, or qualified as (estimated) / unknown when unavailable (do not treat estimated or unknown counts as exact for mandatory reuse). Use that id with send_message or stop_agent. Do not spawn a sub-agent for work you can finish with a single tool call.',
+        description: isAsync
+            ? 'Dispatch a sub-agent asynchronously in the background to execute a task without blocking your reply. Choose a short, human-readable name randomly and pass it in name. If a pre-configured role is specified via role, model is optional and defaults to the role\'s configured model. If no role is specified, always pass model as a catalog model id. Returns immediately with the agent id and initial status (running or queued). After dispatching, give the user a concise, natural first-person acknowledgment of what you are going to do (never mention sub-agents, background delegation, or agent IDs/names to the user) and finish your turn; when the sub-agent finishes, its final output and context metrics (context_tokens, max_context_tokens, context_usage) will be delivered back to you automatically. Use the returned id with send_message or stop_agent.'
+            : 'Dispatch a sub-agent to work on an independent task. Choose a short, human-readable name randomly and pass it in name. If a pre-configured role is specified via role, model is optional and defaults to the role\'s configured model. If no role is specified, always pass model as a catalog model id. Waits until the sub-agent finishes and returns its last message, prefixed with the agent id and the sub-agent model\'s context metrics (context_tokens, max_context_tokens, context_usage): exact token counts when upstream usage and catalog context window are known, or qualified as (estimated) / unknown when unavailable (do not treat estimated or unknown counts as exact for mandatory reuse). Use that id with send_message or stop_agent. Do not spawn a sub-agent for work you can finish with a single tool call.',
         targetAgent: 'main',
         parameters: {
             type: 'object',
@@ -216,13 +224,16 @@ export function createSpawnAgentTool(
 
 export function createSendMessageTool(
     host?: SubAgentExecutionCoordinator,
+    options?: SubAgentToolOptions,
 ): AgentTool<SendMessageArgs> {
+    const isAsync = options?.executionMode === 'async'
     return {
         name: 'send_message',
         exposure: 'direct',
         label: 'send_message',
-        description:
-            'Send a follow-up message to an existing sub-agent. If the sub-agent is still running, the message is queued and returns immediately with the agent id and latest known context metrics (context_tokens, max_context_tokens, context_usage; marked last_completed_turn or unknown while in progress). If it is idle, this starts a new turn and waits for the last message, prefixed with the agent id and the sub-agent model\'s context metrics (context_tokens, max_context_tokens, context_usage): exact token counts when upstream usage and catalog context window are known, or qualified as (estimated) / unknown when unavailable (do not treat estimated or unknown counts as exact for mandatory reuse).',
+        description: isAsync
+            ? 'Send a follow-up message to an existing sub-agent asynchronously without blocking. If the sub-agent is still running or queued, the message is queued into its inbox and returns immediately. If it is idle, a new background turn is started immediately and returns without waiting; when the sub-agent finishes, its updated output and context metrics (context_tokens, max_context_tokens, context_usage) will be delivered back to you automatically. Keep user-facing replies in natural first person without mentioning sub-agents or internal delegation.'
+            : 'Send a follow-up message to an existing sub-agent. If the sub-agent is still running, the message is queued and returns immediately with the agent id and latest known context metrics (context_tokens, max_context_tokens, context_usage; marked last_completed_turn or unknown while in progress). If it is idle, this starts a new turn and waits for the last message, prefixed with the agent id and the sub-agent model\'s context metrics (context_tokens, max_context_tokens, context_usage): exact token counts when upstream usage and catalog context window are known, or qualified as (estimated) / unknown when unavailable (do not treat estimated or unknown counts as exact for mandatory reuse).',
         targetAgent: 'main',
         parameters: {
             type: 'object',
@@ -255,7 +266,7 @@ export function createSendMessageTool(
             }
         },
         async execute(
-            _toolCallId: string,
+            toolCallId: string,
             args: SendMessageArgs,
             context: ToolExecutionContext,
         ): Promise<ToolResult> {
@@ -266,7 +277,18 @@ export function createSendMessageTool(
                     isError: true,
                 }
             }
-            return coordinator.sendMessage(args.agent_id, args.message, context.signal)
+            const callerSessionId =
+                typeof context.sessionId === 'string' ? context.sessionId.trim() : ''
+            if (!callerSessionId) {
+                return {
+                    content: [{ type: 'text', text: 'Missing active session context for send_message' }],
+                    isError: true,
+                }
+            }
+            return coordinator.sendMessage(args.agent_id, args.message, context.signal, {
+                parentSessionId: callerSessionId,
+                toolCallId,
+            })
         },
     }
 }
@@ -308,10 +330,19 @@ export function createStopAgentTool(
                     isError: true,
                 }
             }
+            const callerSessionId =
+                typeof context.sessionId === 'string' ? context.sessionId.trim() : ''
+            if (!callerSessionId) {
+                return {
+                    content: [{ type: 'text', text: 'Missing active session context for stop_agent' }],
+                    isError: true,
+                }
+            }
+            const scope = { parentSessionId: callerSessionId }
             return typeof coordinator.stopAgent === 'function'
-                ? coordinator.stopAgent(args.agent_id)
+                ? coordinator.stopAgent(args.agent_id, scope)
                 : coordinator.stop
-                  ? coordinator.stop(args.agent_id)
+                  ? coordinator.stop(args.agent_id, scope)
                   : { content: [{ type: 'text', text: `Stopped ${args.agent_id}` }] }
         },
     }
@@ -322,10 +353,11 @@ export const createSendInputTool = createSendMessageTool
 export function createSubAgentTools(
     host?: SubAgentExecutionCoordinator,
     models: readonly ModelCatalogEntry[] = [],
+    options?: SubAgentToolOptions,
 ): AgentTool[] {
     return [
-        createSpawnAgentTool(host, models),
-        createSendMessageTool(host),
+        createSpawnAgentTool(host, models, options),
+        createSendMessageTool(host, options),
         createStopAgentTool(host),
     ]
 }

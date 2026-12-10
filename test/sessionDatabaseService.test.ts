@@ -1004,7 +1004,8 @@ describe('SessionDatabaseService', () => {
       .all()
       .map((r: any) => r.name)
 
-    expect(indexes).toHaveLength(16)
+    expect(indexes).toHaveLength(17)
+    expect(indexes).toContain('idx_sessions_bot')
     expect(indexes).toContain('idx_session_search_docs_unicode_case')
     expect(indexes).toContain('idx_isolated_model_usage_session')
     expect(indexes).toContain('idx_isolated_model_usage_parent')
@@ -4849,6 +4850,106 @@ describe('SessionDatabaseService', () => {
       expect(result.unfinishedSessionIds).toEqual(['perf-sess-123'])
       expect(result.fallbackSessionIds).toEqual([])
       expect(elapsedMs).toBeLessThan(500)
+    })
+
+    it('persists and restores subagent executionMode and triggerOrigin across subagents reads and findUnfinished', async () => {
+      await service.set('sess-bot-async-db', {
+        entries: [
+          {
+            id: 'a-done-1',
+            sessionId: 'sess-bot-async-db',
+            createdAt: 100,
+            kind: 'assistant',
+            content: [{ type: 'text', text: 'Dispatched worker' }],
+            status: 'done',
+            stopReason: 'stop',
+          },
+        ],
+        subAgents: [
+          {
+            id: 'sa-async-db-1',
+            sessionId: 'sa-async-db-1-sess',
+            parentSessionId: 'sess-bot-async-db',
+            name: 'AsyncWorker',
+            modelId: 'gpt-6.2-sol',
+            status: 'running',
+            executionMode: 'async',
+            triggerOrigin: 'user',
+            startHookState: 'pending',
+            createdAt: 100,
+            updatedAt: 101,
+          },
+        ],
+      })
+
+      const loaded = await service.get('sess-bot-async-db')
+      expect(loaded?.subAgents).toHaveLength(1)
+      expect(loaded?.subAgents?.[0]).toMatchObject({
+        id: 'sa-async-db-1',
+        executionMode: 'async',
+        triggerOrigin: 'user',
+        startHookState: 'pending',
+      })
+
+      const unfinished = await service.findUnfinished()
+      expect(unfinished.activeSubAgents).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: 'sa-async-db-1',
+            executionMode: 'async',
+            triggerOrigin: 'user',
+            startHookState: 'pending',
+          }),
+        ]),
+      )
+
+      service.updateSubAgent({
+        id: 'sa-async-db-1',
+        sessionId: 'sa-async-db-1-sess',
+        parentSessionId: 'sess-bot-async-db',
+        status: 'error',
+        startHookState: 'rejected',
+      })
+      const reloaded = await service.get('sess-bot-async-db')
+      expect(reloaded?.subAgents?.[0]).toMatchObject({
+        id: 'sa-async-db-1',
+        executionMode: 'async',
+        triggerOrigin: 'user',
+        startHookState: 'rejected',
+      })
+    })
+
+    it('excludes explicitly aborted assistant sessions with unreturned tool calls from findUnfinished()', async () => {
+      await service.set('sess-aborted-tool', {
+        entries: [
+          {
+            id: 'u-abt-1',
+            sessionId: 'sess-aborted-tool',
+            createdAt: 100,
+            kind: 'user',
+            content: [{ type: 'text', text: 'Run task' }],
+          },
+          {
+            id: 'a-abt-1',
+            sessionId: 'sess-aborted-tool',
+            createdAt: 101,
+            kind: 'assistant',
+            status: 'aborted',
+            stopReason: 'aborted',
+            content: [
+              {
+                type: 'toolCall',
+                id: 'tc-aborted-spawn',
+                name: 'spawn_agent',
+                arguments: { name: 'W', prompt: 'p', model: 'm' },
+              },
+            ],
+          },
+        ],
+      })
+
+      const unfinished = await service.findUnfinished()
+      expect(unfinished.unfinishedSessionIds).not.toContain('sess-aborted-tool')
     })
   })
 })

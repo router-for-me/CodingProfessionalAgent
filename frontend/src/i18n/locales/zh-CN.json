@@ -492,6 +492,7 @@
   "settings.nav.models": "模型",
   "settings.nav.subagents": "子智能体",
   "settings.nav.skills": "技能",
+  "settings.nav.bot": "Bot",
   "settings.nav.git": "Git",
   "settings.nav.environments": "环境",
   "settings.nav.worktrees": "工作树",
@@ -872,6 +873,17 @@
   "settings.subagents.roles.defaultDebuggerDesc": "负责深入分析错误日志与异常堆栈，复现问题并定位根本原因。",
   "settings.subagents.roles.defaultArchitectName": "架构设计师",
   "settings.subagents.roles.defaultArchitectDesc": "负责系统高层架构设计、模块边界划分、技术方案选型与接口定义。",
+  "settings.bot.title": "Bot",
+  "settings.bot.subtitle": "控制 Bot 功能的全局开关，并配置 Bot 专属的子智能体模型与角色预设。Bot 系统提示词中的子智能体独立使用此设置，不继承全局子智能体配置。",
+  "settings.bot.enabled": "启用 Bot",
+  "settings.bot.enabledDesc": "开启后在主界面侧边栏显示 Bot 区域并允许 Bot 自动运行；关闭后主界面将彻底隐藏 Bot 区域并停止后台自动触发。",
+  "settings.bot.saveFailed": "保存 Bot 设置失败，已恢复为已保存的配置。",
+  "settings.bot.subagentRoles.title": "子智能体模型设置",
+  "settings.bot.subagentRoles.subtitle": "预设包含探索、调试、架构、审查与编码（不可删除），你可修改其模型、思考量与提示词，或额外添加自定义角色。",
+  "settings.bot.subagentRoles.modelDefault": "跟随 Bot 默认模型",
+  "settings.bot.subagentRoles.presetBadge": "预设",
+  "settings.bot.subagentRoles.presetProtectedHint": "内置预设不可删除",
+  "settings.bot.subagentRoles.saveFailed": "保存 Bot 子智能体设置失败，已恢复为已保存的配置。",
   "settings.skills.title": "技能",
   "settings.skills.subtitle": "配置技能的默认调用模式与独立技能的注册与展开策略。",
   "settings.skills.basicSection": "基础设置",
@@ -1016,6 +1028,7 @@
   "message.contextCompacting": "上下文压缩中",
   "turn.thinking": "正在思考",
   "turn.processing": "已处理 {{time}}",
+  "turn.backgroundProcessing": "正在后台处理",
   "turn.completed": "已完成 {{time}}",
   "turn.completedBare": "已完成",
   "turn.interrupted": "执行中断，已执行 {{time}}",
@@ -1624,6 +1637,50 @@
             "failed": "失败",
             "terminated": "已终止",
             "missing": "不存在"
+        }
+    },
+    "bot": {
+        "sidebar": {
+            "title": "Bot",
+            "emptyCta": "创建你的第一个 Bot..."
+        },
+        "status": {
+            "running": "运行中",
+            "active": "待触发",
+            "paused": "已暂停",
+            "pausedErrorTooltip": "连续 3 次三分钟保底失败后已自动暂停：{{error}}",
+            "nextTriggerTooltip": "运行中 · 下次触发 {{time}}（{{seconds}}秒后）"
+        },
+        "actions": {
+            "create": "新建 Bot",
+            "more": "Bot 操作",
+            "pause": "暂停",
+            "resume": "恢复",
+            "edit": "编辑",
+            "delete": "删除"
+        },
+        "form": {
+            "createTitle": "新建 Bot",
+            "editTitle": "编辑 Bot",
+            "nameLabel": "Bot 名称",
+            "namePlaceholder": "例如：服务巡检助手",
+            "modelLabel": "使用模型",
+            "reasoningLabel": "推理强度",
+            "systemPromptLabel": "独立系统提示词",
+            "systemPromptPlaceholder": "描述该 Bot 的职责、巡检周期偏好与需要通知用户的条件...",
+            "nameRequired": "请填写 Bot 名称。",
+            "modelRequired": "请选择使用模型。",
+            "serviceUnavailable": "Bot 服务当前不可用。",
+            "createButton": "创建 Bot",
+            "saveButton": "保存修改"
+        },
+        "delete": {
+            "title": "删除 Bot",
+            "description": "确定要删除 Bot「{{name}}」及其全部会话历史与子代理记录吗？此操作无法撤销。",
+            "confirm": "确认删除"
+        },
+        "notify": {
+            "badge": "Bot 通知"
         }
     }
 }

@@ -10,6 +10,7 @@ import type {
     PersonalityTone,
     SkillsSettings,
     Speed,
+    SubagentRole,
     SubagentsSettings,
     SystemPromptEnhancementSettings,
 } from '@/types/models'
@@ -26,6 +27,7 @@ import type {
     ResourceSnapshot,
 } from '@/features/agent-runtime/context/resourceLoader'
 
+import type { EntryVisibility } from '@cpa/plugin-api'
 import type { PromptTemplate, Skill } from '@cpa/plugin-sdk'
 import type { AgentGenerationSnapshot } from '@/features/agent-runtime/providers/generationSnapshot'
 
@@ -119,6 +121,34 @@ export interface AgentPrepareInput {
     modelSettings?: ModelSettingsConfig
     /** Optional per-session unique system prompt enhancement settings. */
     systemPromptEnhancement?: SystemPromptEnhancementSettings
+    /** Optional standalone working directory enabling tools without a user project binding. */
+    workingDirectory?: string | null
+    /** Optional tool allowlist applied to the main agent toolset (subagents keep role tools). */
+    allowedToolNames?: readonly string[]
+    /** Optional session-level custom base system prompt overriding default / SYSTEM.md. */
+    customSystemPrompt?: string
+    /** Optional session-level append system prompt. */
+    appendSystemPrompt?: string
+    /** Skip global SYSTEM.md / APPEND_SYSTEM.md while retaining global AGENTS.md. */
+    ignoreGlobalSystemFiles?: boolean
+    /** Optional per-run retry delay schedule overriding AgentLoop default retryDelaysMs. */
+    retryDelaysMs?: readonly number[]
+    /** When true, retry any non-aborted model/enhancement error using retryDelaysMs. */
+    retryOnAllErrors?: boolean
+    /** Optional active execution lease token forwarded into ToolExecutionContext. */
+    claimToken?: string
+    /** Optional revision key for custom system prompts; changing it invalidates cached enhanced prompts. */
+    systemPromptRevision?: string
+    /** Optional numeric prompt revision verified atomically by SQLite during SessionSetSystemPrompt. */
+    expectedPromptRevision?: number
+    /** When true, title tool remains declared and callable as a no-op to preserve an explicit session title. */
+    preserveTitle?: boolean
+    /** Controls whether subagents wait synchronously or execute asynchronously in the background. */
+    subagentExecutionMode?: 'sync' | 'async'
+    /** When true, ensures subagent orchestration remains enabled for this prepared run. */
+    ensureSubagentsEnabled?: boolean
+    /** Optional session-scoped subagent role presets replacing global subagent roles. */
+    subagentRoles?: readonly SubagentRole[]
 }
 
 /**
@@ -165,6 +195,24 @@ export interface PreparedAgentRun {
     readonly systemPromptEnhancement?: SystemPromptEnhancementSettings
     /** Whether this prepared run represents a brand-new session created from scratch (from 0). */
     readonly isNewSession?: boolean
+    /** Optional tool allowlist frozen for this prepared run. */
+    readonly allowedToolNames?: readonly string[]
+    /** Optional per-run retry delay schedule frozen for this prepared run. */
+    readonly retryDelaysMs?: readonly number[]
+    /** Whether non-aborted model/enhancement errors retry using retryDelaysMs. */
+    readonly retryOnAllErrors?: boolean
+    /** Optional active execution lease token forwarded into ToolExecutionContext. */
+    readonly claimToken?: string
+    /** Optional numeric prompt revision verified atomically by SQLite during SessionSetSystemPrompt. */
+    readonly expectedPromptRevision?: number
+    /** When true, title tool remains declared and callable as a no-op to preserve an explicit session title. */
+    readonly preserveTitle?: boolean
+    /** Subagent execution mode frozen for this prepared run. */
+    readonly subagentExecutionMode?: 'sync' | 'async'
+    /** Whether subagent orchestration was explicitly forced enabled for this run. */
+    readonly ensureSubagentsEnabled?: boolean
+    /** Optional session-scoped subagent role presets frozen for this prepared run. */
+    readonly subagentRoles?: readonly SubagentRole[]
     /** Frozen snapshot of providers, tools, resources, hooks, middleware, and lease for this run. */
     readonly generationSnapshot?: AgentGenerationSnapshot
 }
@@ -178,6 +226,8 @@ export interface AgentStreamChatInput {
     userEntry?: UserEntry
     /** Whether this stream represents the initial turn of a brand-new session created from scratch. */
     isNewSession?: boolean
+    /** Optional entry visibility marker ('visible' | 'internal') for entries created in this turn. */
+    turnVisibility?: EntryVisibility
     signal?: AbortSignal
     /** Reports when this run starts or finishes building a new enhanced system prompt. */
     onSystemPromptBuildChange?: (active: boolean) => void

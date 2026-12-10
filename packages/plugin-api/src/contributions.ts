@@ -1,7 +1,7 @@
 import type { ComponentType, ExoticComponent, ReactElement } from 'react'
 import type { PluginIdentity } from './manifest.js'
 import type { CapabilityId, CapabilityInvocationContext } from './capabilities.js'
-import type { HostServices } from './services.js'
+import type { HostServices, SubagentRole } from './services.js'
 import type { AssistantEntry, IsolatedModelInvocationRecord, ModelCatalogEntry, ToolResultContentBlock } from './protocol.js'
 export type { IsolatedModelInvocationRecord } from './protocol.js'
 
@@ -408,6 +408,8 @@ export interface ToolExecutionContext {
     signal?: AbortSignal
     cwd?: string
     sessionId?: string
+    /** Active execution lease token (e.g., Bot run claim token) for atomic state verification. */
+    claimToken?: string
     onUpdate?: (partial: ToolResult) => void
     modelInvoker?: IsolatedModelInvoker
     /** Model-visible skills for this run. Absent when the run has no resource snapshot. */
@@ -450,6 +452,10 @@ export interface ToolFactoryContext {
     cwd?: string
     platform: 'darwin' | 'linux' | 'win32'
     services: HostServices
+    /** When true, session title rename tools remain callable but leave the title unchanged. */
+    preserveTitle?: boolean
+    /** Controls whether subagent tools wait synchronously or dispatch in the background. */
+    subagentExecutionMode?: 'sync' | 'async'
     [key: string]: unknown
 }
 
@@ -501,6 +507,7 @@ export interface ResourceProviderInput {
     bridge?: unknown
     tools?: readonly unknown[]
     nestedTools?: readonly unknown[]
+    availableToolNames?: readonly string[]
     promptGuidelines?: readonly string[]
     language?: string
     personality?: string
@@ -518,7 +525,39 @@ export interface ResourceProvider<T = unknown> {
     load(input: ResourceProviderInput): Promise<readonly T[]> | readonly T[]
 }
 
+export interface SessionRunFinishMeta {
+    aborted?: boolean
+    retryable?: boolean
+}
+
+export interface SessionRunPolicy {
+    botId?: string | null
+    claimToken?: string
+    workingDirectory?: string
+    clearProjectContext?: boolean
+    modelId?: string
+    reasoningEffort?: string
+    customSystemPrompt?: string
+    appendSystemPrompt?: string
+    systemPromptRevision?: string
+    expectedPromptRevision?: number
+    ignoreGlobalSystemFiles?: boolean
+    allowedToolNames?: readonly string[]
+    requestApproval?: boolean
+    retryDelaysMs?: readonly number[]
+    retryOnAllErrors?: boolean
+    turnVisibility?: 'visible' | 'internal'
+    /** Controls whether subagents execute synchronously (blocking) or asynchronously in the background. */
+    subagentExecutionMode?: 'sync' | 'async'
+    /** When true, ensures subagent orchestration remains enabled for this run regardless of global toggle. */
+    ensureSubagentsEnabled?: boolean
+    /** Optional session-scoped subagent role presets overriding global subagent roles. */
+    subagentRoles?: readonly SubagentRole[]
+    onRunFinish?: (succeeded: boolean, errorMessage?: string, meta?: SessionRunFinishMeta) => void | Promise<void>
+}
+
 export type HookEventName =
+    | 'BeforeSessionRun'
     | 'SessionStart'
     | 'UserPromptSubmit'
     | 'PreToolUse'
@@ -544,12 +583,15 @@ export interface HookResult {
     continue: boolean
     message?: string
     stopReason?: string
+    /** When true alongside continue=false, indicates a transient busy block that callers may retry. */
+    retryable?: boolean
     additionalContext?: string
     additionalContexts?: readonly string[]
     updatedInput?: unknown
     systemMessage?: string
     decision?: 'allow' | 'deny' | 'ask'
     permissionMode?: 'allow' | 'deny' | 'ask'
+    sessionRunPolicy?: SessionRunPolicy
     [key: string]: unknown
 }
 

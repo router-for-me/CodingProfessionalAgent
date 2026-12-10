@@ -5,6 +5,7 @@ import type {
     NotificationDestination,
     NotificationEnvironment,
     RegisteredNotificationClient,
+    SystemAlertNotificationPayload,
 } from '../../shared/types.js'
 import {
     MAX_APNS_COLLAPSE_ID_BYTES,
@@ -185,8 +186,9 @@ function sanitizeStoredClients(raw: unknown): RegisteredNotificationClient[] {
 
 interface TurnNotification {
     superseded?: boolean
-    notificationType: 'taskCompleted' | 'ask'
+    notificationType: 'taskCompleted' | 'ask' | 'systemAlert'
     sessionId: string
+    title?: string
     bodyText: string
     collapseId?: string
     dataSessionTitle?: string
@@ -204,7 +206,7 @@ function buildGatewayRequest(client: RegisteredNotificationClient, event: TurnNo
     return {
         deviceToken: client.deviceToken,
         environment: client.environment,
-        title: 'Coding Professional Agent',
+        title: event.title || 'Coding Professional Agent',
         body: event.bodyText,
         sound: 'default',
         threadId: event.sessionId.slice(0, MAX_APNS_THREAD_ID_LENGTH),
@@ -212,7 +214,7 @@ function buildGatewayRequest(client: RegisteredNotificationClient, event: TurnNo
         data: {
             ...route,
             ...(event.dataSessionTitle ? { sessionTitle: event.dataSessionTitle } : {}),
-            ...(event.notificationType === 'ask' ? { notificationType: 'ask' } : {}),
+            ...(event.notificationType !== 'taskCompleted' ? { notificationType: event.notificationType } : {}),
         },
     }
 }
@@ -375,6 +377,30 @@ export class ApnsPushService {
             bodyText,
             collapseId,
             dataSessionTitle,
+        })
+    }
+
+    /**
+     * Dispatches urgent system alert push notifications to all enabled mobile clients.
+     */
+    async notifySystemAlert(payload: SystemAlertNotificationPayload): Promise<void> {
+        const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId.trim() : ''
+        const bodyText = typeof payload?.body === 'string' ? payload.body.trim() : ''
+        if (!sessionId || !bodyText) {
+            return
+        }
+        const title =
+            typeof payload.title === 'string' && payload.title.trim().length > 0
+                ? payload.title.trim()
+                : 'Coding Professional Agent'
+        const collapseId = sliceUtf8Bytes(`alert-${sessionId}`, MAX_APNS_COLLAPSE_ID_BYTES)
+        await this.dispatchPushToEnabledClients({
+            notificationType: 'systemAlert',
+            sessionId,
+            title,
+            bodyText,
+            collapseId,
+            dataSessionTitle: truncateSessionTitleForData(title),
         })
     }
 

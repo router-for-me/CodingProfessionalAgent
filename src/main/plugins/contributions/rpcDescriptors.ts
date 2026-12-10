@@ -7,6 +7,7 @@ import type {
     NotificationClientUnregistration,
     ProcessStartRequest,
     PtyStartRequest,
+    SystemAlertNotificationPayload,
     TunnelSyncConfig,
     WebServerSettings,
     WebSocketOpenRequest,
@@ -511,6 +512,34 @@ export function createPlatformRpcDescriptors(
                 if (apnsPushService) {
                     void Promise.resolve(apnsPushService.notifyAskRequested(payload)).catch((err) => {
                         console.warn('[rpcDescriptors] Failed to dispatch mobile ask push notification:', err)
+                    })
+                }
+            },
+        },
+        {
+            method: 'notification:systemAlert',
+            aliases: ['NotificationSystemAlert'],
+            ipcChannel: 'notification:systemAlert',
+            capability: cap('notification:systemAlert', 'notification.show'),
+            invoke: async (context, args) => {
+                const rawPayload = (args[0] ?? {}) as Partial<SystemAlertNotificationPayload>
+                const sessionId = typeof rawPayload.sessionId === 'string' ? rawPayload.sessionId.trim() : ''
+                const body = typeof rawPayload.body === 'string' ? rawPayload.body.trim() : ''
+                if (!sessionId || !body) {
+                    return
+                }
+                const payload: SystemAlertNotificationPayload = {
+                    sessionId,
+                    body,
+                    ...(typeof rawPayload.title === 'string' && rawPayload.title.trim()
+                        ? { title: rawPayload.title.trim() }
+                        : {}),
+                }
+                getService<NotificationBadgeService>('notificationBadgeService', context).notifySystemAlert(payload)
+                const apnsPushService = getServiceOptional<ApnsPushService>('apnsPushService', context)
+                if (apnsPushService && typeof apnsPushService.notifySystemAlert === 'function') {
+                    void Promise.resolve(apnsPushService.notifySystemAlert(payload)).catch((err) => {
+                        console.warn('[rpcDescriptors] Failed to dispatch mobile system alert push notification:', err)
                     })
                 }
             },

@@ -1,4 +1,4 @@
-import { cn, useHostService, useTranslation, useUiState, FileText, PanelLeft } from '@cpa/plugin-ui'
+import { cn, useHostService, useSessions, useTranslation, useUiState, FileText, PanelLeft } from '@cpa/plugin-ui'
 import { UiServiceToken } from '@cpa/plugin-api'
 import { isBrowserEnvironment, isWindowsPlatform } from '../utils/platform.js'
 
@@ -6,6 +6,7 @@ export interface TitleBarSlotProps {
     leftSidebarCollapsed?: boolean
     showPinnedSummaryToggle?: boolean
     reserveWindowToolbar?: boolean
+    sessionId?: string | null
     sessionTitle?: string | null
 }
 
@@ -53,8 +54,13 @@ export function TitleBarLeftContribution({ leftSidebarCollapsed }: TitleBarSlotP
     )
 }
 
-export function TitleBarCenterContribution({ sessionTitle }: TitleBarSlotProps) {
-    if (!sessionTitle) {
+export function TitleBarCenterContribution({ sessionId, sessionTitle }: TitleBarSlotProps) {
+    const sessions = useSessions()
+    const isBotSession = Boolean(
+        sessionId && sessions.find((session) => session.id === sessionId)?.botId,
+    )
+
+    if (isBotSession || !sessionTitle) {
         return null
     }
 

@@ -220,6 +220,95 @@ export const bundledManifests: Readonly<Record<string, PluginManifest>> = Object
                 ]
         }
 }),
+    'cpa.core.bot': Object.freeze({
+        "id": "cpa.core.bot",
+        "name": "CPA Bot",
+        "version": "1.0.0",
+        "apiVersion": "1.0.0",
+        "description": "Autonomous self-triggered resident agent bots with single future timer, 3-minute fallback, and silent background execution",
+        "engines": {
+                "cpa": ">=1.0.0"
+        },
+        "entries": {
+                "main": "./main/index.ts",
+                "renderer": "./renderer/index.tsx",
+                "agent": "./agent/index.ts"
+        },
+        "activationPriority": 18,
+        "dependencies": {
+                "cpa.core.session-manager": ">=1.0.0",
+                "cpa.core.settings": ">=1.0.0"
+        },
+        "capabilities": [
+                "bot.read",
+                "bot.write",
+                "bot.manage",
+                "sessions.read",
+                "sessions.write",
+                "sessions.manage",
+                "projects.read",
+                "projects.write",
+                "filesystem.read",
+                "notification.show",
+                "events.emit",
+                "settings.read",
+                "settings.write",
+                "models.read",
+                "agent.run",
+                "ui.navigation",
+                "ui.toast",
+                "ui.overlay"
+        ],
+        "contributes": {
+                "service": [
+                        "botCoordinatorService"
+                ],
+                "rpc": [
+                        "bot:list",
+                        "bot:get",
+                        "bot:create",
+                        "bot:update",
+                        "bot:pause",
+                        "bot:resume",
+                        "bot:delete",
+                        "bot:setTimer",
+                        "bot:claimRun",
+                        "bot:settleRun",
+                        "bot:getSettings",
+                        "bot:saveSettings"
+                ],
+                "native-event": [
+                        "bot:updated",
+                        "bot:due",
+                        "bot:abort-run",
+                        "bot:settings-updated"
+                ],
+                "slot": [
+                        "bot-sidebar-section",
+                        "bot-modals-overlay",
+                        "bot-titlebar-header"
+                ],
+                "chat-renderer": [
+                        "bot-notify-card"
+                ],
+                "settings": [
+                        "bot"
+                ],
+                "tool-factory": [
+                        "bot_set_timer",
+                        "bot_notify_user",
+                        "bot_list_subagents",
+                        "bot_create_project",
+                        "bot_search_project_sessions",
+                        "bot_create_session",
+                        "bot_read_session_output",
+                        "bot_send_session_message"
+                ],
+                "hook": [
+                        "bot-session-policy"
+                ]
+        }
+}),
     'cpa.core.worktree': Object.freeze({
         "id": "cpa.core.worktree",
         "name": "Worktree Manager",
@@ -1022,6 +1111,12 @@ export const bundledRendererPackages: readonly ResolvedPluginPackage[] = Object.
         source: Object.freeze({ kind: 'bundled' as const, spec: 'bundled:cpa.core.scheduler' }),
     }),
     Object.freeze({
+        manifest: bundledManifests['cpa.core.bot'],
+        entries: bundledManifests['cpa.core.bot'].entries ?? {},
+        sourceRoot: 'plugins/bundled/cpa.core.bot',
+        source: Object.freeze({ kind: 'bundled' as const, spec: 'bundled:cpa.core.bot' }),
+    }),
+    Object.freeze({
         manifest: bundledManifests['cpa.core.worktree'],
         entries: bundledManifests['cpa.core.worktree'].entries ?? {},
         sourceRoot: 'plugins/bundled/cpa.core.worktree',
@@ -1154,6 +1249,12 @@ export const bundledAgentPackages: readonly ResolvedPluginPackage[] = Object.fre
         source: Object.freeze({ kind: 'bundled' as const, spec: 'bundled:cpa.core.session-manager' }),
     }),
     Object.freeze({
+        manifest: bundledManifests['cpa.core.bot'],
+        entries: bundledManifests['cpa.core.bot'].entries ?? {},
+        sourceRoot: 'plugins/bundled/cpa.core.bot',
+        source: Object.freeze({ kind: 'bundled' as const, spec: 'bundled:cpa.core.bot' }),
+    }),
+    Object.freeze({
         manifest: bundledManifests['cpa.core.subagent'],
         entries: bundledManifests['cpa.core.subagent'].entries ?? {},
         sourceRoot: 'plugins/bundled/cpa.core.subagent',
@@ -1233,6 +1334,10 @@ export const bundledRendererEntryLoaders: Readonly<Record<string, BundledEntryLo
     },
     'cpa.core.scheduler': async () => {
         const mod = await import('../../../../plugins/bundled/cpa.core.scheduler/renderer/index')
+        return mod.default ?? mod.entry ?? mod
+    },
+    'cpa.core.bot': async () => {
+        const mod = await import('../../../../plugins/bundled/cpa.core.bot/renderer/index')
         return mod.default ?? mod.entry ?? mod
     },
     'cpa.core.worktree': async () => {
@@ -1316,6 +1421,10 @@ export const bundledRendererEntryLoaders: Readonly<Record<string, BundledEntryLo
 export const bundledAgentEntryLoaders: Readonly<Record<string, BundledEntryLoader>> = Object.freeze({
     'cpa.core.session-manager': async () => {
         const mod = await import('../../../../plugins/bundled/cpa.core.session-manager/agent/index')
+        return mod.default ?? mod.entry ?? mod
+    },
+    'cpa.core.bot': async () => {
+        const mod = await import('../../../../plugins/bundled/cpa.core.bot/agent/index')
         return mod.default ?? mod.entry ?? mod
     },
     'cpa.core.subagent': async () => {

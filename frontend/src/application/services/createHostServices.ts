@@ -95,6 +95,8 @@ import { isBrowserEnvironment } from '@/lib/platform'
 import {
     initPersistence,
     flushPendingPersistence,
+    flushPendingSettingsSaves,
+    registerPendingSettingsSave,
     ensureSessionLoaded,
     captureSessionMetadataAcknowledgement,
     schedulePersist,
@@ -272,6 +274,18 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
 
         isManuallyMarkedUnread(sessionId: string): boolean {
             return useSessionStore.getState().manuallyMarkedUnreadSessionIds.includes(sessionId)
+        },
+
+        getUnreadRevealRequest(sessionId: string) {
+            return useSessionStore.getState().pendingUnreadRevealBySession[sessionId]
+        },
+
+        consumeUnreadRevealRequest(sessionId: string, nonce: number): void {
+            useSessionStore.getState().consumeUnreadRevealRequest(sessionId, nonce)
+        },
+
+        setLastReadAssistantMessageId(sessionId: string, messageId: string): void {
+            useSessionStore.getState().setLastReadAssistantMessageId(sessionId, messageId)
         },
 
         getActiveRun(sessionId: string): any {
@@ -647,6 +661,9 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
         setSubagentSettings(partial) {
             useSettingsStore.getState().setSubagentSettings(partial)
         },
+        setBotSettings(partial) {
+            useSettingsStore.getState().setBotSettings(partial)
+        },
         setSkillsSettings(partial) {
             useSettingsStore.getState().setSkillsSettings(partial)
         },
@@ -661,6 +678,12 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
         },
         hydrate(partial) {
             useSettingsStore.getState().hydrate(partial)
+        },
+        registerPendingSave(promise) {
+            registerPendingSettingsSave(promise)
+        },
+        flushPendingSaves() {
+            return flushPendingSettingsSaves()
         },
     }
 
@@ -893,6 +916,7 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
                         'worktree',
                         worktreePath,
                         environmentId,
+                        { updateProject: input.updateProjectDefaults !== false },
                     )
                     if (currentBranch) {
                         useSessionStore.getState().setSessionBranch?.(sessionId, currentBranch)
@@ -1942,8 +1966,10 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
         },
     }
 
-    const displayMessagesCache = new WeakMap<any[], any[]>()
+    const displayMessagesCache = new WeakMap<any[], { isBotSession: boolean; projected: any[] }>()
     const emptyDisplayMessagesCache = new Map<string, any[]>()
+    const isBotSessionId = (sessionId: string): boolean =>
+        Boolean(useSessionStore.getState().sessions.find((s) => s.id === sessionId)?.botId)
 
     const chatMessages: ChatMessageService = options.chatMessages ?? {
         getDisplayMessages(sessionId: string): readonly any[] {
@@ -1956,10 +1982,13 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
                 }
                 return cachedEmpty
             }
+            const isBotSession = isBotSessionId(sessionId)
             const cached = displayMessagesCache.get(entries)
-            if (cached) return cached
-            const projected = Object.freeze(useMessageStore.getState().getDisplayMessages(sessionId)) as any[]
-            displayMessagesCache.set(entries, projected)
+            if (cached && cached.isBotSession === isBotSession) return cached.projected
+            const projected = Object.freeze(
+                useMessageStore.getState().getDisplayMessages(sessionId, { isBotSession }),
+            ) as any[]
+            displayMessagesCache.set(entries, { isBotSession, projected })
             return projected
         },
         getEntries(sessionId: string): readonly any[] {
@@ -1971,14 +2000,22 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
         subscribeMessages(sessionId: string, listener: () => void): () => void {
             const releaseSession = retainMessageSession(sessionId)
             let previousEntries = useMessageStore.getState().entriesBySession[sessionId]
-            const unsubscribe = useMessageStore.subscribe((state) => {
+            let previousIsBotSession = isBotSessionId(sessionId)
+            const unsubscribeMessages = useMessageStore.subscribe((state) => {
                 const nextEntries = state.entriesBySession[sessionId]
                 if (Object.is(previousEntries, nextEntries)) return
                 previousEntries = nextEntries
                 listener()
             })
+            const unsubscribeSessions = useSessionStore.subscribe(() => {
+                const nextIsBotSession = isBotSessionId(sessionId)
+                if (nextIsBotSession === previousIsBotSession) return
+                previousIsBotSession = nextIsBotSession
+                listener()
+            })
             return () => {
-                unsubscribe()
+                unsubscribeMessages()
+                unsubscribeSessions()
                 releaseSession()
             }
         },
@@ -2085,10 +2122,10 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
         },
         async send(payload: ChatSendPayload): Promise<string | null | undefined> {
             const controller = options.agentService ?? activeAgentController
-            if (controller?.send) {
-                return controller.send(payload)
+            if (!controller?.send) {
+                return undefined
             }
-            return undefined
+            return controller.send(payload)
         },
         async retrySession(sessionId: string): Promise<void> {
             const controller = options.agentService ?? activeAgentController
@@ -2388,6 +2425,13 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
         getAgent(agentId: string) {
             return useSubAgentStore.getState().agents.find((a) => a.id === agentId)
         },
+        isLive(agentId: string): boolean {
+            const controller = options.agentService ?? activeAgentController
+            if (typeof controller?.isSubAgentLive === 'function') {
+                return Boolean(controller.isSubAgentLive(agentId))
+            }
+            return Boolean(controller?.subAgents?.isLive?.(agentId))
+        },
         subscribe(listener: () => void) {
             return useSubAgentStore.subscribe(listener)
         },
@@ -2489,6 +2533,7 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
         agentRun: {
             send: (payload: any) => (chatMessages.send ? chatMessages.send(payload) : Promise.resolve(undefined)),
             stop: (sId: any) => chatMessages.stop?.(sId),
+            isRemoteDelegated: () => isBrowserEnvironment(),
             abort: (sId: any) => chatMessages.abort?.(sId),
             compact: (focus: any, sId: any) => (chatMessages.compact ? chatMessages.compact(focus, sId) : Promise.resolve()),
             retrySession: (sId: any) => (chatMessages.retrySession ? chatMessages.retrySession(sId) : Promise.resolve()),
@@ -2549,6 +2594,7 @@ export interface HostAgentController {
     subscribePrompts?(listener: () => void): () => void
     getRunState?(sessionId: string): AgentRunState | undefined
     subscribeRunState?(sessionId: string, listener: () => void): () => void
+    isSubAgentLive?(agentId: string): boolean
 }
 
 let activeAgentController: HostAgentController | null = null

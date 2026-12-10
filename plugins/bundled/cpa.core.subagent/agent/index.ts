@@ -49,7 +49,9 @@ export const subagentAgentEntry = definePluginEntry({
                         ctx?.services?.subAgents ??
                         context.getService(AgentRuntimeServiceToken) ??
                         context.getService(SubAgentServiceToken)
-                    return createSpawnAgentTool(host, ctx?.models ?? [])
+                    return createSpawnAgentTool(host, ctx?.models ?? [], {
+                        executionMode: ctx?.subagentExecutionMode === 'async' ? 'async' : 'sync',
+                    })
                 },
             },
         })
@@ -82,7 +84,9 @@ export const subagentAgentEntry = definePluginEntry({
                         ctx?.services?.subAgents ??
                         context.getService(AgentRuntimeServiceToken) ??
                         context.getService(SubAgentServiceToken)
-                    return createSendMessageTool(host)
+                    return createSendMessageTool(host, {
+                        executionMode: ctx?.subagentExecutionMode === 'async' ? 'async' : 'sync',
+                    })
                 },
             },
         })

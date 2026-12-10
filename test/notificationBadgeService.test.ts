@@ -437,6 +437,54 @@ describe('NotificationBadgeService', () => {
       expect(result).toBe(false)
     })
   })
+
+  describe('notifySystemAlert', () => {
+    it('shows OS notification even when window is focused and navigates on click', () => {
+      const emitEventMock = vi.fn()
+      const alertService = new NotificationBadgeService(() => mockWin, emitEventMock)
+      alertService.attachWindow(mockWin)
+      mockWin.isFocused.mockReturnValue(true)
+      mockWin.isMinimized.mockReturnValue(false)
+
+      ;(alertService as any).notifySystemAlert({
+        sessionId: 'sess-bot-1',
+        title: 'CPA Bot Alert',
+        body: '3 consecutive fallback failures',
+      })
+
+      expect(state.notifications).toHaveLength(1)
+      expect(state.notifications[0].options.title).toBe('CPA Bot Alert')
+      expect(state.notifications[0].options.body).toBe('3 consecutive fallback failures')
+      expect(state.notifications[0].show).toHaveBeenCalledTimes(1)
+      expect(alertService.getStatus().badgeCount).toBe(0)
+
+      state.notifications[0].emit('click')
+      expect(mockWin.webContents.send).toHaveBeenCalledWith(
+        'notification:navigate-session',
+        'sess-bot-1',
+      )
+      expect(emitEventMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'notification:navigate-session',
+          data: JSON.stringify({ sessionId: 'sess-bot-1' }),
+        }),
+      )
+    })
+
+    it('increments badge when window is unfocused during notifySystemAlert', () => {
+      mockWin.isFocused.mockReturnValue(false)
+      ;(service as any).notifySystemAlert({
+        sessionId: 'sess-bot-2',
+        body: 'Bot paused due to failures',
+      })
+
+      expect(state.notifications).toHaveLength(1)
+      expect(state.notifications[0].options.title).toBe('Coding Professional Agent')
+      expect(state.notifications[0].options.body).toBe('Bot paused due to failures')
+      expect(state.notifications[0].show).toHaveBeenCalledTimes(1)
+      expect(service.getStatus().badgeCount).toBe(1)
+    })
+  })
 })
 
 

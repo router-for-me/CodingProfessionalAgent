@@ -1,4 +1,5 @@
 import * as path from 'node:path'
+import type { Database as DatabaseType } from 'better-sqlite3'
 import {
   SessionDatabaseService,
   type SessionDatabaseOptions,
@@ -30,6 +31,7 @@ export class SessionService {
     entriesRevision: string
     entries: any[]
     subAgents?: any[]
+    botId?: string
     workLocation?: 'local' | 'worktree'
     worktreePath?: string
     environmentId?: string | null
@@ -97,6 +99,10 @@ export class SessionService {
 
   getDatabaseService(): SessionDatabaseService {
     return this.dbService
+  }
+
+  getRawDatabase(): DatabaseType {
+    return this.dbService.getRawDatabase()
   }
 
   getPluginStorage<T>(pluginId: string, namespaceVersion: number, key: string): T | undefined {

@@ -7,12 +7,15 @@ import {
   DEFAULT_GIT_SETTINGS,
   DEFAULT_WORKTREE_SETTINGS,
   DEFAULT_SUBAGENT_SETTINGS,
+  DEFAULT_BOT_SETTINGS,
   DEFAULT_SKILLS_SETTINGS,
   DEFAULT_EDITOR_SETTINGS,
   DEFAULT_SYSTEM_PROMPT_ENHANCEMENT_SETTINGS,
+  normalizeBotSettings,
   normalizeCompactionThresholdPercent,
   normalizeSystemPromptEnhancementSettings,
   type AppSettings,
+  type BotSettings,
   type CliProxyApiSettings,
   type EditorSettings,
   type GitSettings,
@@ -81,6 +84,7 @@ interface SettingsState {
   setGitSettings: (partial: Partial<GitSettings>) => void
   setWorktreeSettings: (partial: Partial<WorktreeSettings>) => void
   setSubagentSettings: (partial: Partial<SubagentsSettings>) => void
+  setBotSettings: (partial: Partial<BotSettings>) => void
   setSkillsSettings: (partial: Partial<SkillsSettings>) => void
   setEditorSettings: (partial: Partial<EditorSettings>) => void
   setSystemPromptEnhancement: (partial: Partial<SystemPromptEnhancementSettings>) => void
@@ -424,6 +428,17 @@ export const useSettingsStore = create<SettingsState>((set) => ({
       },
     })),
 
+  setBotSettings: (partial) =>
+    set((state) => ({
+      settings: {
+        ...state.settings,
+        bot: normalizeBotSettings({
+          ...(state.settings.bot ?? DEFAULT_BOT_SETTINGS),
+          ...partial,
+        }),
+      },
+    })),
+
   setSkillsSettings: (partial) =>
     set((state) => ({
       settings: {
@@ -582,6 +597,14 @@ export const useSettingsStore = create<SettingsState>((set) => ({
             ? partial.subagents.roles
             : (state.settings.subagents?.roles ?? DEFAULT_SUBAGENT_SETTINGS.roles ?? []),
         }
+      }
+      if (partial.bot !== undefined) {
+        settings.bot = normalizeBotSettings({
+          ...(state.settings.bot ?? DEFAULT_BOT_SETTINGS),
+          ...partial.bot,
+        })
+      } else if (!settings.bot) {
+        settings.bot = normalizeBotSettings(undefined)
       }
       if (partial.skills) {
         settings.skills = {

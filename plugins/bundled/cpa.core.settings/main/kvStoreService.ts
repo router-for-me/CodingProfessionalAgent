@@ -61,6 +61,8 @@ export const UI_LAYOUT_KEYS = [
 
 export class KVStoreService {
     private data: Record<string, unknown> = {}
+    /** Last snapshot of this.data confirmed persisted to disk (or loaded from disk). */
+    private committedData: Record<string, unknown> = {}
     private projectsData: unknown = undefined
     private cachedModelsData: unknown = undefined
     private shortcutsData: SavedShortcutItem[] | undefined = undefined
@@ -456,8 +458,10 @@ export class KVStoreService {
                 ) {
                     await this.save()
                 }
+                this.committedData = { ...this.data }
             } catch (err: unknown) {
                 this.data = {}
+                this.committedData = {}
                 this.loadError = err instanceof Error ? err : new Error(String(err))
             } finally {
                 this.loaded = true
@@ -645,8 +649,10 @@ export class KVStoreService {
             ) {
                 this.saveSync()
             }
+            this.committedData = { ...this.data }
         } catch (err: unknown) {
             this.data = {}
+            this.committedData = {}
             this.loadError = err instanceof Error ? err : new Error(String(err))
         } finally {
             this.loaded = true
@@ -818,6 +824,49 @@ export class KVStoreService {
         }
     }
 
+    private getExistingBotSettings(): { bot: Record<string, unknown>; revision: number } | undefined {
+        const appState = this.data['app-state']
+        if (!appState || typeof appState !== 'object' || Array.isArray(appState)) {
+            return undefined
+        }
+        const settings = (appState as Record<string, unknown>).settings
+        if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+            return undefined
+        }
+        const bot = (settings as Record<string, unknown>).bot
+        if (!bot || typeof bot !== 'object' || Array.isArray(bot)) {
+            return undefined
+        }
+        const botRec = bot as Record<string, unknown>
+        const rawRev = botRec.revision
+        const revision =
+            typeof rawRev === 'number' && Number.isInteger(rawRev) && rawRev >= 0 ? rawRev : 0
+        return { bot: botRec, revision }
+    }
+
+    private preserveNewerBotSettings(settingsObj: Record<string, unknown>): void {
+        const existing = this.getExistingBotSettings()
+        if (!existing || existing.revision <= 0) return
+
+        const incoming = settingsObj.bot
+        if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+            settingsObj.bot = existing.bot
+            return
+        }
+        const rawIncomingRev = (incoming as Record<string, unknown>).revision
+        const incomingRev =
+            typeof rawIncomingRev === 'number' &&
+            Number.isInteger(rawIncomingRev) &&
+            rawIncomingRev >= 0
+                ? rawIncomingRev
+                : 0
+        // Reject both older snapshots and unconfirmed same-revision optimistic drafts;
+        // authoritative Bot settings writes always increment revision via bot:saveSettings.
+        if (incomingRev <= existing.revision) {
+            settingsObj.bot = existing.bot
+        }
+    }
+
     async ensureTunnelUuid(candidate?: string): Promise<string> {
         await this.ensureLoaded()
         const trimmedCandidate = typeof candidate === 'string' ? candidate.trim() : ''
@@ -904,6 +953,7 @@ export class KVStoreService {
             return
         }
 
+        let nextValue: unknown
         if (key === 'app-state' && value && typeof value === 'object' && !Array.isArray(value)) {
             const stateObj = { ...(value as Record<string, unknown>) }
             if ('projects' in stateObj) {
@@ -938,19 +988,36 @@ export class KVStoreService {
                     delete settingsObj.shortcuts
                 }
                 this.preserveTunnelUuidInSettings(settingsObj)
+                this.preserveNewerBotSettings(settingsObj)
                 stateObj.settings = settingsObj
             }
             if (this.extractAndMigrateUiFields(stateObj)) {
                 this.dirtyUi = true
             }
-            this.data[key] = stateObj
+            nextValue = stateObj
+            this.data[key] = nextValue
         } else {
-            this.data[key] = value
+            nextValue = value
+            this.data[key] = nextValue
         }
 
         this.dirtySettings = true
+        try {
+            await this.save()
+        } catch (error) {
+            // Roll back to the last snapshot confirmed on disk (never to an uncommitted
+            // concurrent write) if no newer write superseded this entry.
+            if (this.data[key] === nextValue) {
+                if (Object.prototype.hasOwnProperty.call(this.committedData, key)) {
+                    this.data[key] = this.committedData[key]
+                } else {
+                    delete this.data[key]
+                }
+                this.dirtySettings = false
+            }
+            throw error
+        }
         this.notifySubscribers(key, this.data[key])
-        await this.save()
     }
 
     setSync(key: string, value: unknown): void {
@@ -1034,6 +1101,7 @@ export class KVStoreService {
                     delete settingsObj.shortcuts
                 }
                 this.preserveTunnelUuidInSettings(settingsObj)
+                this.preserveNewerBotSettings(settingsObj)
                 stateObj.settings = settingsObj
             }
             if (this.extractAndMigrateUiFields(stateObj)) {
@@ -1123,10 +1191,16 @@ export class KVStoreService {
 
                     if (this.dirtySettings) {
                         this.dirtySettings = false
+                        const snapshotToPersist = { ...this.data }
                         const tempPath = `${this.storePath}.tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
                         try {
-                            await fs.writeFile(tempPath, JSON.stringify(this.data, null, 2), 'utf8')
+                            await fs.writeFile(
+                                tempPath,
+                                JSON.stringify(snapshotToPersist, null, 2),
+                                'utf8',
+                            )
                             await fs.rename(tempPath, this.storePath)
+                            this.committedData = snapshotToPersist
                         } catch (err) {
                             try {
                                 await fs.unlink(tempPath)
@@ -1255,9 +1329,15 @@ export class KVStoreService {
             fsSync.mkdirSync(dir, { recursive: true })
 
             if (this.dirtySettings) {
+                const snapshotToPersist = { ...this.data }
                 const tempPath = `${this.storePath}.tmp-sync-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-                fsSync.writeFileSync(tempPath, JSON.stringify(this.data, null, 2), 'utf8')
+                fsSync.writeFileSync(
+                    tempPath,
+                    JSON.stringify(snapshotToPersist, null, 2),
+                    'utf8',
+                )
                 fsSync.renameSync(tempPath, this.storePath)
+                this.committedData = snapshotToPersist
                 this.dirtySettings = false
             }
 

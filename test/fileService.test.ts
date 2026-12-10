@@ -111,6 +111,18 @@ describe('FileService', () => {
     expect(resolved).toBe(expected)
   })
 
+  it('realPath preserves OS symlink traversal semantics for parent (..) segments', async () => {
+    const nestedParent = path.join(tempDir, 'nested-root')
+    const nestedChild = path.join(nestedParent, 'child-dir')
+    const symlinkPath = path.join(tempDir, 'sym-child')
+    await fs.mkdir(nestedChild, { recursive: true })
+    await fs.symlink(nestedChild, symlinkPath)
+
+    const traversal = `${symlinkPath}${path.sep}..`
+    const resolved = await service.realPath(traversal)
+    expect(resolved).toBe(await fs.realpath(nestedParent))
+  })
+
   it('realPath handles non-existent paths by resolving nearest existing ancestor', async () => {
     const nonExistentPath = path.join(tempDir, 'missing-sub', 'child', 'non-existent.txt')
     const resolved = await service.realPath(nonExistentPath)

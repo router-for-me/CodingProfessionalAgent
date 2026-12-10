@@ -4,7 +4,7 @@
  */
 
 import type { AgentRunEvent } from '@/features/agent-runtime/agent/types'
-import type { SubAgentHost } from '@/features/agent-runtime/host/SubAgentHost'
+import type { SubAgentHost, SubAgentHostConfig } from '@/features/agent-runtime/host/SubAgentHost'
 import type {
     AgentCompactInput,
     AgentCompactResult,
@@ -42,6 +42,15 @@ export interface AgentService {
 
     /** Evict cached per-session prompt/runtime state when a session is deleted. */
     evictSessionCache?(sessionId: string): void
+
+    /**
+     * Retain the prepared run's generation snapshot lease for a subagent-only resumption batch
+     * and return the exact SubAgentHostConfig created for that prepared run.
+     */
+    prepareSubAgentResume?(
+        sessionId: string,
+        prepared: PreparedAgentRun,
+    ): { config?: SubAgentHostConfig; release: () => void }
 
     /**
      * Manual /compact — isolated Task14 compaction using the prepared snapshot/model.

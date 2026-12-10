@@ -26,6 +26,7 @@ import {
 import { codexCallId } from './toolCallId'
 import { ProtocolMiddlewarePipeline } from '@/plugins/protocol/ProtocolMiddlewarePipeline'
 import type {
+    EntryVisibility,
     ProtocolClient,
     ProtocolMiddleware,
     ProtocolStreamInput,
@@ -144,6 +145,14 @@ export interface AgentRunInput {
     consumeSteerEntry?: () => UserEntry | undefined
     /** Optional callback returning all pending steer user entries to inject after the current LLM request or tool execution */
     consumeSteerEntries?: () => UserEntry[] | undefined
+    /** Optional per-run retry delay schedule overriding AgentLoop default retryDelaysMs. */
+    retryDelaysMs?: readonly number[]
+    /** When true, retry any non-aborted model error (not only transient/model_output_error) using retryDelaysMs. */
+    retryOnAllErrors?: boolean
+    /** Optional entry visibility marker ('visible' | 'internal') stamped onto newly created entries in this run. */
+    turnVisibility?: EntryVisibility
+    /** Optional active execution lease token forwarded into ToolExecutionContext. */
+    claimToken?: string
 }
 
 type CompactFn = NonNullable<AgentLoopDependencies['compact']>
@@ -393,6 +402,7 @@ function createSeedAssistant(
     now: number,
     model: ModelCatalogEntry,
     reasoningEffort?: string,
+    visibility?: EntryVisibility,
 ): AssistantEntry {
     return {
         id,
@@ -404,6 +414,7 @@ function createSeedAssistant(
         stopReason: 'pending',
         status: 'streaming',
         ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(visibility ? { visibility } : {}),
     }
 }
 
@@ -595,6 +606,8 @@ export class AgentLoop {
         cachedContext: CachedCompactionContext | null
         baseReasoningEffort: string | undefined
     } | null = null
+    private activeTurnVisibility: EntryVisibility | undefined = undefined
+    private activeClaimToken: string | undefined = undefined
 
     private activeRunId: string | null = null
     private activeToken = 0
@@ -990,11 +1003,20 @@ export class AgentLoop {
             snapshotClone(e),
         )
 
+        const turnVisibility = input.turnVisibility
+        const effectiveRetryDelaysMs = input.retryDelaysMs
+        const retryOnAllErrors = input.retryOnAllErrors === true
+        this.activeTurnVisibility = turnVisibility
+        this.activeClaimToken = input.claimToken
+
         // Append userEntry at most once (dedupe by id).
         if (input.userEntry) {
             const already = stableEntries.some((e) => e.id === input.userEntry!.id)
             if (!already) {
                 let userEntryToAppend = snapshotClone(input.userEntry)
+                if (turnVisibility && !userEntryToAppend.visibility) {
+                    userEntryToAppend = { ...userEntryToAppend, visibility: turnVisibility }
+                }
                 try {
                     const promptText = input.userEntry.content
                         .filter((b) => b.type === 'text')
@@ -1122,6 +1144,8 @@ export class AgentLoop {
                     createdAt: this.now(),
                     kind: 'user',
                     content: [{ type: 'text', text: `[System notice] ${pendingPreparationMessage}` }],
+                    // System notices are injected by the runtime, not authored by the user.
+                    visibility: 'internal',
                 }
                 pendingPreparationMessage = undefined
                 stableEntries.push(entry)
@@ -1180,6 +1204,7 @@ export class AgentLoop {
                     scope,
                     token,
                     stableEntries,
+                    turnVisibility,
                 })
 
                 if (signal.aborted || token !== this.activeToken) {
@@ -1244,6 +1269,9 @@ export class AgentLoop {
                     signal,
                     scope,
                     token,
+                    retryDelaysMs: effectiveRetryDelaysMs,
+                    retryOnAllErrors,
+                    turnVisibility,
                 })
 
                 if (providerResult.kind === 'aborted') {
@@ -1361,6 +1389,7 @@ export class AgentLoop {
                     scope,
                     token,
                     stableEntries,
+                    turnVisibility,
                 })
 
                 if (signal.aborted || token !== this.activeToken) {
@@ -1439,6 +1468,8 @@ export class AgentLoop {
             runCacheState.baseReasoningEffort = undefined
             if (this.activeRunCacheState?.token === token) {
                 this.activeRunCacheState = null
+                this.activeTurnVisibility = undefined
+                this.activeClaimToken = undefined
             }
         }
     }
@@ -1546,12 +1577,25 @@ export class AgentLoop {
                 return { did: false, aborted: true }
             }
 
+            const stampedCompactionEntry: CompactionEntry | undefined =
+                result.entry && this.activeTurnVisibility === 'internal'
+                    ? { ...result.entry, visibility: 'internal' }
+                    : result.entry
+
             // Replace stable entries with compacted result (defensive copies).
             stableEntries.length = 0
             for (const entry of result.entries) {
-                stableEntries.push(snapshotClone(entry))
+                if (
+                    stampedCompactionEntry &&
+                    entry.kind === 'compaction' &&
+                    entry.id === stampedCompactionEntry.id
+                ) {
+                    stableEntries.push(snapshotClone(stampedCompactionEntry))
+                } else {
+                    stableEntries.push(snapshotClone(entry))
+                }
             }
-            if (result.entry) {
+            if (stampedCompactionEntry) {
                 if (args.runCacheState) {
                     args.runCacheState.cachedContext = null
                     if (args.resetBaseReasoningOnCommit) {
@@ -1566,7 +1610,7 @@ export class AgentLoop {
             yield {
                 type: 'compaction-end',
                 ...args.scope,
-                entry: snapshotClone(result.entry),
+                entry: snapshotClone(stampedCompactionEntry),
             }
             // Force path requires a real compaction entry to allow retry.
             if (!result.entry) {
@@ -1627,6 +1671,9 @@ export class AgentLoop {
         signal: AbortSignal
         scope: { runId: string; sessionId: string }
         token: number
+        retryDelaysMs?: readonly number[]
+        retryOnAllErrors?: boolean
+        turnVisibility?: EntryVisibility
     }): AsyncGenerator<
         AgentRunEvent,
         | {
@@ -1650,7 +1697,14 @@ export class AgentLoop {
             signal,
             scope,
             token,
+            turnVisibility,
         } = args
+        const effectiveRetryDelays = args.retryDelaysMs ?? this.retryDelaysMs
+        const retryOnAllErrors = args.retryOnAllErrors === true
+        const applyVisibility = (entry: AssistantEntry): AssistantEntry =>
+            turnVisibility && !entry.visibility
+                ? { ...entry, visibility: turnVisibility }
+                : entry
 
         let overflowRetried = false
         let retryIndex = 0
@@ -1664,6 +1718,7 @@ export class AgentLoop {
                     this.now(),
                     model,
                     reasoningEffort,
+                    turnVisibility,
                 )
                 return {
                     kind: 'aborted',
@@ -1678,6 +1733,7 @@ export class AgentLoop {
                 this.now(),
                 model,
                 reasoningEffort,
+                turnVisibility,
             )
 
             // Emit assistant-start (reset on each attempt including retries).
@@ -1795,10 +1851,11 @@ export class AgentLoop {
                     const snapshotUpdate = (
                         streamEvent: AssistantStreamEvent,
                     ): AgentRunEvent => {
-                        const partial =
+                        const rawPartial =
                             'partial' in streamEvent && streamEvent.partial
                                 ? streamEvent.partial
                                 : seed
+                        const partial = applyVisibility(rawPartial)
                         const partialSnapshot = this.cloneStreamSnapshots
                             ? snapshotClone(partial)
                             : partial
@@ -1969,13 +2026,14 @@ export class AgentLoop {
                     continue
                 }
 
-                const canRetryStreamError =
-                    (klass === 'transient' && retryIndex < this.retryDelaysMs.length) ||
-                    (klass === 'model_output_error' &&
-                        modelOutputRetryCount < MAX_MODEL_OUTPUT_RETRIES &&
-                        retryIndex < this.retryDelaysMs.length)
+                const canRetryStreamError = retryOnAllErrors
+                    ? retryIndex < effectiveRetryDelays.length
+                    : (klass === 'transient' && retryIndex < effectiveRetryDelays.length) ||
+                      (klass === 'model_output_error' &&
+                          modelOutputRetryCount < MAX_MODEL_OUTPUT_RETRIES &&
+                          retryIndex < effectiveRetryDelays.length)
                 if (canRetryStreamError) {
-                    const delayMs = this.retryDelaysMs[retryIndex]!
+                    const delayMs = effectiveRetryDelays[retryIndex]!
                     yield {
                         type: 'retrying',
                         ...scope,
@@ -2016,6 +2074,8 @@ export class AgentLoop {
                 )
                 return { kind: 'error', entry }
             }
+
+            finalEntry = applyVisibility(finalEntry)
 
             // Successful terminal — only stable on success.
             if (finalEntry.stopReason === 'aborted' || finalEntry.status === 'aborted') {
@@ -2076,13 +2136,14 @@ export class AgentLoop {
                     }
                     continue
                 }
-                const canRetryFinalError =
-                    (klass === 'transient' && retryIndex < this.retryDelaysMs.length) ||
-                    (klass === 'model_output_error' &&
-                        modelOutputRetryCount < MAX_MODEL_OUTPUT_RETRIES &&
-                        retryIndex < this.retryDelaysMs.length)
+                const canRetryFinalError = retryOnAllErrors
+                    ? retryIndex < effectiveRetryDelays.length
+                    : (klass === 'transient' && retryIndex < effectiveRetryDelays.length) ||
+                      (klass === 'model_output_error' &&
+                          modelOutputRetryCount < MAX_MODEL_OUTPUT_RETRIES &&
+                          retryIndex < effectiveRetryDelays.length)
                 if (canRetryFinalError) {
-                    const delayMs = this.retryDelaysMs[retryIndex]!
+                    const delayMs = effectiveRetryDelays[retryIndex]!
                     yield {
                         type: 'retrying',
                         ...scope,
@@ -2193,6 +2254,7 @@ export class AgentLoop {
         scope: { runId: string; sessionId: string }
         token: number
         stableEntries: ConversationEntry[]
+        turnVisibility?: EntryVisibility
     }): AsyncGenerator<AgentRunEvent, ToolResult[], undefined> {
         const {
             toolCalls,
@@ -2242,6 +2304,7 @@ export class AgentLoop {
                 result,
                 durationMs,
                 completedAt,
+                args.turnVisibility,
             )
             // Every caller canonicalizes plugin output before reaching this sink.
             results[index] = {
@@ -2590,6 +2653,7 @@ export class AgentLoop {
                     signal,
                     cwd,
                     sessionId: scope.sessionId,
+                    ...(this.activeClaimToken ? { claimToken: this.activeClaimToken } : {}),
                     onUpdate,
                     skills: this.skillCatalog(),
                     modelInvoker: selectApprovalPolicy(tool).riskLevel === 'network'
@@ -2761,6 +2825,7 @@ export class AgentLoop {
                         result,
                         durationMs,
                         completedAt,
+                        args.turnVisibility,
                     ),
                 )
                 continue
@@ -2777,6 +2842,7 @@ export class AgentLoop {
         result: ToolResult,
         durationMs?: number,
         createdAt?: number,
+        visibility?: EntryVisibility,
     ): ToolResultEntry {
         // Keep canonical text + image blocks (deep-copied). Details are not persisted.
         const content: ToolResultContentBlock[] = result.content
@@ -2803,6 +2869,7 @@ export class AgentLoop {
                     ? createdAt
                     : this.now(),
             kind: 'toolResult',
+            ...(visibility ? { visibility } : {}),
             toolCallId: toolCall.id,
             toolName: toolCall.name,
             content,

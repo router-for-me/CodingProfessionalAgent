@@ -96,6 +96,8 @@ export interface DisplayChatMessage {
     assistantCompletedAt?: number
     pausedMs?: number
     citations?: MemoryCitation
+    /** Optional boundary identifier separating turns whose triggering user entry was hidden. */
+    turnBoundaryId?: string
 }
 
 export interface DisplayCompaction {

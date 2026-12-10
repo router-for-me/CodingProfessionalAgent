@@ -12,6 +12,7 @@ import {
   DEFAULT_WORKTREE_SETTINGS,
   DEFAULT_SUBAGENT_SETTINGS,
   DEFAULT_EDITOR_SETTINGS,
+  normalizeBotSettings,
   normalizeCompactionThresholdPercent,
   normalizeSystemPromptEnhancementSettings,
   type AppSettings,
@@ -66,6 +67,7 @@ export interface SessionFilePayload {
   projectId?: string | null
   parentSessionId?: string | null
   scheduleId?: string
+  botId?: string
   isSubagent?: boolean
   branch?: string | null
   pinned?: boolean
@@ -778,6 +780,7 @@ function normalizeSettings(
     git: sanitizeGitSettings(next.git),
     worktrees: sanitizeWorktreeSettings(next.worktrees),
     subagents: sanitizeSubagentsSettings(next.subagents),
+    bot: normalizeBotSettings(next.bot),
     editor: sanitizeEditorSettings(next.editor),
     systemPromptEnhancement: normalizeSystemPromptEnhancementSettings(
       next.systemPromptEnhancement,
@@ -912,18 +915,50 @@ function sanitizeEntry(value: unknown): ConversationEntry | null {
   if (!id || !sessionId) return null
   const createdAt = asFiniteNumber(value.createdAt) ?? 0
   const version = 1 as const
+  const visibility =
+    value.visibility === 'internal' || value.visibility === 'visible'
+      ? value.visibility
+      : undefined
 
   if (kind === 'user') {
     const pausedMs = asFiniteNumber(value.pausedMs)
     const reasoningEffort = asString(value.reasoningEffort)
+    const pendingStatus =
+      value.pendingStatus === 'steer' || value.pendingStatus === 'queue'
+        ? value.pendingStatus
+        : undefined
+    const turnVisibility =
+      value.turnVisibility === 'internal' || value.turnVisibility === 'visible'
+        ? value.turnVisibility
+        : undefined
+    const runTrigger =
+      value.runTrigger === 'user' ||
+      value.runTrigger === 'bot' ||
+      value.runTrigger === 'subagent-callback'
+        ? value.runTrigger
+        : undefined
+    const rawDeliveryIds = Array.isArray(value.subagentCallbackDeliveryIds)
+      ? value.subagentCallbackDeliveryIds.filter(
+          (item): item is string => typeof item === 'string' && item.trim().length > 0,
+        )
+      : undefined
+    const subagentCallbackDeliveryIds =
+      rawDeliveryIds && rawDeliveryIds.length > 0 ? rawDeliveryIds : undefined
+    const parentToolCallId = asString(value.parentToolCallId)
     return {
       id,
       sessionId,
       createdAt,
       kind: 'user',
       version,
+      ...(visibility ? { visibility } : {}),
       content: sanitizeContentBlocks(value.content),
+      ...(pendingStatus ? { pendingStatus } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(turnVisibility ? { turnVisibility } : {}),
+      ...(runTrigger ? { runTrigger } : {}),
+      ...(subagentCallbackDeliveryIds ? { subagentCallbackDeliveryIds } : {}),
+      ...(parentToolCallId ? { parentToolCallId } : {}),
       ...(pausedMs !== undefined && pausedMs > 0 ? { pausedMs } : {}),
     }
   }
@@ -937,6 +972,7 @@ function sanitizeEntry(value: unknown): ConversationEntry | null {
       createdAt,
       kind: 'assistant',
       version,
+      ...(visibility ? { visibility } : {}),
       content: sanitizeContentBlocks(value.content),
       status,
       stopReason,
@@ -983,6 +1019,7 @@ function sanitizeEntry(value: unknown): ConversationEntry | null {
       createdAt,
       kind: 'toolResult',
       version,
+      ...(visibility ? { visibility } : {}),
       toolCallId,
       toolName: asString(value.toolName) ?? 'tool',
       content: sanitizeToolResultContent(value.content),
@@ -1001,6 +1038,7 @@ function sanitizeEntry(value: unknown): ConversationEntry | null {
     createdAt,
     kind: 'compaction',
     version,
+    ...(visibility ? { visibility } : {}),
     summary,
     firstKeptEntryId,
   }
@@ -1310,6 +1348,19 @@ export function sanitizeSubAgents(
     const reasoningEffort = sanitizeSubAgentReasoningEffort(item.reasoningEffort)
     if (reasoningEffort) {
       record.reasoningEffort = reasoningEffort
+    }
+    if (item.executionMode === 'sync' || item.executionMode === 'async') {
+      record.executionMode = item.executionMode
+    }
+    if (item.triggerOrigin === 'user' || item.triggerOrigin === 'internal') {
+      record.triggerOrigin = item.triggerOrigin
+    }
+    if (
+      item.startHookState === 'pending' ||
+      item.startHookState === 'accepted' ||
+      item.startHookState === 'rejected'
+    ) {
+      record.startHookState = item.startHookState
     }
     const completedAt = asFiniteNumber(item.completedAt)
     if (completedAt !== undefined) {
@@ -1745,6 +1796,7 @@ export function isCanonicalHistoryPrefix(local: ConversationEntry[], remote: Con
 
 export async function loadSessionData(
   sessionId: string,
+  options?: { throwOnError?: boolean },
 ): Promise<{
   entriesRevision?: string
   entries: ConversationEntry[]
@@ -1789,7 +1841,10 @@ export async function loadSessionData(
         }
       }
       return null
-    } catch {
+    } catch (error) {
+      if (options?.throwOnError) {
+        throw error
+      }
       return null
     }
   }
@@ -2380,6 +2435,7 @@ async function writeSessionData(
     ...(projectId ? { projectId } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(session?.scheduleId ? { scheduleId: session.scheduleId } : {}),
+    ...(session?.botId ? { botId: session.botId } : {}),
     ...(session?.pendingSystemPromptFrom ? { pendingSystemPromptFrom: session.pendingSystemPromptFrom } : {}),
     ...(isSubagent ? { isSubagent: true } : {}),
     ...(speed === 'standard' || speed === 'fast' || speed === 'max' ? { speed } : {}),
@@ -2760,6 +2816,63 @@ export async function ensureSessionLoaded(
     if (inMem.length > 0) return inMem
   }
   return hydrateSessionFromDisk(sessionId, staleSessionIds.has(sessionId) && !isSessionRunning(sessionId))
+}
+
+/**
+ * Strict session loader for restart/replay recovery paths: unlike ensureSessionLoaded,
+ * transport/storage failures from SessionGet are re-thrown instead of being disguised
+ * as an empty history array.
+ */
+export async function ensureSessionLoadedStrict(
+  sessionId: string,
+): Promise<ConversationEntry[]> {
+  if (!sessionId) return []
+  if (!staleSessionIds.has(sessionId) && loadedSessionIds.has(sessionId)) {
+    const inMem = useMessageStore.getState().getEntries(sessionId)
+    if (inMem.length > 0) return inMem
+  }
+  const replaceIdle = staleSessionIds.has(sessionId) && !isSessionRunning(sessionId)
+  const epoch = sessionReadEpochs.get(sessionId) ?? 0
+  const initialEntries = useMessageStore.getState().entriesBySession[sessionId]
+  const initiallyUnsaved = hasUnsavedSessionHistory(sessionId)
+  const loaded = await loadSessionData(sessionId, { throwOnError: true })
+  const live = useMessageStore.getState().getEntries(sessionId)
+  if (deletedRemoteSessionIds.has(sessionId) || (sessionReadEpochs.get(sessionId) ?? 0) !== epoch) {
+    return live
+  }
+  if (!loaded) {
+    loadedSessionIds.add(sessionId)
+    staleSessionIds.delete(sessionId)
+    return live
+  }
+  const changed = useMessageStore.getState().entriesBySession[sessionId] !== initialEntries
+  const mergeLive =
+    !replaceIdle ||
+    changed ||
+    isSessionRunning(sessionId) ||
+    initiallyUnsaved ||
+    hasUnsavedSessionHistory(sessionId)
+  const removed = pendingEntryRemovals.get(sessionId)
+  const diskEntries = loaded.entries.filter((entry) => !removed?.has(entry.id))
+  const entries =
+    mergeLive && live.length > 0
+      ? mergeSessionEntriesOrderPreserving(diskEntries, live, true)
+      : diskEntries
+
+  withSuppressedPersistence(() => {
+    useMessageStore.getState().replaceSessionEntries(sessionId, entries)
+    if (mergeLive) {
+      if (loaded.subAgents) useSubAgentStore.getState().mergeAgentsForParent(sessionId, loaded.subAgents)
+    } else {
+      useSubAgentStore.getState().setAgentsForParent(sessionId, loaded.subAgents ?? [])
+    }
+  })
+  if ((!mergeLive || !sessionEntriesRevisions.has(sessionId)) && loaded.entriesRevision) {
+    sessionEntriesRevisions.set(sessionId, loaded.entriesRevision)
+  }
+  loadedSessionIds.add(sessionId)
+  staleSessionIds.delete(sessionId)
+  return entries
 }
 
 function loadFromLocalStorage(): PersistedAppState | null {
@@ -4031,6 +4144,27 @@ export function __resetPersistenceForTests(): void {
   historyConflicts.clear()
   historyRecoveries.clear()
   deletedRemoteSessionIds.clear()
+  pendingSettingsSaves.clear()
+}
+
+const pendingSettingsSaves = new Set<Promise<void>>()
+
+export function registerPendingSettingsSave(promise: Promise<unknown>): void {
+  const tracked = Promise.resolve(promise).then(
+    () => undefined,
+    () => undefined,
+  )
+  pendingSettingsSaves.add(tracked)
+  void tracked.finally(() => {
+    pendingSettingsSaves.delete(tracked)
+  })
+}
+
+export async function flushPendingSettingsSaves(): Promise<void> {
+  while (pendingSettingsSaves.size > 0) {
+    const batch = Array.from(pendingSettingsSaves)
+    await Promise.allSettled(batch)
+  }
 }
 
 export const persistenceService: PersistenceService = {

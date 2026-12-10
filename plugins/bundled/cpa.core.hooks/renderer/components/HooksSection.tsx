@@ -30,6 +30,7 @@ import { HookEditorModal } from './HookEditorModal.js'
 import { HookLearnMoreModal } from './HookLearnMoreModal.js'
 
 const EVENT_COLORS: Record<HookEventName, { bg: string; text: string; border: string }> = {
+    BeforeSessionRun: { bg: 'bg-teal-500/10', text: 'text-teal-400', border: 'border-teal-500/30' },
     PreToolUse: { bg: 'bg-blue-500/10', text: 'text-blue-400', border: 'border-blue-500/30' },
     PostToolUse: { bg: 'bg-emerald-500/10', text: 'text-emerald-400', border: 'border-emerald-500/30' },
     PermissionRequest: { bg: 'bg-amber-500/10', text: 'text-amber-400', border: 'border-amber-500/30' },

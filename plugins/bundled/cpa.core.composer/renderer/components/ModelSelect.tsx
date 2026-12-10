@@ -441,6 +441,10 @@ export function ModelSelect({
         })
     }
 
+    if (sessionRuntimeSettings?.botId) {
+        return null
+    }
+
     return (
         <div ref={rootRef} className={cn('relative w-max shrink-0', className)}>
             <button

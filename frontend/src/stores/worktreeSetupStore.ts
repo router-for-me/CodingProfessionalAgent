@@ -20,6 +20,7 @@ export type WorktreeRunnerFn = (input: {
     environmentId?: string | null
     worktreeRootDir?: string
     fetchUpstream?: boolean
+    updateProjectDefaults?: boolean
     onProgress?: (step: 'preparing' | 'checking_out' | 'setting_up' | 'ready' | 'error') => void
     onLog?: (chunk: string) => void
 }) => Promise<{ ok: boolean; worktreePath?: string; branch?: string; error?: string; exitCode?: number }>
@@ -39,28 +40,42 @@ export interface SetupWorktreeParams {
     environmentId?: string | null
     worktreeRootDir?: string
     fetchUpstream?: boolean
+    /** When false, preserves project entity defaults instead of writing back to useProjectStore. */
+    updateProjectDefaults?: boolean
 }
 
 interface WorktreeSetupState {
     setups: Record<string, WorktreeSessionSetup>
+    projectDefaultsPolicyBySession: Record<string, boolean>
     getSetup: (sessionId: string) => WorktreeSessionSetup | undefined
     startSetup: (params: SetupWorktreeParams) => Promise<{ ok: boolean; worktreePath?: string; branch?: string }>
     retrySetup: (sessionId: string) => Promise<{ ok: boolean; worktreePath?: string; branch?: string }>
     continueAnyway: (sessionId: string) => void
     toggleDetails: (sessionId: string) => void
     clearSetup: (sessionId: string) => void
-    setSetupState: (sessionId: string, partial: Partial<WorktreeSessionSetup>) => void
+    setSetupState: (
+        sessionId: string,
+        partial: Partial<WorktreeSessionSetup>,
+        options?: { updateProject?: boolean },
+    ) => void
     importSetups: (setups: Record<string, WorktreeSessionSetup>) => void
 }
 
-function syncSetupToSession(sessionId: string, setup: WorktreeSessionSetup | undefined) {
+function syncSetupToSession(
+    sessionId: string,
+    setup: WorktreeSessionSetup | undefined,
+    updateProject = true,
+) {
     if (setup) {
-        useSessionStore.getState().setSessionWorktreeSetup?.(sessionId, setup)
+        useSessionStore.getState().setSessionWorktreeSetup?.(sessionId, setup, {
+            updateProject,
+        })
     }
 }
 
 export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
     setups: {},
+    projectDefaultsPolicyBySession: {},
 
     getSetup: (sessionId: string) => get().setups[sessionId],
 
@@ -82,7 +97,9 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
             environmentId,
             worktreeRootDir: customRootDir,
             fetchUpstream: customFetchUpstream,
+            updateProjectDefaults,
         } = params
+        const shouldUpdateProject = updateProjectDefaults !== false
 
         const settings = useSettingsStore.getState().settings.worktrees
         const gitSettings = useSettingsStore.getState().settings.git
@@ -116,8 +133,12 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                 ...state.setups,
                 [sessionId]: initialSetup,
             },
+            projectDefaultsPolicyBySession: {
+                ...state.projectDefaultsPolicyBySession,
+                [sessionId]: shouldUpdateProject,
+            },
         }))
-        syncSetupToSession(sessionId, initialSetup)
+        syncSetupToSession(sessionId, initialSetup, shouldUpdateProject)
 
         let currentWorktreePath: string | undefined = undefined
         let currentBranch: string | undefined = branch || undefined
@@ -135,6 +156,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                 environmentId,
                 worktreeRootDir,
                 fetchUpstream,
+                updateProjectDefaults: shouldUpdateProject,
                 onProgress: (step) => {
                     if (step === 'preparing') {
                         set((state) => {
@@ -145,7 +167,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                                 status: 'preparing' as const,
                                 stepWorkspace: 'running' as const,
                             }
-                            syncSetupToSession(sessionId, next)
+                            syncSetupToSession(sessionId, next, shouldUpdateProject)
                             return {
                                 setups: {
                                     ...state.setups,
@@ -163,7 +185,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                                 stepWorkspace: 'done' as const,
                                 stepCheckout: 'running' as const,
                             }
-                            syncSetupToSession(sessionId, next)
+                            syncSetupToSession(sessionId, next, shouldUpdateProject)
                             return {
                                 setups: {
                                     ...state.setups,
@@ -185,7 +207,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                                 branch: currentBranch,
                                 baseBranch: cur.baseBranch || customBaseBranch || branch || undefined,
                             }
-                            syncSetupToSession(sessionId, next)
+                            syncSetupToSession(sessionId, next, shouldUpdateProject)
                             return {
                                 setups: {
                                     ...state.setups,
@@ -203,7 +225,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                             ...cur,
                             logs: cur.logs + chunk,
                         }
-                        syncSetupToSession(sessionId, next)
+                        syncSetupToSession(sessionId, next, shouldUpdateProject)
                         return {
                             setups: {
                                 ...state.setups,
@@ -231,7 +253,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                         branch: currentBranch,
                         exitCode: 0,
                     }
-                    syncSetupToSession(sessionId, next)
+                    syncSetupToSession(sessionId, next, shouldUpdateProject)
                     return {
                         setups: {
                             ...state.setups,
@@ -258,7 +280,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                         exitCode: wtResult.exitCode ?? 1,
                         expandedDetails: true,
                     }
-                    syncSetupToSession(sessionId, next)
+                    syncSetupToSession(sessionId, next, shouldUpdateProject)
                     return {
                         setups: {
                             ...state.setups,
@@ -285,7 +307,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                     logs: cur.logs + `\nError: ${errorMsg}\n`,
                     expandedDetails: true,
                 }
-                syncSetupToSession(sessionId, next)
+                syncSetupToSession(sessionId, next, shouldUpdateProject)
                 return {
                     setups: {
                         ...state.setups,
@@ -301,6 +323,8 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
     retrySetup: async (sessionId: string) => {
         const setup = get().setups[sessionId]
         if (!setup) return { ok: false }
+        // Persisted setups restored after restart do not carry an explicit opt-in; default to false so retries never clobber Project defaults.
+        const shouldUpdateProjectDefaults = get().projectDefaultsPolicyBySession[sessionId] ?? false
 
         if (!setup.worktreePath) {
             return get().startSetup({
@@ -308,6 +332,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                 sourceTreePath: setup.sourceTreePath || '',
                 branch: setup.branch,
                 environmentId: setup.environmentId,
+                updateProjectDefaults: shouldUpdateProjectDefaults,
             })
         }
 
@@ -323,7 +348,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                 error: undefined,
                 exitCode: undefined,
             }
-            syncSetupToSession(sessionId, next)
+            syncSetupToSession(sessionId, next, shouldUpdateProjectDefaults)
             return {
                 setups: {
                     ...state.setups,
@@ -342,6 +367,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                 sourceTreePath: setup.sourceTreePath || setup.worktreePath,
                 branch: setup.branch,
                 environmentId: setup.environmentId,
+                updateProjectDefaults: shouldUpdateProjectDefaults,
                 onLog: (chunk) => {
                     set((state) => {
                         const cur = state.setups[sessionId]
@@ -350,7 +376,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                             ...cur,
                             logs: cur.logs + chunk,
                         }
-                        syncSetupToSession(sessionId, next)
+                        syncSetupToSession(sessionId, next, shouldUpdateProjectDefaults)
                         return {
                             setups: {
                                 ...state.setups,
@@ -371,7 +397,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                         stepEnvironment: 'done' as const,
                         exitCode: 0,
                     }
-                    syncSetupToSession(sessionId, next)
+                    syncSetupToSession(sessionId, next, shouldUpdateProjectDefaults)
                     return {
                         setups: {
                             ...state.setups,
@@ -397,7 +423,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                         exitCode: wtResult.exitCode ?? 1,
                         expandedDetails: true,
                     }
-                    syncSetupToSession(sessionId, next)
+                    syncSetupToSession(sessionId, next, shouldUpdateProjectDefaults)
                     return {
                         setups: {
                             ...state.setups,
@@ -420,7 +446,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                     exitCode: 1,
                     expandedDetails: true,
                 }
-                syncSetupToSession(sessionId, next)
+                syncSetupToSession(sessionId, next, shouldUpdateProjectDefaults)
                 return {
                     setups: {
                         ...state.setups,
@@ -433,6 +459,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
     },
 
     continueAnyway: (sessionId: string) => {
+        const shouldUpdateProjectDefaults = get().projectDefaultsPolicyBySession[sessionId] ?? false
         set((state) => {
             const cur = state.setups[sessionId]
             if (!cur) return state
@@ -440,7 +467,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                 ...cur,
                 status: 'ready' as const,
             }
-            syncSetupToSession(sessionId, next)
+            syncSetupToSession(sessionId, next, shouldUpdateProjectDefaults)
             return {
                 setups: {
                     ...state.setups,
@@ -456,6 +483,7 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                 'worktree',
                 setup.worktreePath,
                 setup.environmentId,
+                { updateProject: shouldUpdateProjectDefaults },
             )
             if (setup.branch) {
                 useSessionStore.getState().setSessionBranch?.(sessionId, setup.branch)
@@ -471,7 +499,8 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                 ...cur,
                 expandedDetails: !cur.expandedDetails,
             }
-            syncSetupToSession(sessionId, next)
+            // Toggling UI expansion details must never mutate project defaults.
+            syncSetupToSession(sessionId, next, false)
             return {
                 setups: {
                     ...state.setups,
@@ -485,12 +514,22 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
         set((state) => {
             const next = { ...state.setups }
             delete next[sessionId]
-            return { setups: next }
+            const nextPolicies = { ...state.projectDefaultsPolicyBySession }
+            delete nextPolicies[sessionId]
+            return { setups: next, projectDefaultsPolicyBySession: nextPolicies }
         })
-        useSessionStore.getState().setSessionWorktreeSetup?.(sessionId, undefined)
+        useSessionStore.getState().setSessionWorktreeSetup?.(sessionId, undefined, {
+            updateProject: false,
+        })
     },
 
-    setSetupState: (sessionId: string, partial: Partial<WorktreeSessionSetup>) => {
+    setSetupState: (
+        sessionId: string,
+        partial: Partial<WorktreeSessionSetup>,
+        options?: { updateProject?: boolean },
+    ) => {
+        const shouldUpdateProjectDefaults =
+            options?.updateProject ?? get().projectDefaultsPolicyBySession[sessionId] ?? false
         set((state) => {
             const cur = state.setups[sessionId]
             if (!cur) return state
@@ -498,12 +537,20 @@ export const useWorktreeSetupStore = create<WorktreeSetupState>((set, get) => ({
                 ...cur,
                 ...partial,
             }
-            syncSetupToSession(sessionId, next)
+            syncSetupToSession(sessionId, next, shouldUpdateProjectDefaults)
             return {
                 setups: {
                     ...state.setups,
                     [sessionId]: next,
                 },
+                ...(options?.updateProject !== undefined
+                    ? {
+                          projectDefaultsPolicyBySession: {
+                              ...state.projectDefaultsPolicyBySession,
+                              [sessionId]: options.updateProject,
+                          },
+                      }
+                    : {}),
             }
         })
     },

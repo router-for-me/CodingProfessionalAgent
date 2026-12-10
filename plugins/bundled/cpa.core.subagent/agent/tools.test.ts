@@ -185,18 +185,33 @@ describe('sub-agent tools', () => {
         const sendRes = await sendTool.execute(
             'call-send',
             { agent_id: 'agent-1', message: 'hello' },
-            { signal: abortController.signal },
+            { sessionId: 'session-parent-1', signal: abortController.signal },
         )
         expect(sendRes.content[0]).toEqual({ type: 'text', text: 'sent' })
-        expect(coordinator.sendMessage).toHaveBeenCalledWith('agent-1', 'hello', abortController.signal)
+        expect(coordinator.sendMessage).toHaveBeenCalledWith(
+            'agent-1',
+            'hello',
+            abortController.signal,
+            { parentSessionId: 'session-parent-1', toolCallId: 'call-send' },
+        )
 
         const stopRes = await stopTool.execute(
             'call-stop',
             { agent_id: 'agent-1' },
-            {},
+            { sessionId: 'session-parent-1' },
         )
         expect(stopRes.content[0]).toEqual({ type: 'text', text: 'stopped' })
-        expect(coordinator.stop).toHaveBeenCalledWith('agent-1')
+        expect(coordinator.stop).toHaveBeenCalledWith('agent-1', {
+            parentSessionId: 'session-parent-1',
+        })
+
+        // Fail closed when caller session context is missing or empty (prevents cross-session fallback)
+        const noSessionSend = await sendTool.execute('call-no-sess-send', { agent_id: 'agent-1', message: 'hi' }, {})
+        expect(noSessionSend.isError).toBe(true)
+        const noSessionStop = await stopTool.execute('call-no-sess-stop', { agent_id: 'agent-1' }, { sessionId: '   ' })
+        expect(noSessionStop.isError).toBe(true)
+        expect(coordinator.sendMessage).toHaveBeenCalledTimes(1)
+        expect(coordinator.stop).toHaveBeenCalledTimes(1)
     })
 
     it('documents exact context token metrics in spawn_agent and send_message descriptions', () => {
@@ -213,5 +228,40 @@ describe('sub-agent tools', () => {
         expect(spawnTool?.description).toContain('estimated')
         expect(sendTool?.description).toContain('unknown')
         expect(sendTool?.description).toContain('estimated')
+    })
+
+    it('switches spawn_agent and send_message descriptions to async non-blocking mode when executionMode is async', () => {
+        const coordinator = createMockCoordinator()
+        const [syncSpawn, syncSend] = createSubAgentTools(coordinator, [], { executionMode: 'sync' })
+        const [asyncSpawn, asyncSend] = createSubAgentTools(coordinator, [], { executionMode: 'async' })
+
+        expect(syncSpawn?.description).toContain('Waits until the sub-agent finishes')
+        expect(syncSend?.description).toContain('starts a new turn and waits for the last message')
+
+        expect(asyncSpawn?.description).toContain('asynchronously in the background')
+        expect(asyncSpawn?.description).toContain('delivered back to you automatically')
+        expect(asyncSpawn?.description).toContain('never mention sub-agents')
+        expect(asyncSpawn?.description).not.toContain('Waits until the sub-agent finishes')
+
+        expect(asyncSend?.description).toContain('asynchronously without blocking')
+        expect(asyncSend?.description).toContain('delivered back to you automatically')
+        expect(asyncSend?.description).toContain('without mentioning sub-agents')
+        expect(asyncSend?.description).not.toContain('starts a new turn and waits for the last message')
+    })
+
+    it('forwards toolCallId from send_message execute to coordinator.sendMessage for replay idempotency', async () => {
+        const coordinator = createMockCoordinator()
+        const [, sendTool] = createSubAgentTools(coordinator)
+        await sendTool!.execute(
+            'tc-send-forward-1',
+            { agent_id: 'sa-1', message: 'Check status' },
+            { sessionId: 'parent-1' } as any,
+        )
+        expect(coordinator.sendMessage).toHaveBeenCalledWith(
+            'sa-1',
+            'Check status',
+            undefined,
+            { parentSessionId: 'parent-1', toolCallId: 'tc-send-forward-1' },
+        )
     })
 })

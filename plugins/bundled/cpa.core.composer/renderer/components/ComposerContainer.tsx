@@ -6,6 +6,7 @@ import {
     useHostServices,
     usePrompts,
     useSessionResumable,
+    useSessions,
     useSupportsImages,
     useTranslation,
 } from '@cpa/plugin-ui'
@@ -31,6 +32,12 @@ export function ComposerContainer() {
             return match?.[1] ?? null
         },
     })
+
+    const sessions = useSessions()
+    const currentSession = chatSessionId
+        ? (sessions.find((s) => s.id === chatSessionId) ?? null)
+        : null
+    const isBotSession = Boolean(currentSession?.botId)
 
     const agentRunState = useAgentRunState(chatSessionId ?? '')
     const isStreaming = chatSessionId ? (agentRunState?.isStreaming ?? false) : false
@@ -159,10 +166,10 @@ export function ComposerContainer() {
     )
 
     const handleStop = useCallback(() => {
-        if (!chatSessionId) return
+        if (!chatSessionId || isBotSession) return
         setStoppedSessionId(chatSessionId)
         services?.chatMessages?.stop?.(chatSessionId)
-    }, [services, chatSessionId])
+    }, [services, chatSessionId, isBotSession])
 
     const handleResume = useCallback(async () => {
         if (!chatSessionId) return
@@ -181,14 +188,14 @@ export function ComposerContainer() {
 
     useEffect(() => {
         const unsub = rendererEventBus.on('composer:stop', () => {
-            if (isRunning) {
+            if (isRunning && !isBotSession) {
                 handleStop()
             }
         })
         return () => {
             unsub()
         }
-    }, [handleStop, isRunning])
+    }, [handleStop, isRunning, isBotSession])
 
 
 
@@ -204,7 +211,7 @@ export function ComposerContainer() {
             runStatus={runStatus}
             onStop={handleStop}
             onResume={handleResume}
-            canResume={canResume}
+            canResume={isBotSession ? false : canResume}
             isTurnComplete={isTurnComplete}
             onCompact={handleCompact}
             supportsImages={supportsImages}

@@ -45,4 +45,16 @@ describe('loadMemoryContext', () => {
         expect(loadMemoryContext({})).toBe(expectedInstructions)
         expect(loadMemoryContext({ localMemoryEnabled: true })).toBe(expectedInstructions)
     })
+
+    it('prunes recording instructions when availableToolNames excludes memories_add', () => {
+        const readOnly = loadMemoryContext({
+            localMemoryEnabled: true,
+            availableToolNames: ['read', 'bash', 'memories_search', 'memories_read'],
+        })
+        expect(readOnly).toBeTruthy()
+        expect(readOnly).toContain('memories_search')
+        expect(readOnly).toContain('memories_read')
+        expect(readOnly).not.toContain('memories_add')
+        expect(readOnly).not.toContain('Recording:')
+    })
 })

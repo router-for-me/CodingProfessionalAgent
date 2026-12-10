@@ -159,6 +159,66 @@ describe('cpa.core.session-manager agent entry', () => {
             expect(invoke).toHaveBeenCalledWith('session:setMeta', [{ id: 'sess_web', title: 'Synced Web Title' }])
             expect(result.isError).toBe(false)
         })
+
+        it('keeps title tool callable as a no-op when preserveTitle is true', async () => {
+            const onRename = vi.fn()
+            const renameSession = vi.fn()
+            const update = vi.fn().mockResolvedValue(undefined)
+            const invoke = vi.fn().mockResolvedValue(true)
+            const mockServices = {
+                sessions: {
+                    renameSession,
+                    update,
+                },
+            } as unknown as HostServices
+            const mockCapClient = {
+                has: () => true,
+                invoke,
+                subscribe: () => () => {},
+            }
+
+            const tool = createSetSessionTitleTool({
+                onRename,
+                services: mockServices,
+                capabilityClient: mockCapClient as any,
+                preserveTitle: true,
+            })
+
+            const result = await tool.execute('call_preserve', { title: 'Auto Renamed' }, {
+                sessionId: 'sess_keep',
+                services: mockServices,
+            } as ToolExecutionContext)
+
+            expect(result.isError).toBe(false)
+            expect(result.details).toMatchObject({ title: 'Auto Renamed', preserved: true })
+            expect(onRename).not.toHaveBeenCalled()
+            expect(renameSession).not.toHaveBeenCalled()
+            expect(update).not.toHaveBeenCalled()
+            expect(invoke).not.toHaveBeenCalled()
+
+            // Also verify via sessionManagerAgentEntry tool factory
+            const harness = createPluginTestHarness(sessionManagerAgentEntry, { manifest })
+            await harness.activate()
+            const setTitleFactory = harness
+                .getRegistered('tool-factory')
+                .find((t) => t.id === 'title')?.value as any
+            const factoryTool = await setTitleFactory.create({
+                sessionId: 'sess_keep_2',
+                preserveTitle: true,
+                onRename,
+                services: mockServices,
+            })
+            const factoryResult = await factoryTool.execute(
+                'call_preserve_2',
+                { title: 'Factory Renamed' },
+                { sessionId: 'sess_keep_2', services: mockServices } as ToolExecutionContext,
+            )
+            expect(factoryResult.isError).toBe(false)
+            expect(factoryResult.details).toMatchObject({ preserved: true })
+            expect(onRename).not.toHaveBeenCalled()
+            expect(renameSession).not.toHaveBeenCalled()
+            expect(update).not.toHaveBeenCalled()
+        })
     })
 
     describe('time parsing helpers', () => {

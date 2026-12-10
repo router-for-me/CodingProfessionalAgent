@@ -3,7 +3,7 @@
  * Wire events stay string/base64; file APIs expose Uint8Array.
  */
 
-import type { AgentRunStatus } from '@cpa/plugin-api'
+import type { AgentRunStatus, SubagentRole } from '@cpa/plugin-api'
 
 export type NativeEventEncoding = 'utf8' | 'base64'
 
@@ -95,6 +95,20 @@ export interface SessionDelegateRunRequest {
     isNewSession?: boolean
     skillReferences?: { start: number; name: string }[]
     followUpMode?: 'steer' | 'queue'
+    /** Controls whether subagents execute synchronously or asynchronously in the background. */
+    subagentExecutionMode?: 'sync' | 'async'
+    /** When true, ensures subagent orchestration remains enabled for this run. */
+    ensureSubagentsEnabled?: boolean
+    /** Optional session-scoped subagent role presets overriding global subagent roles. */
+    subagentRoles?: readonly SubagentRole[]
+    /** Optional visibility tag stamped onto entries created in this turn. */
+    turnVisibility?: 'visible' | 'internal'
+    /** Optional visibility stamped specifically on the created user entry. */
+    userEntryVisibility?: 'visible' | 'internal'
+    /** When true, preserves the session's existing title and makes title-tool renames a no-op for this run. */
+    preserveTitle?: boolean
+    /** When false, avoids overwriting project default workLocation/environmentId during send/worktree setup. */
+    updateProjectDefaults?: boolean
     /** 'compact' compacts the session context; 'resume' resumes an interrupted session instead of sending a message. */
     action?: 'compact' | 'resume'
 }
@@ -181,6 +195,7 @@ export interface NativeBridge {
 export interface SessionSetSystemPromptOptions {
     isSubagent?: boolean
     parentSessionId?: string
+    expectedPromptRevision?: number
 }
 
 /** Low-level Electron bridge surface used by the adapter. */

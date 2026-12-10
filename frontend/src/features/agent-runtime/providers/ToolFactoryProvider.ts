@@ -45,6 +45,12 @@ export interface ToolFactoryProviderContext {
     subAgents?: unknown
     models?: readonly ModelCatalogEntry[]
     onRename?: ((sessionId: string, title: string) => void) | ((newTitle: string) => void)
+    /** Optional tool allowlist applied when targetAgent !== 'subagent'. */
+    allowedToolNames?: readonly string[]
+    /** When true, session title rename tools remain callable as a no-op. */
+    preserveTitle?: boolean
+    /** Controls whether subagent tools wait synchronously or dispatch in the background. */
+    subagentExecutionMode?: 'sync' | 'async'
     [key: string]: unknown
 }
 
@@ -58,6 +64,12 @@ export interface CreateToolsFromProvidersOptions {
     subAgents?: unknown
     models?: readonly ModelCatalogEntry[]
     onRename?: ((sessionId: string, title: string) => void) | ((newTitle: string) => void)
+    /** Optional tool allowlist applied when targetAgent !== 'subagent'. */
+    allowedToolNames?: readonly string[]
+    /** When true, session title rename tools remain callable as a no-op. */
+    preserveTitle?: boolean
+    /** Controls whether subagent tools wait synchronously or dispatch in the background. */
+    subagentExecutionMode?: 'sync' | 'async'
 }
 
 export type CreateCodingToolsOptions = CreateToolsFromProvidersOptions
@@ -328,6 +340,43 @@ export async function createToolsFromProviders(
     }
 
     const isScheduled = isScheduledSessionContext(context)
+    const allowedToolSet =
+        targetAgent !== 'subagent' && Array.isArray(context.allowedToolNames)
+            ? new Set(context.allowedToolNames)
+            : null
+    const isNameAllowed = (name: string): boolean => {
+        if (!allowedToolSet) return true
+        if (allowedToolSet.has(name)) return true
+        if (
+            (name === 'bash' || name === 'pwsh' || name === 'powershell') &&
+            allowedToolSet.has('shell')
+        ) {
+            return true
+        }
+        if (
+            name === 'shell' &&
+            (allowedToolSet.has('bash') ||
+                allowedToolSet.has('pwsh') ||
+                allowedToolSet.has('powershell'))
+        ) {
+            return true
+        }
+        const aliases = KNOWN_TOOL_ALIASES.get(name)
+        if (aliases) {
+            for (const alias of aliases) {
+                if (allowedToolSet.has(alias)) return true
+            }
+        }
+        return false
+    }
+    const isFactoryAllowed = (factory: ToolFactoryContribution): boolean => {
+        if (!allowedToolSet) return true
+        const candidates = [factory.id, factory.name, ...(factory.aliases ?? [])]
+        return candidates.some(
+            (candidate) => typeof candidate === 'string' && candidate.length > 0 && isNameAllowed(candidate),
+        )
+    }
+
     // Factories own their tools. A null or failed create() must not fall through
     // to the description-less getAgentTools() placeholder.
     const factoryToolNames = new Set<string>()
@@ -346,12 +395,18 @@ export async function createToolsFromProviders(
         if (requiresScheduled && !isScheduled) {
             continue
         }
+        if (!isFactoryAllowed(factory)) {
+            continue
+        }
 
         registerToolFactoryMetadata(factory)
         try {
             const tool = await factory.create(effectiveContext)
             if (tool) {
                 if (tool.requiresScheduledSession && !isScheduled) {
+                    continue
+                }
+                if (!isNameAllowed(tool.name)) {
                     continue
                 }
                 tools.push(tool)
@@ -379,6 +434,9 @@ export async function createToolsFromProviders(
             .filter((lt) => !builtInNames.has(lt.name) && !factoryToolNames.has(lt.name))
             .filter((lt) => {
                 if (lt.requiresScheduledSession && !isScheduled) {
+                    return false
+                }
+                if (!isNameAllowed(lt.name)) {
                     return false
                 }
                 return true

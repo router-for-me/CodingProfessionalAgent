@@ -152,12 +152,18 @@ export function createServices(
         options?.pluginRuntimeHost?.capabilityBroker?.emit('update:status-changed', event.data)
       }
     }
-    if (event.kind === 'tunnel:status-changed') {
+    if (
+      event.kind === 'tunnel:status-changed' ||
+      event.kind === 'notification:system-alert' ||
+      event.kind === 'bot:updated' ||
+      event.kind === 'bot:due' ||
+      event.kind === 'bot:abort-run'
+    ) {
       try {
         const payload = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
-        options?.pluginRuntimeHost?.capabilityBroker?.emit('tunnel:status-changed', payload)
+        options?.pluginRuntimeHost?.capabilityBroker?.emit(event.kind, payload)
       } catch {
-        options?.pluginRuntimeHost?.capabilityBroker?.emit('tunnel:status-changed', event.data)
+        options?.pluginRuntimeHost?.capabilityBroker?.emit(event.kind, event.data)
       }
     }
     if (registry.hasService('webServerService')) {

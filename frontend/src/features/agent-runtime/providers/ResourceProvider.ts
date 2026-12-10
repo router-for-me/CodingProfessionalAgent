@@ -122,6 +122,12 @@ export interface LoadResourceSnapshotInput {
     skillsSettings?: Partial<SkillsSettings>
     /** Optional Git settings containing instructions, merge method, force push, draft PR. */
     gitSettings?: Partial<GitSettings>
+    /** Optional session-level base system prompt override replacing default/SYSTEM.md base prompt. */
+    customSystemPrompt?: string
+    /** Optional session-level prompt appended after base system prompt. */
+    appendSystemPrompt?: string
+    /** When true, skip global SYSTEM.md / APPEND_SYSTEM.md and non-global AGENTS.md while retaining global AGENTS.md. */
+    ignoreGlobalSystemFiles?: boolean
 }
 
 export interface ContextProviderItem {
@@ -231,10 +237,17 @@ export async function loadResourcesFromProviders(
 
     allProviders.sort((a, b) => (a.order ?? 100) - (b.order ?? 100))
 
+    const availableToolNames = Array.from(
+        new Set<string>([
+            ...tools.map((t) => t.name),
+            ...nestedTools.map((t) => t.name),
+        ]),
+    )
+
     const providerInput: ResourceProviderInput = {
-        cwd: effectiveCwd,
-        projectPath: effectiveCwd,
-        projectPaths: effectiveProjectPaths,
+        cwd: input.ignoreGlobalSystemFiles ? undefined : effectiveCwd,
+        projectPath: input.ignoreGlobalSystemFiles ? undefined : effectiveCwd,
+        projectPaths: input.ignoreGlobalSystemFiles ? [] : effectiveProjectPaths,
         sessionId: input.sessionId,
         agentTarget,
         agentDir: input.agentDir,
@@ -242,6 +255,7 @@ export async function loadResourcesFromProviders(
         bridge: input.bridge,
         tools,
         nestedTools,
+        availableToolNames,
         promptGuidelines: input.promptGuidelines,
         language: input.language,
         personality: input.personality,
@@ -275,11 +289,13 @@ export async function loadResourcesFromProviders(
                                 contextFiles.push(cloneContextFile(file))
                             }
                         }
-                        if (item.system && !system) {
-                            system = clonePromptSource(item.system)
-                        }
-                        if (item.appendSystem && !appendSystem) {
-                            appendSystem = clonePromptSource(item.appendSystem)
+                        if (!input.ignoreGlobalSystemFiles) {
+                            if (item.system && !system) {
+                                system = clonePromptSource(item.system)
+                            }
+                            if (item.appendSystem && !appendSystem) {
+                                appendSystem = clonePromptSource(item.appendSystem)
+                            }
                         }
                         if (Array.isArray(item.diagnostics)) {
                             for (const diag of item.diagnostics) {
@@ -384,9 +400,17 @@ export async function loadResourcesFromProviders(
 
     providerSystemPromptParts.sort((a, b) => (a.order ?? 100) - (b.order ?? 100))
 
+    const effectiveCustomPrompt =
+        input.customSystemPrompt !== undefined
+            ? input.customSystemPrompt
+            : system?.content
+
     const appendContents: string[] = []
-    if (appendSystem?.content) {
+    if (!input.ignoreGlobalSystemFiles && appendSystem?.content) {
         appendContents.push(appendSystem.content)
+    }
+    if (typeof input.appendSystemPrompt === 'string' && input.appendSystemPrompt.trim().length > 0) {
+        appendContents.push(input.appendSystemPrompt.trim())
     }
     for (const part of providerSystemPromptParts) {
         appendContents.push(part.content)
@@ -396,7 +420,7 @@ export async function loadResourcesFromProviders(
 
     // Assemble base system prompt
     const basePrompt = buildSystemPrompt({
-        customPrompt: system?.content,
+        customPrompt: effectiveCustomPrompt,
         appendSystemPrompt: combinedAppendSystemPrompt || undefined,
         contextFiles,
         tools,
@@ -433,7 +457,7 @@ export async function loadResourcesFromProviders(
     systemPrompt += trailingEnvSection
 
     const mutableBasePrompt = buildSystemPrompt({
-        customPrompt: system?.content,
+        customPrompt: effectiveCustomPrompt,
         appendSystemPrompt: combinedAppendSystemPrompt || undefined,
         contextFiles: [],
         tools,
@@ -464,7 +488,7 @@ export async function loadResourcesFromProviders(
 
     addSystemPromptPart({
         id: 'base',
-        content: system?.content ?? 'Coding Professional Agent',
+        content: effectiveCustomPrompt ?? 'Coding Professional Agent',
     })
     if (appendSystem?.content) {
         addSystemPromptPart({

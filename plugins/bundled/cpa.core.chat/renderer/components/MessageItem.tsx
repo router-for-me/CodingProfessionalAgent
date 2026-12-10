@@ -40,6 +40,7 @@ import {
     remarkGfm,
     remarkMath,
     useHostServices,
+    useMessageRenderer,
     useSkillUsageCounts,
     useSettings,
     useAvailableSkills,
@@ -57,8 +58,10 @@ import {
 } from '../utils/skillPresentation.js'
 import {
     expandNestedSubagentParts,
+    extractBotBodySegments,
     groupCompactActivityParts,
     hasVisibleTurnContent,
+    resolvePartGroupKey,
     trailingAssistantText,
 } from '../utils/toolActivity.js'
 import {
@@ -71,6 +74,7 @@ import { ThinkingBlock } from './ThinkingBlock.js'
 import { ToolActivityStack } from './ToolActivityStack.js'
 import { ToolCard } from './ToolCard.js'
 import { TurnHeader } from './TurnHeader.js'
+import { BotProcessingIndicator } from './BotProcessingIndicator.js'
 import { MemoryCitationsView } from './MemoryCitationsView.js'
 import { previewableUserImages, UserMessageImages } from './UserMessageImages.js'
 import { extractMemoryCitations, stripMemoryCitations } from '@cpa/plugin-sdk'
@@ -138,7 +142,111 @@ export interface MessageItemProps {
     forceExpanded?: boolean
     /** Suppress assistant message actions when rendered as an intermediate stage. */
     suppressActions?: boolean
+    /** Render assistant messages inside a left-aligned chat bubble and hide assistant action bar. */
+    isBotSession?: boolean
+    /** Skip the outer Bot bubble wrapper when an enclosing container already renders it. */
+    suppressBotBubble?: boolean
+    /** Flash the Bot bubble border with the theme accent color to highlight a newly arrived unread reply. */
+    highlightUnread?: boolean
     className?: string
+}
+
+export const BOT_MESSAGE_BUBBLE_CLASSNAME = cn(
+    'max-w-full min-w-0 rounded-[var(--radius-card)] border border-[var(--border-subtle)]',
+    'bg-[var(--bg-elevated)] px-3.5 py-2.5 text-[14px] leading-[22px]',
+    'text-[var(--text-primary)] [overflow-wrap:anywhere]',
+    'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-blue)]/40',
+)
+
+export interface BotMessageBubbleProps {
+    children: ReactNode
+    /** Optional Unix timestamp (ms) shown at the bottom-right corner on hover/focus. */
+    timestamp?: number
+    highlightUnread?: boolean
+    beforeSlot?: ReactNode
+    afterSlot?: ReactNode
+    className?: string
+}
+
+/**
+ * Left-aligned Bot message bubble with hover/focus bottom-right exact timestamp.
+ */
+export function BotMessageBubble({
+    children,
+    timestamp,
+    highlightUnread = false,
+    beforeSlot,
+    afterSlot,
+    className,
+}: BotMessageBubbleProps) {
+    const timestampText =
+        typeof timestamp === 'number' ? formatExactDateTime(timestamp) : ''
+    return (
+        <div className={cn('group flex w-full flex-col items-start text-[14px]', className)}>
+            {beforeSlot}
+            <div className="flex w-full max-w-[85%] min-w-0 flex-col items-start">
+                <div className="group/bubble flex max-w-full min-w-0 flex-col items-start">
+                    <div
+                        tabIndex={0}
+                        data-testid="bot-message-bubble"
+                        data-unread-highlight={highlightUnread ? 'true' : undefined}
+                        className={cn(
+                            BOT_MESSAGE_BUBBLE_CLASSNAME,
+                            highlightUnread && 'animate-bot-unread-flash',
+                        )}
+                    >
+                        {children}
+                    </div>
+                    {timestampText ? (
+                        <div
+                            className={cn(
+                                'mt-1 flex min-h-4 w-full items-center justify-end text-[11px] leading-4 text-[var(--text-muted)]',
+                                'opacity-0 transition-opacity group-hover/bubble:opacity-100 group-focus-within/bubble:opacity-100',
+                            )}
+                        >
+                            <time
+                                dateTime={toDateTime(timestamp!)}
+                                className="tabular-nums whitespace-nowrap select-none"
+                                data-testid="bot-message-timestamp"
+                            >
+                                {timestampText}
+                            </time>
+                        </div>
+                    ) : null}
+                </div>
+            </div>
+            {afterSlot}
+        </div>
+    )
+}
+
+/**
+ * Resolves the display timestamp for a Bot message bubble, preferring completion time
+ * and the latest underlying assistant message timestamp over turn start time.
+ */
+export function resolveBotMessageTimestamp(
+    message: DisplayChatMessage,
+): number | undefined {
+    const completedAt = (message as { completedAt?: unknown }).completedAt
+    if (typeof completedAt === 'number' && Number.isFinite(completedAt)) {
+        return completedAt
+    }
+    const lastMessageCreatedAt = (
+        message as { lastMessageCreatedAt?: unknown }
+    ).lastMessageCreatedAt
+    if (
+        typeof lastMessageCreatedAt === 'number' &&
+        Number.isFinite(lastMessageCreatedAt)
+    ) {
+        return lastMessageCreatedAt
+    }
+    if (
+        typeof message.createdAt === 'number' &&
+        Number.isFinite(message.createdAt)
+    ) {
+        return message.createdAt
+    }
+    return undefined
 }
 
 function MarkdownCodeBlock({
@@ -316,7 +424,7 @@ export const UserMessageRenderer = memo(function UserMessageRenderer(
 ) {
     const message = props.value ?? props.message
     const { onEditMessage, className } = props
-    const { t, i18n } = useTranslation()
+    const { t } = useTranslation()
     const services = useHostServices()
     const editTextareaRef = useRef<HTMLDivElement>(null)
     const [initialReferences, setInitialReferences] = useState<{ start: number; name: string }[] | undefined>()
@@ -333,7 +441,10 @@ export const UserMessageRenderer = memo(function UserMessageRenderer(
     const trigger = settings.skills?.trigger ?? '$'
     const sendShortcut = settings.editor?.sendShortcut ?? 'cmdEnter'
 
+    const isBotSession = resolveIsBotSession(message, props.isBotSession, services)
     const isPending = Boolean(message.pendingStatus)
+    // Bot session messages are always queued without queued visual styling or recall controls.
+    const showPendingEffect = isPending && !isBotSession
 
     const handleRecallAndEdit = async () => {
         if (services?.chatMessages?.dequeueMessage) {
@@ -471,23 +582,30 @@ export const UserMessageRenderer = memo(function UserMessageRenderer(
     const images = useMemo(() => previewableUserImages(message.images), [message.images])
     // An image-only prompt shows just its images, without an empty bubble.
     const showBubble = images.length === 0 || hasInlineSkills || Boolean(wholeSkill) || text.trim().length > 0
+    const userTimestampText = formatExactDateTime(message.createdAt)
 
     return (
         <div
             className={cn(
                 'group flex w-full flex-col items-end',
-                isPending && 'pt-1.5 pb-0.5 overflow-visible',
+                showPendingEffect && 'pt-1.5 pb-0.5 overflow-visible',
                 className,
             )}
         >
             <ExtensionSlot name="chat.message.before" props={{ message }} />
             <div className="flex w-full max-w-[85%] min-w-0 flex-col items-end overflow-visible">
+                <div
+                    className={cn(
+                        'group/bubble flex max-w-full min-w-0 flex-col items-end overflow-visible',
+                        isEditing && 'w-full',
+                    )}
+                >
                 {images.length > 0 ? (
                     <UserMessageImages
                         images={images}
                         className={cn(
                             (isEditing || showBubble) && 'mb-1.5',
-                            isPending && 'opacity-80',
+                            showPendingEffect && 'opacity-80',
                         )}
                     />
                 ) : null}
@@ -620,7 +738,7 @@ export const UserMessageRenderer = memo(function UserMessageRenderer(
                             'bg-[var(--bg-elevated)] px-3.5 py-2.5 text-[14px] leading-[22px]',
                             'text-[var(--text-primary)] whitespace-pre-wrap [overflow-wrap:anywhere]',
                             'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-blue)]/40',
-                            isPending && 'border-dashed border-[var(--accent-blue)]/50 opacity-80 shadow-[0_0_12px_rgba(59,130,246,0.2)] ring-1 ring-[var(--accent-blue)]/20 animate-pulse my-1',
+                            showPendingEffect && 'border-dashed border-[var(--accent-blue)]/50 opacity-80 shadow-[0_0_12px_rgba(59,130,246,0.2)] ring-1 ring-[var(--accent-blue)]/20 animate-pulse my-1',
                         )}
                         data-testid={
                             hasInlineSkills || wholeSkill ? 'user-skill-chip' : 'user-message-bubble'
@@ -669,35 +787,29 @@ export const UserMessageRenderer = memo(function UserMessageRenderer(
                     <div
                         className={cn(
                             'mt-0.5 flex min-h-6 items-center gap-1 text-[11px] text-[var(--text-muted)]',
-                            isPending
-                                ? 'opacity-80 transition-opacity hover:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100'
-                                : 'opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100',
+                            showPendingEffect
+                                ? 'opacity-80 transition-opacity hover:opacity-100 group-hover/bubble:opacity-100 group-focus-within/bubble:opacity-100'
+                                : 'opacity-0 transition-opacity group-hover/bubble:opacity-100 group-focus-within/bubble:opacity-100',
                         )}
                     >
-                        <time dateTime={toDateTime(message.createdAt)}>
-                            {formatMessageTime(message.createdAt, i18n.resolvedLanguage)}
-                        </time>
-                        <span aria-hidden="true">·</span>
-                        {isPending && (
+                        {showPendingEffect ? (
                             <>
                                 <span>{message.pendingStatus === 'steer' ? t('message.followUpSteering') : t('message.followUpQueued')}</span>
                                 <span aria-hidden="true">·</span>
+                                <button
+                                    type="button"
+                                    title={t('message.recallAndEdit', { defaultValue: 'Recall and edit' })}
+                                    aria-label={t('message.recallAndEdit', { defaultValue: 'Recall and edit' })}
+                                    onClick={() => void handleRecallAndEdit()}
+                                    className={cn(
+                                        'rounded p-1 text-[var(--text-muted)] transition-colors',
+                                        'hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)]',
+                                        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-blue)]/40 cursor-pointer',
+                                    )}
+                                >
+                                    <Undo2 className="size-3.5" />
+                                </button>
                             </>
-                        )}
-                        {isPending ? (
-                            <button
-                                type="button"
-                                title={t('message.recallAndEdit', { defaultValue: 'Recall and edit' })}
-                                aria-label={t('message.recallAndEdit', { defaultValue: 'Recall and edit' })}
-                                onClick={() => void handleRecallAndEdit()}
-                                className={cn(
-                                    'rounded p-1 text-[var(--text-muted)] transition-colors',
-                                    'hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)]',
-                                    'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-blue)]/40 cursor-pointer',
-                                )}
-                            >
-                                <Undo2 className="size-3.5" />
-                            </button>
                         ) : (
                             <>
                                 {showBubble ? (
@@ -735,8 +847,23 @@ export const UserMessageRenderer = memo(function UserMessageRenderer(
                             </>
                         )}
                         <ExtensionSlot name="chat.message.actions" props={{ message }} />
+                        {userTimestampText ? (
+                            <>
+                                {showPendingEffect || showBubble || Boolean(onEditMessage) ? (
+                                    <span aria-hidden="true">·</span>
+                                ) : null}
+                                <time
+                                    dateTime={toDateTime(message.createdAt)}
+                                    className="tabular-nums whitespace-nowrap select-none"
+                                    data-testid="user-message-timestamp"
+                                >
+                                    {userTimestampText}
+                                </time>
+                            </>
+                        ) : null}
                     </div>
                 ) : null}
+                </div>
             </div>
             <ExtensionSlot name="chat.message.after" props={{ message }} />
         </div>
@@ -746,6 +873,23 @@ export const UserMessageRenderer = memo(function UserMessageRenderer(
 /**
  * Renders an assistant message with markdown text, tool parts, thinking blocks, turn headers, and actions.
  */
+function resolveIsBotSession(
+    message: DisplayChatMessage,
+    isBotSessionProp: boolean | undefined,
+    services: any,
+): boolean {
+    if (isBotSessionProp !== undefined) return isBotSessionProp
+    if (!message.sessionId) return false
+    const sessions = services?.sessions?.getSnapshot?.()
+    if (!Array.isArray(sessions)) return false
+    return Boolean(
+        sessions.find(
+            (session: { id?: string; botId?: string }) =>
+                session?.id === message.sessionId,
+        )?.botId,
+    )
+}
+
 export const AssistantMessageRenderer = memo(function AssistantMessageRenderer(
     props: MessageItemProps & { value?: DisplayChatMessage },
 ) {
@@ -763,11 +907,19 @@ export const AssistantMessageRenderer = memo(function AssistantMessageRenderer(
         suppressTurnHeader = false,
         forceExpanded = false,
         suppressActions = false,
+        isBotSession: isBotSessionProp,
+        suppressBotBubble = false,
+        highlightUnread = false,
         className,
     } = props
     const { t, i18n } = useTranslation()
     const services = useHostServices()
     const chatRenderers = useChatRenderers()
+    const isBotSession = resolveIsBotSession(
+        message,
+        isBotSessionProp,
+        services,
+    )
     const [isRetrying, setIsRetrying] = useState(false)
     const [hasCopiedResult, setHasCopiedResult] = useState(false)
     const [historyOpen, setHistoryOpen] = useState(
@@ -844,32 +996,69 @@ export const AssistantMessageRenderer = memo(function AssistantMessageRenderer(
         message.status === 'done' ||
         message.status === 'error' ||
         message.status === 'aborted'
-    const visible = hasVisibleTurnContent(parts, message.content)
+    const botBodySegments = isBotSession
+        ? extractBotBodySegments(parts, message.content, chatRenderers)
+        : []
+    const visible = isBotSession
+        ? botBodySegments.length > 0
+        : hasVisibleTurnContent(parts, message.content)
 
-    if (compactActivity && streaming && !visible) {
+    const collapsedBodyText = collapsedText ?? trailingAssistantText(parts, message.content)
+
+    if ((compactActivity || isBotSession) && streaming && !visible) {
         if (suppressTurnHeader) return null
+        if (isBotSession) {
+            const processingIndicator = (
+                <BotProcessingIndicator
+                    className={activityStatus ? 'mb-2' : undefined}
+                />
+            )
+            if (!suppressBotBubble) {
+                return (
+                    <BotMessageBubble
+                        beforeSlot={<ExtensionSlot name="chat.message.before" props={{ message }} />}
+                        afterSlot={<ExtensionSlot name="chat.message.after" props={{ message }} />}
+                        className={className}
+                    >
+                        {processingIndicator}
+                        {activityStatus}
+                    </BotMessageBubble>
+                )
+            }
+            return (
+                <div className={cn('w-full text-[14px]', className)}>
+                    <ExtensionSlot name="chat.message.before" props={{ message }} />
+                    {processingIndicator}
+                    {activityStatus}
+                    <ExtensionSlot name="chat.message.after" props={{ message }} />
+                </div>
+            )
+        }
+        const pendingHeader = (
+            <ExtensionSlot
+                name="chat.message.header"
+                props={{
+                    startedAt: message.createdAt,
+                    completedAt: (message as any).completedAt,
+                    streaming: true,
+                    expanded: historyOpen,
+                    pausedMs: (message as any).pausedMs,
+                }}
+                fallback={
+                    <TurnHeader
+                        startedAt={message.createdAt}
+                        completedAt={(message as any).completedAt}
+                        streaming
+                        expanded={historyOpen}
+                        pausedMs={(message as any).pausedMs}
+                    />
+                }
+            />
+        )
         return (
             <div className={cn('w-full text-[14px]', className)}>
                 <ExtensionSlot name="chat.message.before" props={{ message }} />
-                <ExtensionSlot
-                    name="chat.message.header"
-                    props={{
-                        startedAt: message.createdAt,
-                        completedAt: (message as any).completedAt,
-                        streaming: true,
-                        expanded: historyOpen,
-                        pausedMs: (message as any).pausedMs,
-                    }}
-                    fallback={
-                        <TurnHeader
-                            startedAt={message.createdAt}
-                            completedAt={(message as any).completedAt}
-                            streaming
-                            expanded={historyOpen}
-                            pausedMs={(message as any).pausedMs}
-                        />
-                    }
-                />
+                {pendingHeader}
                 {activityStatus}
                 <ExtensionSlot name="chat.message.after" props={{ message }} />
             </div>
@@ -884,109 +1073,211 @@ export const AssistantMessageRenderer = memo(function AssistantMessageRenderer(
 
     const showFullTurn =
         !compactActivity || forceExpanded || streaming || historyOpen
+    const collapsedStandaloneParts =
+        !showFullTurn && hasParts
+            ? expandNestedSubagentParts(parts, toolOverlays).filter(
+                  (part) =>
+                      part.type === 'tool_call' &&
+                      resolvePartGroupKey(part, chatRenderers) === 'standalone',
+              )
+            : []
     const showAssistantActions =
         !suppressActions &&
+        !isBotSession &&
         !streaming &&
         message.status !== 'error' &&
         message.status !== 'aborted' &&
         (visible || Boolean(message.content) || (parts && parts.length > 0) || Boolean(collapsedText))
     const assistantContent = collapsedText ?? assistantText(message)
+    // Bot session bubbles never render TurnHeader (processing/completed labels or top divider).
+    const showTurnHeader =
+        !isBotSession && compactActivity && !suppressTurnHeader && (visible || terminal)
+    const hasRenderedBody = isBotSession
+        ? botBodySegments.length > 0
+        : showFullTurn
+          ? (hasParts || Boolean(message.content.trim()))
+          : (collapsedStandaloneParts.length > 0 || Boolean(collapsedBodyText.trim()))
+    const turnHeaderNode = showTurnHeader ? (
+        <ExtensionSlot
+            name="chat.message.header"
+            props={{
+                startedAt: message.createdAt,
+                completedAt: (message as any).completedAt,
+                streaming,
+                status: message.status,
+                interrupted: isInterrupted,
+                expanded: historyOpen,
+                pausedMs: (message as any).pausedMs,
+                onToggle: terminal ? () => setHistoryOpen((open) => !open) : undefined,
+            }}
+            fallback={
+                <TurnHeader
+                    startedAt={message.createdAt}
+                    completedAt={(message as any).completedAt}
+                    streaming={streaming}
+                    status={message.status}
+                    interrupted={isInterrupted}
+                    expanded={historyOpen}
+                    pausedMs={(message as any).pausedMs}
+                    onToggle={terminal ? () => setHistoryOpen((open) => !open) : undefined}
+                />
+            }
+        />
+    ) : null
+
+    const bodyNode = isBotSession ? (
+        botBodySegments.map((segment, index) => {
+            const isLastSegment = index === botBodySegments.length - 1
+            if (segment.type === 'text') {
+                return (
+                    <div
+                        key={`bot-text-${index}`}
+                        className={index > 0 ? 'mt-2.5' : undefined}
+                    >
+                        <AssistantText
+                            text={segment.text}
+                            citations={isLastSegment ? message.citations : undefined}
+                        />
+                    </div>
+                )
+            }
+            return (
+                <PluginPartHost
+                    key={segment.part.id}
+                    part={segment.part}
+                    message={message}
+                    streaming={streaming && isLastSegment}
+                    isLast={isLastSegment}
+                    onApproveTool={onApproveTool ?? (() => {})}
+                    onRejectTool={onRejectTool ?? (() => {})}
+                    toolOverlays={toolOverlays}
+                />
+            )
+        })
+    ) : showFullTurn ? (
+        hasParts ? (
+            renderParts(parts, {
+                sessionId: message.sessionId,
+                streaming,
+                onApproveTool: onApproveTool ?? (() => {}),
+                onRejectTool: onRejectTool ?? (() => {}),
+                toolOverlays,
+                compactActivity,
+                chatRenderers,
+                citations: message.citations,
+            })
+        ) : (
+            <AssistantText
+                text={message.content}
+                citations={message.citations}
+            />
+        )
+    ) : (
+        <>
+            {collapsedStandaloneParts.map((part, idx) => (
+                <PluginPartHost
+                    key={part.type === 'tool_call' ? part.id : `standalone-${idx}`}
+                    part={part}
+                    message={message}
+                    streaming={false}
+                    isLast={idx === collapsedStandaloneParts.length - 1}
+                    onApproveTool={onApproveTool ?? (() => {})}
+                    onRejectTool={onRejectTool ?? (() => {})}
+                    toolOverlays={toolOverlays}
+                    fallback={
+                        part.type === 'tool_call' ? (
+                            <ToolCard
+                                part={part as any}
+                                onApprove={onApproveTool ?? (() => {})}
+                                onReject={onRejectTool ?? (() => {})}
+                                toolOverlays={toolOverlays}
+                            />
+                        ) : undefined
+                    }
+                />
+            ))}
+            <AssistantText
+                text={collapsedBodyText}
+                citations={message.citations}
+            />
+        </>
+    )
+
+    const errorNode =
+        message.status === 'error' ? (
+            <div
+                data-testid="message-error-card"
+                className="mt-3 first:mt-0 flex flex-col gap-2 rounded-lg border border-[var(--accent-orange)]/30 bg-[var(--accent-orange)]/10 p-3 text-[13px]"
+            >
+                <div className="flex items-start gap-2 text-[var(--accent-orange)]">
+                    <AlertCircle className="mt-0.5 size-4 shrink-0" />
+                    <span className="flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] leading-relaxed">
+                        {(message as any).errorMessage || t('message.error')}
+                    </span>
+                </div>
+                {onRetry ? (
+                    <div className="flex justify-end">
+                        <button
+                            type="button"
+                            disabled={isRetrying}
+                            onClick={() => {
+                                void handleRetry()
+                            }}
+                            className={cn(
+                                'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] font-medium',
+                                'border border-[var(--accent-orange)]/40 bg-[var(--bg-elevated)] text-[var(--text-primary)]',
+                                'transition-colors hover:bg-[var(--bg-sidebar-hover)]',
+                                'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-blue)]/40',
+                                'disabled:pointer-events-none disabled:opacity-50',
+                            )}
+                        >
+                            <RotateCcw
+                                className={cn(
+                                    'size-3 text-[var(--accent-orange)]',
+                                    isRetrying && 'animate-spin',
+                                )}
+                            />
+                            <span>{t('message.retry')}</span>
+                        </button>
+                    </div>
+                ) : null}
+            </div>
+        ) : null
+
+    if (isBotSession) {
+        if (!hasRenderedBody && !activityStatus && message.status !== 'error') {
+            return null
+        }
+        if (!suppressBotBubble) {
+            return (
+                <BotMessageBubble
+                    timestamp={
+                        hasRenderedBody || message.status === 'error'
+                            ? resolveBotMessageTimestamp(message)
+                            : undefined
+                    }
+                    highlightUnread={highlightUnread}
+                    beforeSlot={<ExtensionSlot name="chat.message.before" props={{ message }} />}
+                    afterSlot={<ExtensionSlot name="chat.message.after" props={{ message }} />}
+                    className={className}
+                >
+                    <ExtensionSlot name="chat.message.body" props={{ message }} />
+                    {bodyNode}
+                    {activityStatus}
+                    {errorNode}
+                </BotMessageBubble>
+            )
+        }
+    }
 
     return (
         <div className={cn('w-full text-[14px]', className)}>
             <ExtensionSlot name="chat.message.before" props={{ message }} />
-            {compactActivity && !suppressTurnHeader && (visible || terminal) ? (
-                <ExtensionSlot
-                    name="chat.message.header"
-                    props={{
-                        startedAt: message.createdAt,
-                        completedAt: (message as any).completedAt,
-                        streaming,
-                        status: message.status,
-                        interrupted: isInterrupted,
-                        expanded: historyOpen,
-                        pausedMs: (message as any).pausedMs,
-                        onToggle: terminal ? () => setHistoryOpen((open) => !open) : undefined,
-                    }}
-                    fallback={
-                        <TurnHeader
-                            startedAt={message.createdAt}
-                            completedAt={(message as any).completedAt}
-                            streaming={streaming}
-                            status={message.status}
-                            interrupted={isInterrupted}
-                            expanded={historyOpen}
-                            pausedMs={(message as any).pausedMs}
-                            onToggle={terminal ? () => setHistoryOpen((open) => !open) : undefined}
-                        />
-                    }
-                />
-            ) : null}
+            {turnHeaderNode}
             <ExtensionSlot name="chat.message.body" props={{ message }} />
-            {showFullTurn
-                ? hasParts
-                    ? renderParts(parts, {
-                        sessionId: message.sessionId,
-                        streaming,
-                        onApproveTool: onApproveTool ?? (() => {}),
-                        onRejectTool: onRejectTool ?? (() => {}),
-                        toolOverlays,
-                        compactActivity,
-                        chatRenderers,
-                        citations: message.citations,
-                    })
-                    : (
-                        <AssistantText
-                            text={message.content}
-                            citations={message.citations}
-                        />
-                    )
-                : (
-                    <AssistantText
-                        text={collapsedText ?? trailingAssistantText(parts, message.content)}
-                        citations={message.citations}
-                    />
-                )}
+            {bodyNode}
             {activityStatus}
-            {message.status === 'error' ? (
-                <div
-                    data-testid="message-error-card"
-                    className="mt-3 flex flex-col gap-2 rounded-lg border border-[var(--accent-orange)]/30 bg-[var(--accent-orange)]/10 p-3 text-[13px]"
-                >
-                    <div className="flex items-start gap-2 text-[var(--accent-orange)]">
-                        <AlertCircle className="mt-0.5 size-4 shrink-0" />
-                        <span className="flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] leading-relaxed">
-                            {(message as any).errorMessage || t('message.error')}
-                        </span>
-                    </div>
-                    {onRetry ? (
-                        <div className="flex justify-end">
-                            <button
-                                type="button"
-                                disabled={isRetrying}
-                                onClick={() => {
-                                    void handleRetry()
-                                }}
-                                className={cn(
-                                    'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] font-medium',
-                                    'border border-[var(--accent-orange)]/40 bg-[var(--bg-elevated)] text-[var(--text-primary)]',
-                                    'transition-colors hover:bg-[var(--bg-sidebar-hover)]',
-                                    'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-blue)]/40',
-                                    'disabled:pointer-events-none disabled:opacity-50',
-                                )}
-                            >
-                                <RotateCcw
-                                    className={cn(
-                                        'size-3 text-[var(--accent-orange)]',
-                                        isRetrying && 'animate-spin',
-                                    )}
-                                />
-                                <span>{t('message.retry')}</span>
-                            </button>
-                        </div>
-                    ) : null}
-                </div>
-            ) : null}
+            {errorNode}
             {showAssistantActions ? (
                 <div
                     data-testid="assistant-message-actions"
@@ -1043,7 +1334,7 @@ export const AssistantMessageRenderer = memo(function AssistantMessageRenderer(
                     </div>
                     <ExtensionSlot name="chat.message.actions" props={{ message }} />
                 </div>
-            ) : !suppressActions ? (
+            ) : !suppressActions && !isBotSession ? (
                 <ExtensionSlot name="chat.message.actions" props={{ message }} />
             ) : null}
             <ExtensionSlot name="chat.message.after" props={{ message }} />
@@ -1060,6 +1351,45 @@ function DefaultMessageFallback(props: MessageItemProps) {
 }
 
 export const MessageItem = memo(function MessageItem(props: MessageItemProps) {
+    const services = useHostServices()
+    const customRenderer = useMessageRenderer(props.message)
+    const isBotSession = resolveIsBotSession(
+        props.message,
+        props.isBotSession,
+        services,
+    )
+
+    const isThirdPartyMessageRenderer = Boolean(
+        customRenderer && customRenderer.component !== AssistantMessageRenderer,
+    )
+
+    // Ensure third-party message-level renderers in Bot sessions still render inside
+    // the unified left-aligned Bot bubble without double-nesting fallback bubbles.
+    if (
+        isBotSession &&
+        !props.suppressBotBubble &&
+        props.message.role === 'assistant' &&
+        isThirdPartyMessageRenderer
+    ) {
+        const innerProps: MessageItemProps = {
+            ...props,
+            isBotSession,
+            suppressBotBubble: true,
+        }
+        return (
+            <BotMessageBubble
+                timestamp={resolveBotMessageTimestamp(props.message)}
+                highlightUnread={props.highlightUnread}
+                className={props.className}
+            >
+                <PluginMessageHost
+                    fallback={<DefaultMessageFallback {...innerProps} />}
+                    {...innerProps}
+                />
+            </BotMessageBubble>
+        )
+    }
+
     return (
         <PluginMessageHost
             fallback={<DefaultMessageFallback {...props} />}
@@ -1095,7 +1425,7 @@ export function AssistantText(props: {
     )
 
     return (
-        <div className="flex flex-col">
+        <div className="flex min-w-0 flex-col">
             <div
                 className={cn(
                     'markdown-body prose prose-invert max-w-none min-w-0 [overflow-wrap:anywhere]',
@@ -1189,16 +1519,17 @@ function getDateTimeFormatter(
     return formatter
 }
 
-function formatMessageTime(timestamp: number, language?: string): string {
+export function formatExactDateTime(timestamp: number): string {
     if (!Number.isFinite(timestamp)) return ''
-    const locale = language?.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en-US'
-    return getDateTimeFormatter(locale, {
-        month: locale === 'zh-CN' ? 'numeric' : 'short',
-        day: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: locale === 'zh-CN' ? false : undefined,
-    }).format(new Date(timestamp))
+    const date = new Date(timestamp)
+    if (Number.isNaN(date.getTime())) return ''
+    const year = String(date.getFullYear()).padStart(4, '0')
+    const month = String(date.getMonth() + 1).padStart(2, '0')
+    const day = String(date.getDate()).padStart(2, '0')
+    const hours = String(date.getHours()).padStart(2, '0')
+    const minutes = String(date.getMinutes()).padStart(2, '0')
+    const seconds = String(date.getSeconds()).padStart(2, '0')
+    return `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`
 }
 
 function formatSessionCompletionTime(timestamp: number, language?: string): string {
@@ -1232,7 +1563,9 @@ function formatSessionCompletionTime(timestamp: number, language?: string): stri
 
 function toDateTime(timestamp: number): string | undefined {
     if (!Number.isFinite(timestamp)) return undefined
-    return new Date(timestamp).toISOString()
+    const date = new Date(timestamp)
+    if (Number.isNaN(date.getTime())) return undefined
+    return date.toISOString()
 }
 
 function userText(message: DisplayChatMessage): string {
@@ -1279,6 +1612,28 @@ function renderParts(
                         key={`text-${index}`}
                         text={segment.text}
                         citations={isLastSegment ? opts.citations : undefined}
+                    />
+                )
+            }
+            if (segment.type === 'part') {
+                return (
+                    <PluginPartHost
+                        key={segment.part.id}
+                        part={segment.part}
+                        message={opts.message}
+                        streaming={opts.streaming && isLastSegment}
+                        isLast={isLastSegment}
+                        onApproveTool={opts.onApproveTool}
+                        onRejectTool={opts.onRejectTool}
+                        toolOverlays={opts.toolOverlays}
+                        fallback={
+                            <ToolCard
+                                part={segment.part as any}
+                                onApprove={opts.onApproveTool}
+                                onReject={opts.onRejectTool}
+                                toolOverlays={opts.toolOverlays}
+                            />
+                        }
                     />
                 )
             }

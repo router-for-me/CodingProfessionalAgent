@@ -1131,4 +1131,81 @@ describe('SidebarSessionList sorting by first prompt time', () => {
             }
         })
     })
+
+    describe('bot session isolation', () => {
+        it('excludes sessions with botId from pinned, project groups, uncategorized list, and batch archive', async () => {
+            useProjectStore.setState({
+                projects: [
+                    {
+                        id: 'proj-bot-check',
+                        name: 'Regular Project',
+                        pinned: false,
+                        createdAt: 1000,
+                        updatedAt: 1000,
+                    },
+                ],
+            })
+            useSessionStore.setState({
+                sessions: [
+                    {
+                        id: 'sess-bot-uncat',
+                        title: 'Bot Uncategorized Session',
+                        botId: 'bot-1',
+                        pinned: false,
+                        createdAt: 1000,
+                        updatedAt: 1000,
+                    } as any,
+                    {
+                        id: 'sess-bot-pinned',
+                        title: 'Bot Pinned Session',
+                        botId: 'bot-2',
+                        pinned: true,
+                        createdAt: 1100,
+                        updatedAt: 1100,
+                    } as any,
+                    {
+                        id: 'sess-bot-proj',
+                        title: 'Bot Project Session',
+                        projectId: 'proj-bot-check',
+                        botId: 'bot-3',
+                        pinned: false,
+                        createdAt: 1200,
+                        updatedAt: 1200,
+                    } as any,
+                    {
+                        id: 'sess-normal-uncat',
+                        title: 'Normal Uncategorized Chat',
+                        pinned: false,
+                        createdAt: 1300,
+                        updatedAt: 1300,
+                    },
+                ],
+                currentSessionId: null,
+            })
+            useUiStore.setState({ collapsedGroups: {} })
+
+            render(<SidebarSessionList />)
+
+            expect(screen.getByText('Normal Uncategorized Chat')).toBeInTheDocument()
+            expect(screen.queryByText('Bot Uncategorized Session')).not.toBeInTheDocument()
+            expect(screen.queryByText('Bot Pinned Session')).not.toBeInTheDocument()
+            expect(screen.queryByText('Bot Project Session')).not.toBeInTheDocument()
+
+            // Batch archiving uncategorized chats must NOT archive bot sessions
+            const uncatToggleBtn = screen.getByRole('button', { name: 'Uncategorized' })
+            fireEvent.contextMenu(uncatToggleBtn)
+            const archiveItem = await screen.findByRole('menuitem', {
+                name: 'Archive all completed chats',
+            })
+            fireEvent.click(archiveItem)
+
+            await vi.waitFor(() => {
+                const sessions = useSessionStore.getState().sessions
+                expect(sessions.find((s) => s.id === 'sess-normal-uncat')?.archivedAt).toBeDefined()
+            })
+            const sessionsAfter = useSessionStore.getState().sessions
+            expect(sessionsAfter.find((s) => s.id === 'sess-bot-uncat')?.archivedAt).toBeUndefined()
+            expect(sessionsAfter.find((s) => s.id === 'sess-bot-pinned')?.archivedAt).toBeUndefined()
+        })
+    })
 })

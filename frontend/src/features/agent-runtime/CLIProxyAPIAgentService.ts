@@ -52,6 +52,7 @@ import {
     DEFAULT_SKILLS_SETTINGS,
     DEFAULT_SUBAGENT_SETTINGS,
     type SkillsSettings,
+    type SubagentRole,
     type SubagentsSettings,
 } from '@/types/models'
 import {
@@ -1016,6 +1017,7 @@ export class CLIProxyAPIAgentService implements AgentService {
         {
             runId: string
             sessionId: string
+            parentSessionId?: string
             controller: AbortController
             loop?: AgentLoop
             manager?: ProtocolConnectionManager | null
@@ -1037,10 +1039,35 @@ export class CLIProxyAPIAgentService implements AgentService {
     private lastConfigDisposeError: AgentPreflightError | null = null
     /** Last successfully committed prepared snapshot (tests / diagnostics). */
     private latestSnapshot: PreparedAgentRun | null = null
+    /** Last committed global subagent settings before session-scoped role/enable overrides. */
+    private latestBaseSubagentsSettings: SubagentsSettings | null = null
     /** Immutable subagent configuration associated with each prepared run. */
     private readonly subAgentConfigs = new WeakMap<PreparedAgentRun, SubAgentHostConfig>()
+    /** Reference counts keeping generation snapshots alive across parent runs and detached async subagents. */
+    private readonly snapshotRefCounts = new WeakMap<AgentGenerationSnapshot, number>()
+
+    private retainGenerationSnapshot(snapshot?: AgentGenerationSnapshot | null): void {
+        if (!snapshot) return
+        const current = this.snapshotRefCounts.get(snapshot) ?? 0
+        this.snapshotRefCounts.set(snapshot, current + 1)
+    }
+
+    private async releaseGenerationSnapshot(
+        snapshot?: AgentGenerationSnapshot | null,
+    ): Promise<void> {
+        if (!snapshot) return
+        const current = this.snapshotRefCounts.get(snapshot) ?? 0
+        if (current > 1) {
+            this.snapshotRefCounts.set(snapshot, current - 1)
+            return
+        }
+        this.snapshotRefCounts.delete(snapshot)
+        await disposeGenerationSnapshot(snapshot)
+    }
     /** Per-session locked enhanced system prompt cache. */
     private readonly sessionSystemPrompts = new Map<string, string>()
+    /** Per-session custom system prompt revision keys used to invalidate stale enhanced prompt cache. */
+    private readonly sessionPromptRevisions = new Map<string, string>()
     private readonly childPromptSessionsByParent = new Map<string, Set<string>>()
     private readonly sessionEvictionEpochs = new Map<string, number>()
     /** Single-flight lock preventing duplicate concurrent prompt synthesis per session. */
@@ -1221,6 +1248,21 @@ export class CLIProxyAPIAgentService implements AgentService {
                 return entry
             }
 
+            const promptSessionId = input.sessionId?.trim()
+            if (promptSessionId && input.systemPromptRevision) {
+                const prevRevision = this.sessionPromptRevisions.get(promptSessionId)
+                if (prevRevision !== input.systemPromptRevision) {
+                    if (
+                        prevRevision !== undefined ||
+                        this.sessionSystemPrompts.has(promptSessionId) ||
+                        this.inFlightPromptBuilds.has(promptSessionId)
+                    ) {
+                        this.evictSessionCache(promptSessionId)
+                    }
+                    this.sessionPromptRevisions.set(promptSessionId, input.systemPromptRevision)
+                }
+            }
+
             const models = (input.models ?? (input.model ? [input.model] : []))
                 .map(applyModelSettingsOverrides)
             if (
@@ -1342,6 +1384,41 @@ export class CLIProxyAPIAgentService implements AgentService {
             this.assertNotDisposed()
             let projectCwd = projectResolution.cwd
             let projectPaths = projectResolution.paths
+            let standaloneWorkingDirectory: string | undefined
+            if (
+                !projectCwd &&
+                typeof input.workingDirectory === 'string' &&
+                input.workingDirectory.trim().length > 0
+            ) {
+                const candidate = input.workingDirectory.trim()
+                if (isAbsolutePath(candidate)) {
+                    try {
+                        let stat: { isDir: boolean } | null = null
+                        try {
+                            stat = await abortablePromise(this.bridge.stat(candidate), signal)
+                        } catch {
+                            stat = null
+                        }
+                        if (!stat && typeof this.bridge.mkdirAll === 'function') {
+                            await abortablePromise(this.bridge.mkdirAll(candidate), signal)
+                            stat = await abortablePromise(this.bridge.stat(candidate), signal).catch(() => ({ isDir: true }))
+                        }
+                        if (stat?.isDir) {
+                            standaloneWorkingDirectory = candidate
+                        }
+                    } catch (error) {
+                        throwIfAborted(signal)
+                        diagnostics.push({
+                            type: 'warning',
+                            message: `Working directory unavailable: ${candidate}`,
+                            path: candidate,
+                            resourceType: 'system',
+                        })
+                    }
+                }
+            }
+            throwIfAborted(signal)
+            this.assertNotDisposed()
 
             let worktreePolicy: WorktreeRunPolicy | undefined
             if (input.worktreePolicy) {
@@ -1362,16 +1439,22 @@ export class CLIProxyAPIAgentService implements AgentService {
                 }
             }
 
+            const effectiveToolCwd = projectCwd ?? standaloneWorkingDirectory
+            const hasAllowedToolNames = Array.isArray(input.allowedToolNames)
+
             // Tools known first. If tools end up empty after a project path, treat
             // the project as invalid for resource loading (global-only) — TOCTOU-safe.
             const toolsRaw = await abortablePromise(
-                this.createTools(projectCwd, this.bridge, modelSnapshot, {
+                this.createTools(effectiveToolCwd, this.bridge, modelSnapshot, {
                     extensionRegistry: this.extensionRegistry,
                     scheduleId: input.scheduleId,
                     sessionId: input.sessionId,
                     worktreePolicy,
                     subAgents: this.subAgents,
                     models,
+                    ...(hasAllowedToolNames ? { allowedToolNames: input.allowedToolNames } : {}),
+                    ...(input.preserveTitle ? { preserveTitle: true } : {}),
+                    ...(input.subagentExecutionMode ? { subagentExecutionMode: input.subagentExecutionMode } : {}),
                 }),
                 signal,
             )
@@ -1395,10 +1478,17 @@ export class CLIProxyAPIAgentService implements AgentService {
                 projectPaths = []
             }
 
-            const subagentsSettings: SubagentsSettings =
+            const rawSubagentsSettings: SubagentsSettings =
                 input.subagentsSettings ??
-                this.latestSnapshot?.subagentsSettings ??
+                this.latestBaseSubagentsSettings ??
                 DEFAULT_SUBAGENT_SETTINGS
+            const subagentsSettings: SubagentsSettings = {
+                ...rawSubagentsSettings,
+                ...(input.ensureSubagentsEnabled ? { enabled: true } : {}),
+                ...(input.subagentRoles !== undefined
+                    ? { roles: input.subagentRoles.map((role) => ({ ...role })) }
+                    : {}),
+            }
 
             const skillsSettings: SkillsSettings = {
                 trigger: input.skillsSettings?.trigger ??
@@ -1450,6 +1540,15 @@ export class CLIProxyAPIAgentService implements AgentService {
                     subagentsSettings,
                     skillsSettings,
                     gitSettings,
+                    ...(input.customSystemPrompt !== undefined
+                        ? { customSystemPrompt: input.customSystemPrompt }
+                        : {}),
+                    ...(input.appendSystemPrompt !== undefined
+                        ? { appendSystemPrompt: input.appendSystemPrompt }
+                        : {}),
+                    ...(input.ignoreGlobalSystemFiles
+                        ? { ignoreGlobalSystemFiles: true }
+                        : {}),
                 }),
                 signal,
             )
@@ -1497,7 +1596,7 @@ export class CLIProxyAPIAgentService implements AgentService {
                 ),
                 fastContextCompaction: input.fastContextCompaction !== false,
                 agentDir,
-                projectCwd,
+                projectCwd: projectCwd ?? standaloneWorkingDirectory,
                 projectPaths: Object.freeze(projectPaths.slice()),
                 tools,
                 snapshot: frozenSnapshot,
@@ -1530,20 +1629,69 @@ export class CLIProxyAPIAgentService implements AgentService {
                 ...(input.isNewSession !== undefined
                     ? { isNewSession: input.isNewSession }
                     : {}),
+                ...(hasAllowedToolNames
+                    ? { allowedToolNames: Object.freeze(input.allowedToolNames!.slice()) }
+                    : {}),
+                ...(Array.isArray(input.retryDelaysMs)
+                    ? { retryDelaysMs: Object.freeze(input.retryDelaysMs.slice()) }
+                    : {}),
+                ...(input.retryOnAllErrors !== undefined
+                    ? { retryOnAllErrors: Boolean(input.retryOnAllErrors) }
+                    : {}),
+                ...(input.claimToken ? { claimToken: input.claimToken } : {}),
+                ...(typeof input.expectedPromptRevision === 'number'
+                    ? { expectedPromptRevision: input.expectedPromptRevision }
+                    : {}),
+                ...(input.preserveTitle ? { preserveTitle: true } : {}),
+                ...(input.subagentExecutionMode ? { subagentExecutionMode: input.subagentExecutionMode } : {}),
+                ...(input.ensureSubagentsEnabled ? { ensureSubagentsEnabled: true } : {}),
+                ...(input.subagentRoles !== undefined
+                    ? { subagentRoles: deepFreezeData(deepCloneData(input.subagentRoles)) as readonly SubagentRole[] }
+                    : {}),
                 ...(worktreePolicy ? { worktreePolicy } : {}),
                 generationSnapshot,
             }) as PreparedAgentRun
 
+            // Subagents retain their full role/coding toolset even when the parent session has an allowlist.
+            let subAgentToolsRaw = toolsRaw
+            const subAgentCwd = projectCwd ?? standaloneWorkingDirectory
+            if (
+                hasAllowedToolNames &&
+                subagentsSettings.enabled &&
+                mainTools.some((t) => t.name === 'spawn_agent') &&
+                subAgentCwd
+            ) {
+                subAgentToolsRaw = await abortablePromise(
+                    this.createTools(subAgentCwd, this.bridge, modelSnapshot, {
+                        extensionRegistry: this.extensionRegistry,
+                        scheduleId: input.scheduleId,
+                        sessionId: input.sessionId,
+                        worktreePolicy,
+                        subAgents: this.subAgents,
+                        models,
+                        targetAgent: 'subagent',
+                    }),
+                    signal,
+                )
+                throwIfAborted(signal)
+                this.assertNotDisposed()
+            }
+
             const subAgentConfig: SubAgentHostConfig = {
                 prepared,
-                codingTools: freezeTools(codingToolsOnly(toolsRaw)),
-                allTools: freezeTools(toolsRaw),
+                codingTools: freezeTools(codingToolsOnly(subAgentToolsRaw)),
+                allTools: freezeTools(subAgentToolsRaw),
                 subagentsSettings,
                 gitSettings,
                 models: deepFreezeData(
                     deepCloneData(models),
                 ) as ModelCatalogEntry[],
                 extensionRegistry: this.extensionRegistry,
+                executionMode: input.subagentExecutionMode ?? 'sync',
+                retainSnapshot: () => this.retainGenerationSnapshot(prepared.generationSnapshot),
+                releaseSnapshot: () => {
+                    void this.releaseGenerationSnapshot(prepared.generationSnapshot)
+                },
                 getEntries: input.getEntries,
                 getEnhancedSystemPrompt: (parentSessionId: string) =>
                     this.sessionSystemPrompts.get(parentSessionId),
@@ -1596,6 +1744,7 @@ export class CLIProxyAPIAgentService implements AgentService {
 
                 this.committedGeneration = gen
                 this.latestSnapshot = prepared
+                this.latestBaseSubagentsSettings = rawSubagentsSettings
                 this.subAgents.configure(subAgentConfig, input.sessionId)
                 return prepared
             } finally {
@@ -1723,12 +1872,13 @@ export class CLIProxyAPIAgentService implements AgentService {
         const { prepared, sessionId, runId } = input
         let modelInvoker: RunScopedModelInvoker | undefined
         let warmer: CacheWarmer | undefined
+        this.retainGenerationSnapshot(prepared.generationSnapshot)
         let agentRunSettled = false
         let snapshotDisposed = false
         const disposeSnapshotOnce = async () => {
             if (snapshotDisposed) return
             snapshotDisposed = true
-            await disposeGenerationSnapshot(prepared.generationSnapshot)
+            await this.releaseGenerationSnapshot(prepared.generationSnapshot)
         }
         const maybeDisposeGenerationSnapshot = async () => {
             if (!agentRunSettled) return
@@ -1743,6 +1893,11 @@ export class CLIProxyAPIAgentService implements AgentService {
             gitSettings: prepared.gitSettings,
             models: prepared.models ?? [prepared.model],
             extensionRegistry: this.extensionRegistry,
+            executionMode: prepared.subagentExecutionMode ?? 'sync',
+            retainSnapshot: () => this.retainGenerationSnapshot(prepared.generationSnapshot),
+            releaseSnapshot: () => {
+                void this.releaseGenerationSnapshot(prepared.generationSnapshot)
+            },
             getEnhancedSystemPrompt: (parentSessionId: string) =>
                 this.sessionSystemPrompts.get(parentSessionId),
             resolveEnhancedSystemPrompt: (
@@ -1769,6 +1924,7 @@ export class CLIProxyAPIAgentService implements AgentService {
             {
                 sessionId,
                 runId,
+                turnVisibility: input.turnVisibility,
                 getRuntimeSettings: (input as AgentStreamChatInput).getRuntimeSettings,
             },
             subAgentConfig,
@@ -1992,18 +2148,45 @@ export class CLIProxyAPIAgentService implements AgentService {
                     signal: controller.signal,
                 })
 
+            const resolvePromptWithOptionalRetry = async (): Promise<{
+                systemPrompt: string
+                isEnhanced: boolean
+            }> => {
+                const retryDelays = prepared.retryOnAllErrors
+                    ? (prepared.retryDelaysMs ?? [])
+                    : []
+                let attempt = 0
+                while (true) {
+                    try {
+                        return await this.resolveEffectiveSessionSystemPrompt({
+                            prepared,
+                            sessionId,
+                            client,
+                            entries: input.entries,
+                            isNewSession: input.isNewSession,
+                            additionalContexts,
+                            effectiveTools,
+                            signal: controller.signal,
+                            onBuildChange: input.onSystemPromptBuildChange,
+                        })
+                    } catch (error) {
+                        const aborted =
+                            controller.signal.aborted ||
+                            (error instanceof AgentPreflightError && error.code === 'aborted') ||
+                            (error instanceof Error && error.name === 'AbortError')
+                        if (aborted || attempt >= retryDelays.length) {
+                            throw error
+                        }
+                        const delayMs = retryDelays[attempt]!
+                        attempt += 1
+                        await this.delayFn(delayMs, controller.signal)
+                        throwIfAborted(controller.signal)
+                    }
+                }
+            }
+
             const { systemPrompt: effectiveSystemPrompt, isEnhanced } =
-                await this.resolveEffectiveSessionSystemPrompt({
-                    prepared,
-                    sessionId,
-                    client,
-                    entries: input.entries,
-                    isNewSession: input.isNewSession,
-                    additionalContexts,
-                    effectiveTools,
-                    signal: controller.signal,
-                    onBuildChange: input.onSystemPromptBuildChange,
-                })
+                await resolvePromptWithOptionalRetry()
             enhancedPromptForCache = isEnhanced ? effectiveSystemPrompt : undefined
 
             const runInput: AgentRunInput = {
@@ -2029,6 +2212,10 @@ export class CLIProxyAPIAgentService implements AgentService {
                 cwd: prepared.projectCwd,
                 compactionSettings: prepared.compactionSettings,
                 fastContextCompaction: prepared.fastContextCompaction,
+                ...(prepared.retryDelaysMs ? { retryDelaysMs: prepared.retryDelaysMs } : {}),
+                ...(prepared.retryOnAllErrors ? { retryOnAllErrors: true } : {}),
+                ...(input.turnVisibility ? { turnVisibility: input.turnVisibility } : {}),
+                ...(prepared.claimToken ? { claimToken: prepared.claimToken } : {}),
                 initialCachedContext: prepared.fastContextCompaction
                     ? undefined
                     : this.getValidCachedContext(
@@ -2087,6 +2274,7 @@ export class CLIProxyAPIAgentService implements AgentService {
                         active.loop.abort(active.runId)
                     }
                     this.subAgents.abortAllForParent(active.sessionId)
+                    this.abortChildOps(active.sessionId)
                     active.controller.abort()
                     this.approvals.abortAll(active.runId)
                     void this.cancelSessionWarmers(active.sessionId)
@@ -2095,7 +2283,6 @@ export class CLIProxyAPIAgentService implements AgentService {
             if (!matched) {
                 void this.cancelSessionWarmers(runId)
             }
-            this.abortChildOps()
         } else {
             for (const active of this.activeOps.values()) {
                 if (active.kind === 'stream' && active.loop) {
@@ -2415,6 +2602,7 @@ export class CLIProxyAPIAgentService implements AgentService {
         const op = {
             runId: request.runId,
             sessionId: request.sessionId,
+            parentSessionId: request.parentSessionId,
             controller,
             manager,
         }
@@ -2641,6 +2829,23 @@ export class CLIProxyAPIAgentService implements AgentService {
         )
     }
 
+    prepareSubAgentResume(
+        _sessionId: string,
+        prepared: PreparedAgentRun,
+    ): { config?: SubAgentHostConfig; release: () => void } {
+        const config = this.subAgentConfigs.get(prepared)
+        this.retainGenerationSnapshot(prepared.generationSnapshot)
+        let released = false
+        return {
+            config,
+            release: () => {
+                if (released) return
+                released = true
+                void this.releaseGenerationSnapshot(prepared.generationSnapshot)
+            },
+        }
+    }
+
     evictSessionCache(sessionId: string): void {
         if (!sessionId) return
         this.bumpSessionEvictionEpoch(sessionId)
@@ -2761,8 +2966,11 @@ export class CLIProxyAPIAgentService implements AgentService {
         const hasSessionTitleTool = baseTools.some(
             (t) => t.name === SET_SESSION_TITLE_TOOL_NAME,
         )
+        const titleAllowedByPolicy =
+            !Array.isArray(prepared.allowedToolNames) ||
+            prepared.allowedToolNames.includes(SET_SESSION_TITLE_TOOL_NAME)
         let effectiveTools: AgentTool[] = baseTools
-        if (!hasSessionTitleTool) {
+        if (!hasSessionTitleTool && titleAllowedByPolicy) {
             const titleFactory =
                 this.extensionRegistry.getToolFactory(
                     SET_SESSION_TITLE_TOOL_NAME,
@@ -2775,6 +2983,7 @@ export class CLIProxyAPIAgentService implements AgentService {
                     platform: 'darwin',
                     services: {} as any,
                     sessionId,
+                    ...(prepared.preserveTitle ? { preserveTitle: true } : {}),
                 })
                 if (dynamicTitleTool) {
                     effectiveTools = [dynamicTitleTool, ...baseTools]
@@ -2931,6 +3140,7 @@ export class CLIProxyAPIAgentService implements AgentService {
             skipDynamicTitleAugment = false,
             persistOptions,
         } = params
+        const startEpoch = this.sessionEvictionEpochs.get(sessionId) ?? 0
         try {
             const enhancement = prepared.systemPromptEnhancement!
             const builderModel = resolveEnhancementModel(
@@ -3032,7 +3242,10 @@ export class CLIProxyAPIAgentService implements AgentService {
                 enhancement,
                 requiredToolNames:
                     requiredToolNamesOverride ?? toolPreview.tools.map((tool) => tool.name),
-                requiredCwd: prepared.projectCwd,
+                requiredCwd:
+                    prepared.projectCwd && mutableCore.includes(prepared.projectCwd)
+                        ? prepared.projectCwd
+                        : undefined,
                 hadGitSection: Boolean(prepared.gitSettings),
                 sessionId,
                 signal,
@@ -3049,6 +3262,13 @@ export class CLIProxyAPIAgentService implements AgentService {
             }
 
             try {
+                if ((this.sessionEvictionEpochs.get(sessionId) ?? 0) !== startEpoch) {
+                    throw new AgentPreflightError(
+                        'session_gone',
+                        'Session prompt cache was invalidated during synthesis',
+                        'agent.preflight.session_gone',
+                    )
+                }
                 if (typeof this.bridge.SessionSetSystemPrompt === 'function') {
                     if (signal.aborted) {
                         throw new AgentPreflightError(
@@ -3057,8 +3277,12 @@ export class CLIProxyAPIAgentService implements AgentService {
                             'agent.preflight.aborted',
                         )
                     }
-                    const saved = persistOptions
-                        ? await this.bridge.SessionSetSystemPrompt(sessionId, built, persistOptions)
+                    const effectivePersistOptions =
+                        typeof prepared.expectedPromptRevision === 'number'
+                            ? { ...persistOptions, expectedPromptRevision: prepared.expectedPromptRevision }
+                            : persistOptions
+                    const saved = effectivePersistOptions
+                        ? await this.bridge.SessionSetSystemPrompt(sessionId, built, effectivePersistOptions)
                         : await this.bridge.SessionSetSystemPrompt(sessionId, built)
                     if (saved === false || signal.aborted) {
                         throw new AgentPreflightError(
@@ -3091,6 +3315,13 @@ export class CLIProxyAPIAgentService implements AgentService {
                     'aborted',
                     'System prompt enhancement aborted',
                     'agent.preflight.aborted',
+                )
+            }
+            if ((this.sessionEvictionEpochs.get(sessionId) ?? 0) !== startEpoch) {
+                throw new AgentPreflightError(
+                    'session_gone',
+                    'Session prompt cache was invalidated during synthesis',
+                    'agent.preflight.session_gone',
                 )
             }
             this.sessionSystemPrompts.set(sessionId, built)
@@ -3424,7 +3655,12 @@ export class CLIProxyAPIAgentService implements AgentService {
                 isForkedSession(sessionId) ||
                 hasPriorConversationHistory(entries))
         if (!appliesToModel || !enhancement?.enabled || skipExistingSessionBuild) {
-            let fallback = augmentSystemPromptForSessionTitle(prepared.systemPrompt)
+            const titleAllowedByPolicy =
+                !Array.isArray(prepared.allowedToolNames) ||
+                prepared.allowedToolNames.includes(SET_SESSION_TITLE_TOOL_NAME)
+            let fallback = titleAllowedByPolicy
+                ? augmentSystemPromptForSessionTitle(prepared.systemPrompt)
+                : prepared.systemPrompt
             if (additionalContexts.length > 0) {
                 fallback += '\n\n' + additionalContexts.join('\n\n')
             }
@@ -3483,8 +3719,11 @@ export class CLIProxyAPIAgentService implements AgentService {
         }
     }
 
-    private abortChildOps(): void {
+    private abortChildOps(parentSessionId?: string): void {
         for (const child of this.childOps.values()) {
+            if (parentSessionId !== undefined && child.parentSessionId !== parentSessionId) {
+                continue
+            }
             if (child.loop) {
                 child.loop.abort(child.runId)
             }
@@ -3526,6 +3765,7 @@ export class CLIProxyAPIAgentService implements AgentService {
         this.approvals.abortAll()
         this.sessionCachedContexts.clear()
         this.sessionSystemPrompts.clear()
+        this.sessionPromptRevisions.clear()
         this.childPromptSessionsByParent.clear()
         this.sessionEvictionEpochs.clear()
         for (const entry of this.inFlightPromptBuilds.values()) {
@@ -3550,6 +3790,7 @@ export class CLIProxyAPIAgentService implements AgentService {
             }
         }
         this.latestSnapshot = null
+        this.latestBaseSubagentsSettings = null
         this.runtimeInfo = null
     }
 

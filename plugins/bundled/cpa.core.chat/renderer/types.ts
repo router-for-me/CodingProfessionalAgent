@@ -83,9 +83,13 @@ export interface DisplayChatMessage {
   status?: 'streaming' | 'done' | 'error' | 'aborted'
   createdAt: number
   completedAt?: number
+  /** Timestamp of the latest underlying assistant message in a merged turn. */
+  lastMessageCreatedAt?: number
   pausedMs?: number
   updatedAt?: number
   citations?: MemoryCitation
+  /** Optional boundary identifier separating turns whose triggering user entry was hidden. */
+  turnBoundaryId?: string
   [key: string]: unknown
 }
 

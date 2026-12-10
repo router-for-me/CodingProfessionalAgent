@@ -51,7 +51,10 @@ export const memoriesAgentEntry = definePluginEntry({
                 order: 15,
                 targetAgent: 'main',
                 load: (input: ResourceProviderInput) => {
-                    const memoryContext = loadMemoryContext({ localMemoryEnabled: input.localMemoryEnabled })
+                    const memoryContext = loadMemoryContext({
+                        localMemoryEnabled: input.localMemoryEnabled,
+                        availableToolNames: input.availableToolNames,
+                    })
                     return memoryContext === null ? [] : [{ id: 'memory', content: memoryContext, order: 15 }]
                 },
             },

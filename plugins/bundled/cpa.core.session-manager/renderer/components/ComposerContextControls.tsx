@@ -72,6 +72,10 @@ export function ProjectPickerControl({ sessionId, disabled, ...props }: Composer
         }
     }
 
+    if (currentSession?.botId) {
+        return null
+    }
+
     return (
         <ProjectPicker
             value={projectId}
@@ -137,6 +141,10 @@ export function WorkLocationPickerControl({ sessionId, disabled, ...props }: Com
                 workLocation: nextLocation,
             })
         }
+    }
+
+    if (currentSession?.botId) {
+        return null
     }
 
     const isWorktree = workLocation === 'worktree'
@@ -252,7 +260,7 @@ export function EnvironmentPickerControl({ sessionId, disabled, ...props }: Comp
         ? (currentSession.environmentId ?? null)
         : (pendingContext.environmentId ?? null))
 
-    if (workLocation !== 'worktree') {
+    if (currentSession?.botId || workLocation !== 'worktree') {
         return null
     }
 
@@ -316,7 +324,7 @@ export function BranchPickerControl({ sessionId, disabled, ...props }: ComposerC
         return selectedProject ? getProjectPaths(selectedProject) : []
     }, [selectedProject, currentSession?.workLocation, worktreePath])
 
-    if (!projectId) {
+    if (currentSession?.botId || !projectId) {
         return null
     }
 

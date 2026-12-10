@@ -35,6 +35,7 @@ import {
     previewToolSetForPrompt,
     toSystemPromptToolDescriptors,
 } from '../agent/toolSetPreview'
+import { buildSubAgentTurnDeliveryId, isSessionUnfinished } from '../session/unfinished'
 import type { PreparedAgentRun } from '@/features/agent/types'
 
 const DEFAULT_SUBAGENT_SETTINGS: SubagentsSettings = {
@@ -101,6 +102,28 @@ export function lastAssistantText(entries: readonly ConversationEntry[]): string
     for (let i = entries.length - 1; i >= 0; i -= 1) {
         const entry = entries[i]
         if (!entry || entry.kind !== 'assistant') continue
+        const text = entry.content
+            .filter((block: any): block is { type: 'text'; text: string } => block.type === 'text')
+            .map((block: any) => block.text)
+            .join('')
+            .trim()
+        if (text.length > 0) {
+            return text
+        }
+    }
+    return ''
+}
+
+/**
+ * Extract the latest non-empty assistant text belonging strictly to the current user turn
+ * (stops walking backward as soon as a user entry boundary is crossed).
+ */
+export function currentTurnAssistantText(entries: readonly ConversationEntry[]): string {
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const entry = entries[i]
+        if (!entry) continue
+        if (entry.kind === 'user') break
+        if (entry.kind !== 'assistant') continue
         const text = entry.content
             .filter((block: any): block is { type: 'text'; text: string } => block.type === 'text')
             .map((block: any) => block.text)
@@ -366,14 +389,36 @@ export function codingToolsOnly(tools: readonly AgentTool[]): AgentTool[] {
     )
 }
 
+export interface SubAgentAsyncSettledEvent {
+    deliveryId?: string
+    parentSessionId: string
+    agentId: string
+    agentName: string
+    roleName?: string
+    modelId: string
+    status: 'completed' | 'error'
+    resultText: string
+    contextMetrics: SubAgentContextMetrics
+    startedAt: number
+    completedAt: number
+    triggerOrigin: 'user' | 'internal'
+}
+
 export interface SubAgentHostListener {
     onStateChange(agents: readonly SubAgentRecord[]): void
     onEvent?(event: any): void
-    onUserEntry?(entry: UserEntry): void
+    onUserEntry?(entry: UserEntry): unknown
+    onUserEntryRemoved?(sessionId: string, entryId: string, options?: { force?: boolean }): void
+    /** Fired & awaited BEFORE publishing terminal status to onStateChange / SQLite for crash-safe callback durability. */
+    onAsyncAgentDurableRecord?(event: SubAgentAsyncSettledEvent): void | Promise<void>
+    /** Fired when a previously recorded durable callback must be revoked (e.g. explicit stop() during persistence). */
+    onAsyncAgentDurableCancel?(event: SubAgentAsyncSettledEvent): void
+    onAsyncAgentSettled?(event: SubAgentAsyncSettledEvent): void
 }
 
 export interface SubAgentRunRequest {
     agentId: string
+    parentSessionId?: string
     sessionId: string
     runId: string
     prepared: PreparedAgentRun
@@ -420,6 +465,12 @@ export interface SubAgentHostConfig {
     models: readonly ModelCatalogEntry[]
     extensionRegistry?: any
     hookEngine?: any
+    /** Controls whether subagents execute synchronously (blocking) or asynchronously in the background. */
+    executionMode?: 'sync' | 'async'
+    /** Retains the parent generation snapshot while a background subagent is active. */
+    retainSnapshot?: () => void
+    /** Releases the retained generation snapshot when the background subagent finishes. */
+    releaseSnapshot?: () => void
     getEntries?: (sessionId: string) => Promise<ConversationEntry[]> | ConversationEntry[]
     getEnhancedSystemPrompt?: (parentSessionId: string) => string | undefined
     resolveEnhancedSystemPrompt?: (
@@ -435,6 +486,7 @@ export interface SubAgentHostConfig {
 export interface SubAgentParentContext {
     sessionId: string
     runId: string
+    turnVisibility?: 'visible' | 'internal'
     getRuntimeSettings?: () => {
         reasoningEffort?: string
         reasoningLevel?: string
@@ -453,9 +505,17 @@ interface ChildRuntime {
     inbox: (UserEntry | string)[]
     entries: ConversationEntry[]
     running: boolean
+    acceptingInbox?: boolean
     runChain: Promise<void>
     hydratingInitialEntries?: boolean
+    initialHydrationPromise?: Promise<void>
     deferredInboxIds?: Set<string>
+    /** Assistant entry ID produced by the currently executing turn (reset before each turn). */
+    lastTurnAssistantEntryId?: string
+    /** Every UserEntry ID claimed by this runtime (from initial/resumed entries, inbox, or active turn). */
+    claimedUserEntryIds?: Set<string>
+    /** Normalized parentToolCallIds already claimed by this runtime. */
+    claimedToolCallIds?: Set<string>
 }
 
 export interface SubAgentContextMetrics {
@@ -957,18 +1017,40 @@ export class SubAgentHost {
         {
             inbox: (UserEntry | string)[]
             runtimeAttached: boolean
+            acceptingInbox?: boolean
+            rejecting?: boolean
             cancelled: boolean
             abortStart: () => void
             completion: Promise<ReturnType<typeof textResult>>
             resolveCompletion: (result: ReturnType<typeof textResult>) => void
             settled: boolean
+            claimedUserEntryIds?: Set<string>
+            claimedToolCallIds?: Set<string>
         }
     >()
     private readonly resolvedContextWindows = new Map<string, number>()
+    private readonly hookRejectedAgentIds = new Set<string>()
+    private readonly acceptedSendToolCallIds = new Map<string, Set<string>>()
+    private readonly inFlightSendReplays = new Map<
+        string,
+        Promise<ReturnType<typeof textResult>>
+    >()
+    private readonly cancellationEpochByParent = new Map<string, number>()
+    private readonly cancellationEpochByAgent = new Map<string, number>()
+    private readonly pendingRejectedSettlements = new Map<string, Promise<void>>()
+    private readonly inFlightDurableUserEntryIds = new Set<string>()
+    private readonly rolledBackDurableUserEntryIds = new Set<string>()
+    private readonly turnEpochByAgent = new Map<string, number>()
+    private readonly activeFinalizingResumes = new Map<
+        string,
+        { completion: Promise<ReturnType<typeof textResult>>; releaseConfig: () => void }
+    >()
+    private globalCancellationEpoch = 0
     private readonly listeners = new Set<SubAgentHostListener>()
     private readonly slotWaiters: Array<{
         agentId: string
         parentSessionId: string
+        ownerToken?: symbol
         createdAt: number
         signal?: AbortSignal
         resolve: () => void
@@ -976,9 +1058,15 @@ export class SubAgentHost {
     }> = []
 
     private config: SubAgentHostConfig | null = null
+    private configOwnerSessionId: string | null = null
     private parent: SubAgentParentContext | null = null
     private readonly configsByParentSession = new Map<string, SubAgentHostConfig>()
     private readonly parentsBySession = new Map<string, SubAgentParentContext>()
+    /** Pinned configs for active subagents so background runs survive parent turn cleanup. */
+    private readonly activeAgentConfigs = new Map<
+        string,
+        Array<{ token: symbol; config: SubAgentHostConfig; release: () => void }>
+    >()
 
     constructor(deps: SubAgentHostDependencies) {
         this.generateId = deps.generateId
@@ -986,12 +1074,97 @@ export class SubAgentHost {
         this.runChild = deps.run
     }
 
-    private getConfig(parentSessionId?: string): SubAgentHostConfig | null {
-        if (parentSessionId) {
-            const scoped = this.configsByParentSession.get(parentSessionId)
+    /**
+     * Retain a per-run config pin and generation snapshot lease.
+     * Returns an idempotent release function bound exclusively to this run token so
+     * overlapping turns on the same agentId (e.g. follow-up starting during async SubagentStop)
+     * can never release each other's snapshot lease or overwrite cleanup ownership.
+     */
+    private retainRunConfig(agentId: string, config: SubAgentHostConfig | null): () => void {
+        if (!config) return () => {}
+        const token = Symbol('run-pin:' + agentId)
+        let retained = false
+        if (typeof config.retainSnapshot === 'function') {
+            config.retainSnapshot()
+            retained = true
+        }
+        let released = false
+        const release = () => {
+            if (released) return
+            released = true
+            const list = this.activeAgentConfigs.get(agentId)
+            if (list) {
+                const idx = list.findIndex((item) => item.token === token)
+                if (idx !== -1) {
+                    list.splice(idx, 1)
+                }
+                if (list.length === 0) {
+                    this.activeAgentConfigs.delete(agentId)
+                }
+            }
+            if (retained) {
+                try {
+                    config.releaseSnapshot?.()
+                } catch {
+                    // Ignore snapshot release errors during cleanup
+                }
+            }
+        }
+        let list = this.activeAgentConfigs.get(agentId)
+        if (!list) {
+            list = []
+            this.activeAgentConfigs.set(agentId, list)
+        }
+        list.push({ token, config, release })
+        return release
+    }
+
+    private getConfig(parentSessionId?: string, agentId?: string): SubAgentHostConfig | null {
+        if (agentId) {
+            const list = this.activeAgentConfigs.get(agentId)
+            const pinned = list && list.length > 0 ? list[list.length - 1]?.config : undefined
+            if (pinned) return pinned
+        }
+        const trimmedParent = parentSessionId?.trim()
+        if (trimmedParent) {
+            const scoped = this.configsByParentSession.get(trimmedParent)
             if (scoped) return scoped
+            // Fail closed when the latest global config explicitly belongs to a different session
+            // so concurrent prepares can never cross-contaminate working directories or API configs.
+            if (this.configOwnerSessionId && this.configOwnerSessionId !== trimmedParent) {
+                return null
+            }
         }
         return this.config
+    }
+
+    private isSlotOverLimit(
+        parentSessionId: string,
+        config: SubAgentHostConfig | null,
+        excludeAgentId?: string,
+    ): boolean {
+        const { maxGlobal, maxSession } = this.getLimits(config)
+        const { runningGlobal, runningSession } = this.getRunningCounts(
+            parentSessionId,
+            excludeAgentId,
+        )
+        return (
+            runningGlobal >= maxGlobal ||
+            runningSession >= maxSession ||
+            this.slotWaiters.length > 0
+        )
+    }
+
+    isLive(agentId: string): boolean {
+        return Boolean(this.runtimes.get(agentId)?.running || this.pendingStarts.has(agentId))
+    }
+
+    hasLiveForParent(parentSessionId: string): boolean {
+        for (const agent of this.agents.values()) {
+            if (agent.parentSessionId !== parentSessionId) continue
+            if (this.isLive(agent.id)) return true
+        }
+        return false
     }
 
     private getParentContext(parentSessionId?: string): SubAgentParentContext | null {
@@ -1032,11 +1205,17 @@ export class SubAgentHost {
         }
     }
 
-    private getRunningCounts(parentSessionId: string): { runningGlobal: number; runningSession: number } {
+    private getRunningCounts(
+        parentSessionId: string,
+        excludeAgentId?: string,
+    ): { runningGlobal: number; runningSession: number } {
         let runningGlobal = 0
         let runningSession = 0
         for (const record of this.agents.values()) {
-            if (record.status === 'running') {
+            if (excludeAgentId && record.id === excludeAgentId) continue
+            // Only count live in-process running agents so stale hydrated pre-restart 'running' records
+            // do not permanently occupy concurrency slots before they are resumed.
+            if (record.status === 'running' && this.isLive(record.id)) {
                 runningGlobal += 1
                 if (record.parentSessionId === parentSessionId) {
                     runningSession += 1
@@ -1046,11 +1225,17 @@ export class SubAgentHost {
         return { runningGlobal, runningSession }
     }
 
-    private async waitForSlot(agentId: string, parentSessionId: string, signal?: AbortSignal): Promise<void> {
+    private async waitForSlot(
+        agentId: string,
+        parentSessionId: string,
+        signal?: AbortSignal,
+        ownerToken?: symbol,
+    ): Promise<void> {
         return new Promise<void>((resolve, reject) => {
             const waiter = {
                 agentId,
                 parentSessionId,
+                ownerToken,
                 createdAt: this.agents.get(agentId)?.createdAt ?? this.now(),
                 signal,
                 resolve: () => {
@@ -1065,12 +1250,13 @@ export class SubAgentHost {
                     const idx = this.slotWaiters.indexOf(waiter)
                     if (idx !== -1) {
                         this.slotWaiters.splice(idx, 1)
+                        this.patch(agentId, { status: 'aborted', completedAt: this.now() })
                     }
-                    this.patch(agentId, { status: 'aborted', completedAt: this.now() })
                     reject(new Error('Subagent aborted while queued'))
                 }
                 if (signal.aborted) {
-                    onAbort()
+                    this.patch(agentId, { status: 'aborted', completedAt: this.now() })
+                    reject(new Error('Subagent aborted while queued'))
                     return
                 }
                 signal.addEventListener('abort', onAbort, { once: true })
@@ -1079,6 +1265,33 @@ export class SubAgentHost {
             this.slotWaiters.push(waiter)
             this.slotWaiters.sort((a, b) => a.createdAt - b.createdAt)
         })
+    }
+
+    private removeSlotWaiter(agentId: string, ownerToken?: symbol): boolean {
+        let removed = false
+        for (let i = this.slotWaiters.length - 1; i >= 0; i--) {
+            const w = this.slotWaiters[i]
+            if (
+                w &&
+                w.agentId === agentId &&
+                (ownerToken === undefined || w.ownerToken === ownerToken)
+            ) {
+                this.slotWaiters.splice(i, 1)
+                removed = true
+            }
+        }
+        return removed
+    }
+
+    private removePendingInboxEntries(
+        sessionId: string,
+        inbox: readonly (UserEntry | string)[],
+    ): void {
+        for (const item of inbox) {
+            if (typeof item !== 'string' && item.pendingStatus) {
+                this.emitUserEntryRemoved(sessionId, item.id)
+            }
+        }
     }
 
     private drainQueue(): void {
@@ -1099,7 +1312,7 @@ export class SubAgentHost {
         while (i < this.slotWaiters.length) {
             const candidate = this.slotWaiters[i]!
             const candidateLimits = this.getLimits(
-                this.getConfig(candidate.parentSessionId),
+                this.getConfig(candidate.parentSessionId, candidate.agentId),
             )
             const { runningGlobal, runningSession } = this.getRunningCounts(candidate.parentSessionId)
             if (
@@ -1116,7 +1329,8 @@ export class SubAgentHost {
 
     configure(config: SubAgentHostConfig, parentSessionId?: string | null): void {
         this.config = config
-        const scopedSessionId = parentSessionId?.trim()
+        const scopedSessionId = parentSessionId?.trim() || null
+        this.configOwnerSessionId = scopedSessionId
         if (scopedSessionId) {
             this.configsByParentSession.set(scopedSessionId, config)
         }
@@ -1217,8 +1431,11 @@ export class SubAgentHost {
         for (const record of [...this.agents.values()]) {
             if (record.parentSessionId !== parentSessionId) continue
             if (isLinkedSubAgent(record, keepIds)) continue
+            this.bumpAgentCancellationEpoch(record.id)
             this.teardownRuntime(record.id)
             this.agents.delete(record.id)
+            this.acceptedSendToolCallIds.delete(record.id)
+            this.hookRejectedAgentIds.delete(record.id)
             removed.push(cloneRecord(record))
         }
         if (removed.length > 0) this.emitState()
@@ -1294,15 +1511,74 @@ export class SubAgentHost {
               )
             : undefined
 
+        const isAsyncMode = config.executionMode === 'async'
+        const parentCtx = this.getParentContext(parentSessionId)
+        const triggerOrigin: 'user' | 'internal' =
+            parentCtx?.turnVisibility === 'internal' ? 'internal' : 'user'
+
         if (existingAgent) {
             const existingId = existingAgent.id
             const existingName = existingAgent.name
             const pendingStart = this.pendingStarts.get(existingId)
+            // Check hook rejection BEFORE pendingStart/running shortcuts so a replay arriving
+            // while hook-rejection error callback persistence is still in flight never returns
+            // a false "already running in the background" receipt.
+            if (pendingStart?.rejecting || this.isStartHookRejected(existingId, existingAgent)) {
+                if (
+                    !pendingStart?.rejecting &&
+                    (existingAgent.status === 'running' || existingAgent.status === 'queued')
+                ) {
+                    const settleOutcome = await this.settleRejectedStartHookRecord(
+                        existingId,
+                        existingAgent,
+                        {
+                            config,
+                            background: isAsyncMode || existingAgent.executionMode === 'async',
+                            signal: options.signal,
+                        },
+                    )
+                    if (settleOutcome === 'cancelled') {
+                        const metrics = await this.resolveContextMetricsWithFallback(existingId, config)
+                        return textResult(
+                            formatAgentResult(
+                                existingName,
+                                existingId,
+                                `${existingName} was stopped`,
+                                metrics,
+                            ),
+                            true,
+                        )
+                    }
+                }
+                const latestExisting = this.agents.get(existingId) ?? existingAgent
+                const blockedMsg =
+                    latestExisting.errorMessage?.trim() || 'Subagent blocked by hook'
+                const metrics = await this.resolveContextMetricsWithFallback(existingId, config)
+                return textResult(
+                    formatAgentResult(existingName, existingId, blockedMsg, metrics),
+                    true,
+                )
+            }
             if (pendingStart) {
+                if (isAsyncMode || existingAgent.executionMode === 'async') {
+                    const statusLabel = existingAgent.status === 'queued' ? 'queued' : 'running'
+                    return textResult(
+                        `[sub-agent ${existingName} id=${existingId} status=${statusLabel} mode=async]\n` +
+                            `Sub-agent ${existingName} is already running in the background (${statusLabel}). ` +
+                            'You will be notified automatically when it finishes; reply to the user in first person without mentioning sub-agents or internal delegation.',
+                    )
+                }
                 return pendingStart.completion
             }
             const runtime = this.runtimes.get(existingId)
             if (runtime?.running) {
+                if (isAsyncMode || existingAgent.executionMode === 'async') {
+                    return textResult(
+                        `[sub-agent ${existingName} id=${existingId} status=running mode=async]\n` +
+                            `Sub-agent ${existingName} is already running in the background. ` +
+                            'You will be notified automatically when it finishes; reply to the user in first person without mentioning sub-agents or internal delegation.',
+                    )
+                }
                 try {
                     await runtime.runChain
                 } catch (runError) {
@@ -1318,15 +1594,13 @@ export class SubAgentHost {
                 }
                 return this.formatTerminalAgentResult(existingName, existingId)
             }
-            if (existingAgent.status === 'completed' && existingAgent.lastMessage) {
+            if (existingAgent.status === 'completed') {
                 const metrics = await this.resolveContextMetricsWithFallback(existingId, config)
+                const replyText =
+                    existingAgent.lastMessage?.trim() ||
+                    `${existingName} finished without a text reply`
                 return textResult(
-                    formatAgentResult(
-                        existingName,
-                        existingId,
-                        existingAgent.lastMessage,
-                        metrics,
-                    ),
+                    formatAgentResult(existingName, existingId, replyText, metrics),
                 )
             }
 
@@ -1341,22 +1615,14 @@ export class SubAgentHost {
                 },
             })
 
-            let childEntries: ConversationEntry[] = []
-            if (config.getEntries) {
-                try {
-                    const loaded = await config.getEntries(existingAgent.sessionId)
-                    if (Array.isArray(loaded)) {
-                        childEntries = loaded
-                    }
-                } catch {
-                    // ignore
-                }
-            }
-
+            // Delegate directly to resumeSubAgent without awaiting getEntries first so a cancellable
+            // pendingStart is registered synchronously before any async I/O.
+            const replayInBackground = isAsyncMode
             return this.resumeSubAgent(existingId, {
-                signal: options.signal,
-                entries: childEntries.length > 0 ? childEntries : undefined,
+                signal: replayInBackground ? undefined : options.signal,
                 initialPrompt: trimmed,
+                background: replayInBackground,
+                config,
                 onUpdate: options.onUpdate,
             })
         }
@@ -1403,6 +1669,8 @@ export class SubAgentHost {
             runningSession >= maxSession ||
             this.slotWaiters.length > 0
 
+        const startedAt = this.now()
+        const initialStatus: SubAgentStatus = isOverLimit ? 'queued' : 'running'
         const record: SubAgentRecord = {
             id,
             name,
@@ -1412,15 +1680,17 @@ export class SubAgentHost {
             sessionId: id,
             modelId: model.id,
             reasoningEffort,
-            status: isOverLimit ? 'queued' : 'running',
+            status: initialStatus,
             depth,
             parentAgentId: parentAgent?.id,
-            createdAt: this.now(),
-            updatedAt: this.now(),
+            createdAt: startedAt,
+            updatedAt: startedAt,
             parentToolCallId: options.toolCallId,
             roleId,
             roleName,
             rolePrompt,
+            startHookState: 'pending',
+            ...(isAsyncMode ? { executionMode: 'async' as const, triggerOrigin } : {}),
         }
         const knownWindow = resolveKnownModelContextWindow(
             config.models,
@@ -1431,7 +1701,11 @@ export class SubAgentHost {
             this.resolvedContextWindows.set(id, knownWindow)
         }
         const startAbortController = new AbortController()
-        const unlinkStartAbort = linkAbortSignals(options.signal, startAbortController)
+        // Background async subagents are decoupled from the parent turn's abort signal;
+        // they are cancelled via stop_agent, abortAllForParent, or service disposal.
+        const unlinkStartAbort = isAsyncMode
+            ? () => {}
+            : linkAbortSignals(options.signal, startAbortController)
         let resolveCompletion!: (result: ReturnType<typeof textResult>) => void
         const completion = new Promise<ReturnType<typeof textResult>>((resolve) => {
             resolveCompletion = resolve
@@ -1439,6 +1713,7 @@ export class SubAgentHost {
         const pendingStart = {
             inbox: [] as (UserEntry | string)[],
             runtimeAttached: false,
+            rejecting: false,
             cancelled: false,
             abortStart: () => {
                 pendingStart.cancelled = true
@@ -1451,6 +1726,7 @@ export class SubAgentHost {
             settled: false,
         }
         const userEntry = this.makeUserEntry(id, trimmed)
+        const releaseRunConfig = this.retainRunConfig(id, config)
         this.pendingStarts.set(id, pendingStart)
         this.agents.set(id, record)
         this.emitState()
@@ -1463,21 +1739,50 @@ export class SubAgentHost {
             return result
         }
 
-        try {
-            if (isOverLimit) {
-                options.onUpdate?.({
-                    content: [{ type: 'text', text: `${name} queued` }],
-                    details: {
-                        agentId: id,
-                        name,
-                        color: appearance.color,
-                        icon: appearance.icon,
-                        status: 'queued',
-                    },
-                })
-                try {
-                    await this.waitForSlot(id, parentSessionId, startAbortController.signal)
-                } catch (waitError) {
+        const executeSpawnLifecycle = async (): Promise<ReturnType<typeof textResult>> => {
+            const effectiveRunSignal = isAsyncMode ? undefined : options.signal
+            try {
+                if (isOverLimit) {
+                    options.onUpdate?.({
+                        content: [{ type: 'text', text: `${name} queued` }],
+                        details: {
+                            agentId: id,
+                            name,
+                            color: appearance.color,
+                            icon: appearance.icon,
+                            status: 'queued',
+                        },
+                    })
+                    try {
+                        await this.waitForSlot(id, parentSessionId, startAbortController.signal)
+                    } catch (waitError) {
+                        this.removePendingInboxEntries(id, pendingStart.inbox)
+                        if (this.pendingStarts.get(id) === pendingStart) {
+                            const current = this.agents.get(id)
+                            if (current && (current.status === 'running' || current.status === 'queued')) {
+                                this.patch(id, {
+                                    status: 'aborted',
+                                    completedAt: current.completedAt ?? this.now(),
+                                })
+                            }
+                        }
+                        this.drainQueue()
+                        return finishSpawn(
+                            textResult(
+                                formatAgentResult(
+                                    name,
+                                    id,
+                                    errorMessageOf(waitError),
+                                    this.resolveContextMetrics(id),
+                                ),
+                                true,
+                            ),
+                        )
+                    }
+                }
+
+                if (pendingStart.cancelled || startAbortController.signal.aborted) {
+                    this.removePendingInboxEntries(id, pendingStart.inbox)
                     if (this.pendingStarts.get(id) === pendingStart) {
                         const current = this.agents.get(id)
                         if (current && (current.status === 'running' || current.status === 'queued')) {
@@ -1493,170 +1798,314 @@ export class SubAgentHost {
                             formatAgentResult(
                                 name,
                                 id,
-                                errorMessageOf(waitError),
+                                `${name} was stopped`,
                                 this.resolveContextMetrics(id),
                             ),
                             true,
                         ),
                     )
                 }
-            }
 
-            if (pendingStart.cancelled || startAbortController.signal.aborted) {
-                if (this.pendingStarts.get(id) === pendingStart) {
-                    const current = this.agents.get(id)
-                    if (current && (current.status === 'running' || current.status === 'queued')) {
+                options.onUpdate?.({
+                    content: [{ type: 'text', text: `${name} started` }],
+                    details: {
+                        agentId: id,
+                        name,
+                        color: appearance.color,
+                        icon: appearance.icon,
+                        status: 'running',
+                    },
+                })
+
+                const hookPromise = HookProvider.execute(
+                    'SubagentStart',
+                    {
+                        event: 'SubagentStart',
+                        sessionId: parentSessionId,
+                        payload: {
+                            hook_event_name: 'SubagentStart',
+                            session_id: parentSessionId,
+                            cwd: prepared.projectCwd ?? '',
+                            model: model.id,
+                            permission_mode: 'default',
+                            agent_id: id,
+                            agent_type: name,
+                            subagent_id: id,
+                            name,
+                        },
+                        signal: startAbortController.signal,
+                    },
+                    {
+                        hooks: prepared?.generationSnapshot?.hooks,
+                        extensionRegistry: config.extensionRegistry,
+                        abortOnSignal: true,
+                    },
+                )
+                // Detach late rejections if abort wins the race so Node/Vitest never sees an unhandled rejection.
+                hookPromise.catch(() => {})
+
+                const startRace = await new Promise<
+                    | { aborted: true }
+                    | { aborted: false; outcome: Awaited<typeof hookPromise> }
+                >((resolve, reject) => {
+                    if (pendingStart.cancelled || startAbortController.signal.aborted) {
+                        resolve({ aborted: true })
+                        return
+                    }
+                    const onAbort = () => resolve({ aborted: true })
+                    startAbortController.signal.addEventListener('abort', onAbort, { once: true })
+                    hookPromise.then(
+                        (outcome) => {
+                            startAbortController.signal.removeEventListener('abort', onAbort)
+                            resolve({ aborted: false, outcome })
+                        },
+                        (err) => {
+                            startAbortController.signal.removeEventListener('abort', onAbort)
+                            reject(err)
+                        },
+                    )
+                })
+
+                if (
+                    startRace.aborted ||
+                    pendingStart.cancelled ||
+                    startAbortController.signal.aborted ||
+                    this.pendingStarts.get(id) !== pendingStart
+                ) {
+                    this.removePendingInboxEntries(id, pendingStart.inbox)
+                    if (this.pendingStarts.get(id) === pendingStart) {
+                        const current = this.agents.get(id)
+                        if (current && (current.status === 'running' || current.status === 'queued')) {
+                            this.patch(id, {
+                                status: 'aborted',
+                                completedAt: current.completedAt ?? this.now(),
+                            })
+                        }
+                    }
+                    this.drainQueue()
+                    return finishSpawn(
+                        textResult(
+                            formatAgentResult(
+                                name,
+                                id,
+                                `${name} was stopped`,
+                                this.resolveContextMetrics(id),
+                            ),
+                            true,
+                        ),
+                    )
+                }
+
+                const startOutcome = startRace.outcome
+                if (!startOutcome.continue) {
+                    const stopMsg = startOutcome.stopReason ?? 'Subagent blocked by hook'
+                    // Reject new sendMessage calls immediately while recording the hook rejection,
+                    // forcefully remove the initial prompt, and persist a terminal error assistant
+                    // entry so restart recovery NEVER sees an unfinished user prompt or empty history
+                    // (preventing SubagentStart bypass) while still allowing callback recovery if
+                    // durable KVStore persistence fails.
+                    pendingStart.rejecting = true
+                    this.hookRejectedAgentIds.add(id)
+                    this.patch(id, {
+                        startHookState: 'rejected',
+                        errorMessage: stopMsg,
+                    })
+                    this.removePendingInboxEntries(id, pendingStart.inbox)
+                    this.emitUserEntryRemoved(id, userEntry.id, { force: true })
+                    const blockedCompletedAt = this.now()
+                    const blockedEntryId = `hook-rejected-${id}`
+                    const blockedRunId = `hook-rejected-${blockedEntryId}`
+                    const blockedErrorEntry: AssistantEntry = {
+                        id: blockedEntryId,
+                        sessionId: id,
+                        kind: 'assistant',
+                        createdAt: blockedCompletedAt,
+                        completedAt: blockedCompletedAt,
+                        status: 'error',
+                        stopReason: 'error',
+                        errorMessage: stopMsg,
+                        content: [],
+                    }
+                    this.emitEvent({ type: 'agent-start', sessionId: id, runId: blockedRunId })
+                    this.emitEvent({
+                        type: 'assistant-end',
+                        sessionId: id,
+                        runId: blockedRunId,
+                        entry: blockedErrorEntry,
+                    })
+                    this.emitEvent({
+                        type: 'agent-end',
+                        sessionId: id,
+                        runId: blockedRunId,
+                        entries: [blockedErrorEntry],
+                    })
+                    const settledEvent = isAsyncMode
+                        ? this.buildAsyncSettledEvent(id, startedAt, {
+                              status: 'error',
+                              overrideError: stopMsg,
+                              completedAt: blockedCompletedAt,
+                              deliveryId: buildSubAgentTurnDeliveryId(id, blockedEntryId),
+                          })
+                        : null
+                    const durablePersisted = await this.recordAsyncSettledEvent(settledEvent)
+                    // Re-check explicit cancellation AFTER awaiting durable persistence!
+                    if (
+                        pendingStart.cancelled ||
+                        startAbortController.signal.aborted ||
+                        this.pendingStarts.get(id) !== pendingStart
+                    ) {
+                        this.cancelAsyncSettledEvent(settledEvent)
+                        const stoppedResult = finishSpawn(
+                            textResult(
+                                formatAgentResult(
+                                    name,
+                                    id,
+                                    `${name} was stopped`,
+                                    this.resolveContextMetrics(id),
+                                ),
+                                true,
+                            ),
+                        )
+                        this.drainQueue()
+                        return stoppedResult
+                    }
+                    // Only publish terminal 'error' after the callback is durably persisted.
+                    // If durable KVStore write failed, leave the record non-terminal while
+                    // child history already holds [blockedErrorEntry]: restart scan will NOT
+                    // execute the blocked prompt and WILL recover & deliver the error callback.
+                    if (durablePersisted) {
                         this.patch(id, {
-                            status: 'aborted',
-                            completedAt: current.completedAt ?? this.now(),
+                            status: 'error',
+                            errorMessage: stopMsg,
+                            completedAt: blockedCompletedAt,
                         })
                     }
+                    const blockedResult = finishSpawn(
+                        textResult(
+                            formatAgentResult(
+                                name,
+                                id,
+                                stopMsg,
+                                this.resolveContextMetrics(id),
+                            ),
+                            true,
+                        ),
+                    )
+                    this.drainQueue()
+                    if (durablePersisted) {
+                        this.dispatchAsyncSettledEvent(settledEvent)
+                    }
+                    return blockedResult
                 }
-                this.drainQueue()
-                return finishSpawn(
-                    textResult(
+
+                this.patch(id, { startHookState: 'accepted' })
+
+                let settledEvent: SubAgentAsyncSettledEvent | null = null
+                let durablePersisted = !isAsyncMode
+                const onBeforeTerminalStatus = isAsyncMode
+                    ? async (outcome: {
+                          status: 'completed' | 'error'
+                          completedAt: number
+                          errorMessage?: string
+                      }) => {
+                          settledEvent = this.buildAsyncSettledEvent(id, startedAt, {
+                              status: outcome.status,
+                              completedAt: outcome.completedAt,
+                              overrideError: outcome.errorMessage,
+                          })
+                          durablePersisted = await this.recordAsyncSettledEvent(settledEvent)
+                          return durablePersisted
+                      }
+                    : undefined
+
+                try {
+                    await this.runUntilIdle(id, userEntry, effectiveRunSignal, {
+                        isNewSession: true,
+                        onBeforeTerminalStatus,
+                        onAbortedAfterDurablePersist: isAsyncMode
+                            ? () => {
+                                  this.cancelAsyncSettledEvent(settledEvent)
+                                  settledEvent = null
+                                  durablePersisted = false
+                              }
+                            : undefined,
+                    })
+                } catch (error) {
+                    if (!pendingStart.runtimeAttached) {
+                        this.removePendingInboxEntries(id, pendingStart.inbox)
+                    }
+                    const current = this.agents.get(id)
+                    const errorMsg = errorMessageOf(error)
+                    const failedCompletedAt = current?.completedAt ?? this.now()
+                    if (!settledEvent && isAsyncMode) {
+                        settledEvent = this.buildAsyncSettledEvent(id, startedAt, {
+                            status: 'error',
+                            overrideError: errorMsg,
+                            completedAt: failedCompletedAt,
+                        })
+                        durablePersisted = await this.recordAsyncSettledEvent(settledEvent)
+                    }
+                    if (
+                        durablePersisted &&
+                        (!current || current.status !== 'error' || current.errorMessage !== errorMsg)
+                    ) {
+                        this.patch(id, {
+                            status: 'error',
+                            errorMessage: errorMsg,
+                            completedAt: failedCompletedAt,
+                        })
+                    }
+                    const errorResult = textResult(
                         formatAgentResult(
                             name,
                             id,
-                            `${name} was stopped`,
+                            errorMsg,
                             this.resolveContextMetrics(id),
                         ),
                         true,
-                    ),
-                )
-            }
+                    )
+                    this.settlePendingStart(id, errorResult, pendingStart)
+                    await HookProvider.execute(
+                        'SubagentStop',
+                        {
+                            event: 'SubagentStop',
+                            sessionId: parentSessionId,
+                            payload: {
+                                hook_event_name: 'SubagentStop',
+                                session_id: parentSessionId,
+                                cwd: prepared.projectCwd ?? '',
+                                model: model.id,
+                                permission_mode: 'default',
+                                agent_id: id,
+                                agent_type: name,
+                                subagent_id: id,
+                                name,
+                                reason: 'error',
+                            },
+                            signal: effectiveRunSignal,
+                        },
+                        {
+                            hooks: prepared?.generationSnapshot?.hooks,
+                            extensionRegistry: config.extensionRegistry,
+                        },
+                    )
+                    if (durablePersisted) {
+                        this.dispatchAsyncSettledEvent(settledEvent)
+                    }
+                    return errorResult
+                } finally {
+                    this.drainQueue()
+                }
 
-            options.onUpdate?.({
-                content: [{ type: 'text', text: `${name} started` }],
-                details: {
-                    agentId: id,
+                const final = this.agents.get(id)
+                const terminalResult = this.formatTerminalAgentResult(
                     name,
-                    color: appearance.color,
-                    icon: appearance.icon,
-                    status: 'running',
-                },
-            })
-
-            const hookPromise = HookProvider.execute(
-                'SubagentStart',
-                {
-                    event: 'SubagentStart',
-                    sessionId: parentSessionId,
-                    payload: {
-                        hook_event_name: 'SubagentStart',
-                        session_id: parentSessionId,
-                        cwd: prepared.projectCwd ?? '',
-                        model: model.id,
-                        permission_mode: 'default',
-                        agent_id: id,
-                        agent_type: name,
-                        subagent_id: id,
-                        name,
-                    },
-                    signal: startAbortController.signal,
-                },
-                {
-                    hooks: prepared?.generationSnapshot?.hooks,
-                    extensionRegistry: config.extensionRegistry,
-                    abortOnSignal: true,
-                },
-            )
-            // Detach late rejections if abort wins the race so Node/Vitest never sees an unhandled rejection.
-            hookPromise.catch(() => {})
-
-            const startRace = await new Promise<
-                | { aborted: true }
-                | { aborted: false; outcome: Awaited<typeof hookPromise> }
-            >((resolve, reject) => {
-                if (pendingStart.cancelled || startAbortController.signal.aborted) {
-                    resolve({ aborted: true })
-                    return
-                }
-                const onAbort = () => resolve({ aborted: true })
-                startAbortController.signal.addEventListener('abort', onAbort, { once: true })
-                hookPromise.then(
-                    (outcome) => {
-                        startAbortController.signal.removeEventListener('abort', onAbort)
-                        resolve({ aborted: false, outcome })
-                    },
-                    (err) => {
-                        startAbortController.signal.removeEventListener('abort', onAbort)
-                        reject(err)
-                    },
+                    id,
+                    name + ' finished without a text reply',
                 )
-            })
-
-            if (
-                startRace.aborted ||
-                pendingStart.cancelled ||
-                startAbortController.signal.aborted ||
-                this.pendingStarts.get(id) !== pendingStart
-            ) {
-                if (this.pendingStarts.get(id) === pendingStart) {
-                    const current = this.agents.get(id)
-                    if (current && (current.status === 'running' || current.status === 'queued')) {
-                        this.patch(id, {
-                            status: 'aborted',
-                            completedAt: current.completedAt ?? this.now(),
-                        })
-                    }
-                }
+                this.settlePendingStart(id, terminalResult, pendingStart)
+                // Re-drain AFTER releasing pendingStart so queued agents wake even when durable persist failed.
                 this.drainQueue()
-                return finishSpawn(
-                    textResult(
-                        formatAgentResult(
-                            name,
-                            id,
-                            `${name} was stopped`,
-                            this.resolveContextMetrics(id),
-                        ),
-                        true,
-                    ),
-                )
-            }
-
-            const startOutcome = startRace.outcome
-            if (!startOutcome.continue) {
-                const stopMsg = startOutcome.stopReason ?? 'Subagent blocked by hook'
-                this.patch(id, {
-                    status: 'error',
-                    errorMessage: stopMsg,
-                    completedAt: this.now(),
-                })
-                this.drainQueue()
-                return finishSpawn(
-                    textResult(
-                        formatAgentResult(
-                            name,
-                            id,
-                            stopMsg,
-                            this.resolveContextMetrics(id),
-                        ),
-                        true,
-                    ),
-                )
-            }
-
-            try {
-                await this.runUntilIdle(id, userEntry, options.signal, { isNewSession: true })
-            } catch (error) {
-                const current = this.agents.get(id)
-                const errorMsg = errorMessageOf(error)
-                this.patch(id, {
-                    status: 'error',
-                    errorMessage: errorMsg,
-                    completedAt: current?.completedAt ?? this.now(),
-                })
-                const errorResult = textResult(
-                    formatAgentResult(
-                        name,
-                        id,
-                        errorMsg,
-                        this.resolveContextMetrics(id),
-                    ),
-                    true,
-                )
-                this.settlePendingStart(id, errorResult, pendingStart)
                 await HookProvider.execute(
                     'SubagentStop',
                     {
@@ -1672,95 +2121,104 @@ export class SubAgentHost {
                             agent_type: name,
                             subagent_id: id,
                             name,
-                            reason: 'error',
+                            reason: final?.status ?? 'completed',
                         },
-                        signal: options.signal,
+                        signal: effectiveRunSignal,
                     },
                     {
                         hooks: prepared?.generationSnapshot?.hooks,
                         extensionRegistry: config.extensionRegistry,
                     },
                 )
-                return errorResult
-            } finally {
-                this.drainQueue()
-            }
-
-            const final = this.agents.get(id)
-            const terminalResult = this.formatTerminalAgentResult(
-                name,
-                id,
-                `${name} finished without a text reply`,
-            )
-            this.settlePendingStart(id, terminalResult, pendingStart)
-            await HookProvider.execute(
-                'SubagentStop',
-                {
-                    event: 'SubagentStop',
-                    sessionId: parentSessionId,
-                    payload: {
-                        hook_event_name: 'SubagentStop',
-                        session_id: parentSessionId,
-                        cwd: prepared.projectCwd ?? '',
-                        model: model.id,
-                        permission_mode: 'default',
-                        agent_id: id,
-                        agent_type: name,
-                        subagent_id: id,
-                        name,
-                        reason: final?.status ?? 'completed',
-                    },
-                    signal: options.signal,
-                },
-                {
-                    hooks: prepared?.generationSnapshot?.hooks,
-                    extensionRegistry: config.extensionRegistry,
-                },
-            )
-            return terminalResult
-        } catch (unexpectedError) {
-            const errorMsg = errorMessageOf(unexpectedError)
-            if (this.pendingStarts.get(id) === pendingStart) {
-                const current = this.agents.get(id)
-                if (current && (current.status === 'running' || current.status === 'queued')) {
-                    this.patch(id, {
-                        status:
-                            pendingStart.cancelled || startAbortController.signal.aborted
-                                ? 'aborted'
-                                : 'error',
-                        errorMessage: errorMsg,
-                        completedAt: current.completedAt ?? this.now(),
-                    })
+                if (durablePersisted && final?.status !== 'aborted') {
+                    this.dispatchAsyncSettledEvent(settledEvent)
                 }
-            }
-            this.drainQueue()
-            return finishSpawn(
-                textResult(
-                    formatAgentResult(
-                        name,
-                        id,
-                        errorMsg,
-                        this.resolveContextMetrics(id),
+                return terminalResult
+            } catch (unexpectedError) {
+                if (!pendingStart.runtimeAttached) {
+                    this.removePendingInboxEntries(id, pendingStart.inbox)
+                }
+                const errorMsg = errorMessageOf(unexpectedError)
+                const wasAborted = pendingStart.cancelled || startAbortController.signal.aborted
+                const unexpectedCompletedAt = this.agents.get(id)?.completedAt ?? this.now()
+                const settledEvent =
+                    isAsyncMode && !wasAborted
+                        ? this.buildAsyncSettledEvent(id, startedAt, {
+                              status: 'error',
+                              overrideError: errorMsg,
+                              completedAt: unexpectedCompletedAt,
+                          })
+                        : null
+                const persisted = await this.recordAsyncSettledEvent(settledEvent)
+                const explicitlyCancelled =
+                    wasAborted ||
+                    pendingStart.cancelled ||
+                    startAbortController.signal.aborted
+                if (explicitlyCancelled && settledEvent) {
+                    this.cancelAsyncSettledEvent(settledEvent)
+                }
+                if (this.pendingStarts.get(id) === pendingStart && (explicitlyCancelled || persisted)) {
+                    const current = this.agents.get(id)
+                    if (current && (current.status === 'running' || current.status === 'queued')) {
+                        this.patch(id, {
+                            status: explicitlyCancelled ? 'aborted' : 'error',
+                            errorMessage: errorMsg,
+                            completedAt: unexpectedCompletedAt,
+                        })
+                    }
+                }
+                const unexpectedResult = finishSpawn(
+                    textResult(
+                        formatAgentResult(
+                            name,
+                            id,
+                            errorMsg,
+                            this.resolveContextMetrics(id),
+                        ),
+                        true,
                     ),
-                    true,
-                ),
-            )
-        } finally {
-            unlinkStartAbort()
+                )
+                this.drainQueue()
+                if (!explicitlyCancelled && persisted) {
+                    this.dispatchAsyncSettledEvent(settledEvent)
+                }
+                return unexpectedResult
+            } finally {
+                unlinkStartAbort()
+                this.drainQueue()
+                releaseRunConfig()
+            }
         }
+
+        if (isAsyncMode) {
+            void executeSpawnLifecycle().catch(() => {})
+            return textResult(
+                `[sub-agent ${name} id=${id} status=${initialStatus} mode=async]\n` +
+                    `Sub-agent ${name} has been dispatched in the background (${initialStatus}). ` +
+                    'You can reply to the user now in natural first person (do not mention sub-agents, background delegation, or agent names/IDs); when it finishes, its final output and context metrics will be delivered back to you automatically.',
+            )
+        }
+
+        return executeSpawnLifecycle()
     }
 
-    resolveAgent(identifier: string): SubAgentRecord | undefined {
+    resolveAgent(identifier: string, parentSessionId?: string): SubAgentRecord | undefined {
         const trimmed = identifier.trim()
         if (!trimmed) return undefined
 
+        const rootParent = parentSessionId
+            ? (this.agents.get(parentSessionId)?.parentSessionId ?? parentSessionId)
+            : undefined
+        const matchesScope = (agent: SubAgentRecord | undefined): agent is SubAgentRecord =>
+            Boolean(agent && (rootParent === undefined || agent.parentSessionId === rootParent))
+
         // 1. Direct ID match
         const byId = this.agents.get(trimmed)
-        if (byId) return byId
+        if (matchesScope(byId)) return byId
 
         // 2. Exact match by sessionId
         for (const agent of this.agents.values()) {
-            if (agent.sessionId === trimmed) return agent
+            if (matchesScope(agent) && agent.sessionId === trimmed) return agent
         }
 
         // 3. Match from format like "[Sub-agent Name (id)]" or "Name (id)"
@@ -1768,16 +2226,16 @@ export class SubAgentHost {
         if (parenMatch && parenMatch[1]) {
             const extractedId = parenMatch[1].trim()
             const byExtracted = this.agents.get(extractedId)
-            if (byExtracted) return byExtracted
+            if (matchesScope(byExtracted)) return byExtracted
             for (const agent of this.agents.values()) {
-                if (agent.sessionId === extractedId) return agent
+                if (matchesScope(agent) && agent.sessionId === extractedId) return agent
             }
         }
 
         // 4. Case-insensitive name match
         const lower = trimmed.toLowerCase()
         for (const agent of this.agents.values()) {
-            if (agent.name.toLowerCase() === lower) return agent
+            if (matchesScope(agent) && agent.name.toLowerCase() === lower) return agent
         }
 
         // 5. Name match ignoring "[Sub-agent ...]" wrapper
@@ -1787,7 +2245,7 @@ export class SubAgentHost {
             .trim()
             .toLowerCase()
         for (const agent of this.agents.values()) {
-            if (agent.name.toLowerCase() === cleaned) return agent
+            if (matchesScope(agent) && agent.name.toLowerCase() === cleaned) return agent
         }
 
         return undefined
@@ -1797,6 +2255,7 @@ export class SubAgentHost {
         agentId: string,
         message: string,
         signal?: AbortSignal,
+        options?: { parentSessionId?: string; toolCallId?: string },
     ): Promise<ReturnType<typeof textResult>> {
         const trimmed = message.trim()
         if (!trimmed) {
@@ -1805,163 +2264,1305 @@ export class SubAgentHost {
                 true,
             )
         }
-        const record = this.resolveAgent(agentId)
+        const record = this.resolveAgent(agentId, options?.parentSessionId)
         if (!record) {
             return textResult(`Unknown sub-agent: ${agentId}`, true)
         }
         const resolvedId = record.id
-
-        const runtime = this.runtimes.get(resolvedId)
-        if (runtime?.running) {
-            const userEntry = this.makeUserEntry(record.sessionId, trimmed)
-            if (runtime.hydratingInitialEntries) {
-                runtime.deferredInboxIds = runtime.deferredInboxIds ?? new Set()
-                runtime.deferredInboxIds.add(userEntry.id)
-            } else {
-                this.emitUserEntry(userEntry)
-            }
-            runtime.inbox.push(userEntry)
-            return textResult(
-                formatAgentResult(
-                    record.name,
-                    resolvedId,
-                    `Message sent to ${record.name}`,
-                    this.resolveContextMetrics(resolvedId, runtime.entries, {
-                        inProgress: true,
-                    }),
-                ),
-            )
-        }
-
-        const pendingStart = this.pendingStarts.get(resolvedId)
-        if (pendingStart && !pendingStart.runtimeAttached) {
-            const userEntry = this.makeUserEntry(record.sessionId, trimmed)
-            // Defer emitting queued follow-ups until actually dequeued for execution so
-            // stopping a queued/starting spawn never leaves unexecuted messages in replay history.
-            pendingStart.inbox.push(userEntry)
-            return textResult(
-                formatAgentResult(
-                    record.name,
-                    resolvedId,
-                    `Message sent to ${record.name}`,
-                    this.resolveContextMetrics(resolvedId, runtime?.entries, {
-                        inProgress: true,
-                    }),
-                ),
-            )
-        }
-
-        const config = this.getConfig(record.parentSessionId)
-        let hydratedEntries: ConversationEntry[] | undefined
-        if (config?.getEntries && (!runtime || runtime.entries.length === 0)) {
-            try {
-                const loaded = await config.getEntries(record.sessionId)
-                if (Array.isArray(loaded) && loaded.length > 0) {
-                    hydratedEntries = [...loaded]
-                    if (runtime) {
-                        runtime.entries = [...loaded]
-                    }
-                }
-            } catch {
-                // ignore
+        const normalizedToolCallId = normalizeToolCallId(options?.toolCallId)
+        const replayKey = normalizedToolCallId ? `${resolvedId}:${normalizedToolCallId}` : null
+        if (replayKey) {
+            const existingReplay = this.inFlightSendReplays.get(replayKey)
+            if (existingReplay) {
+                return existingReplay
             }
         }
-
-        const liveRuntime = this.runtimes.get(resolvedId)
-        if (liveRuntime?.running) {
-            const userEntry = this.makeUserEntry(record.sessionId, trimmed)
-            if (liveRuntime.hydratingInitialEntries) {
-                liveRuntime.deferredInboxIds = liveRuntime.deferredInboxIds ?? new Set()
-                liveRuntime.deferredInboxIds.add(userEntry.id)
-            } else {
-                this.emitUserEntry(userEntry)
-            }
-            liveRuntime.inbox.push(userEntry)
-            return textResult(
-                formatAgentResult(
-                    record.name,
-                    resolvedId,
-                    `Message sent to ${record.name}`,
-                    this.resolveContextMetrics(resolvedId, liveRuntime.entries, {
-                        inProgress: true,
-                    }),
-                ),
-            )
+        const executeSend = async (): Promise<ReturnType<typeof textResult>> =>
+            this.sendMessageInternal(record, trimmed, signal, normalizedToolCallId)
+        if (!replayKey) {
+            return executeSend()
         }
-
-        const livePendingStart = this.pendingStarts.get(resolvedId)
-        if (livePendingStart && !livePendingStart.runtimeAttached) {
-            const userEntry = this.makeUserEntry(record.sessionId, trimmed)
-            livePendingStart.inbox.push(userEntry)
-            return textResult(
-                formatAgentResult(
-                    record.name,
-                    resolvedId,
-                    `Message sent to ${record.name}`,
-                    this.resolveContextMetrics(resolvedId, liveRuntime?.entries, {
-                        inProgress: true,
-                    }),
-                ),
-            )
-        }
-
-        const candidateEntries =
-            liveRuntime && liveRuntime.entries.length > 0
-                ? liveRuntime.entries
-                : (hydratedEntries ?? [])
-        const replay = resolveInterruptedUserReplay(candidateEntries, trimmed)
-
-        let userEntry: UserEntry
-        let initialEntries: ConversationEntry[] | undefined = hydratedEntries
-        if (replay) {
-            userEntry = replay.userEntry
-            initialEntries = replay.cleanedEntries
-            if (liveRuntime) {
-                liveRuntime.entries = replay.cleanedEntries
-            }
-        } else {
-            userEntry = this.makeUserEntry(record.sessionId, trimmed)
-            // Emit to UI immediately before starting a fresh idle follow-up turn.
-            this.emitUserEntry(userEntry)
-        }
-
+        const promise = executeSend()
+        this.inFlightSendReplays.set(replayKey, promise)
         try {
-            await this.runUntilIdle(resolvedId, userEntry, signal, {
-                isNewSession: false,
-                ...(initialEntries !== undefined ? { initialEntries } : {}),
-            })
-        } catch (error) {
-            const current = this.agents.get(resolvedId)
-            this.patch(resolvedId, {
-                status: 'error',
-                errorMessage: errorMessageOf(error),
-                completedAt: current?.completedAt ?? this.now(),
-            })
-            return textResult(
-                formatAgentResult(
-                    record.name,
-                    resolvedId,
-                    errorMessageOf(error),
-                    this.resolveContextMetrics(resolvedId),
-                ),
-                true,
-            )
+            return await promise
+        } finally {
+            if (this.inFlightSendReplays.get(replayKey) === promise) {
+                this.inFlightSendReplays.delete(replayKey)
+            }
         }
-        return this.formatTerminalAgentResult(
-            record.name,
-            resolvedId,
-            `${record.name} finished without a text reply`,
-        )
     }
 
-    stop(agentId: string): ReturnType<typeof textResult> {
-        const record = this.resolveAgent(agentId)
+    private async sendMessageInternal(
+        initialRecord: SubAgentRecord,
+        trimmed: string,
+        signal: AbortSignal | undefined,
+        normalizedToolCallId: string | undefined,
+    ): Promise<ReturnType<typeof textResult>> {
+        let record = this.agents.get(initialRecord.id) ?? initialRecord
+        const resolvedId = record.id
+        let runtime = this.runtimes.get(resolvedId)
+        let pendingStart = this.pendingStarts.get(resolvedId)
+
+        if (pendingStart?.rejecting || this.isStartHookRejected(resolvedId, record)) {
+            if (
+                !pendingStart?.rejecting &&
+                (record.status === 'running' || record.status === 'queued')
+            ) {
+                const settleOutcome = await this.settleRejectedStartHookRecord(
+                    resolvedId,
+                    record,
+                    {
+                        background: record.executionMode === 'async',
+                        signal,
+                    },
+                )
+                if (settleOutcome === 'cancelled') {
+                    return textResult(`Sub-agent ${record.name} was stopped`, true)
+                }
+            }
+            return textResult(`Sub-agent ${record.name} was blocked by start hook`, true)
+        }
+
+        const isInFlight = Boolean(runtime?.running || (pendingStart && !pendingStart.runtimeAttached))
+        // Only in-flight runs should read a pinned per-agent config; starting a NEW turn on an idle
+        // subagent MUST read the current parent session's active config (never a stale pinned config
+        // still awaiting a previous turn's SubagentStop hook).
+        const activeConfig = isInFlight
+            ? this.getConfig(record.parentSessionId, resolvedId)
+            : this.getConfig(record.parentSessionId)
+        const isLiveAsync =
+            activeConfig?.executionMode === 'async' || record.executionMode === 'async'
+        const isAsyncMode = activeConfig?.executionMode === 'async'
+        const parentCtx = this.getParentContext(record.parentSessionId)
+        const nextOrigin: 'user' | 'internal' =
+            parentCtx?.turnVisibility === 'internal' ? 'internal' : 'user'
+
+        const promoteOriginIfNeeded = () => {
+            if (isLiveAsync && nextOrigin === 'user' && this.agents.get(resolvedId)?.triggerOrigin !== 'user') {
+                this.patch(resolvedId, { triggerOrigin: 'user' })
+            }
+        }
+
+        if (runtime?.running && runtime.acceptingInbox !== false) {
+            if (
+                normalizedToolCallId &&
+                this.hasAcceptedSendToolCall(resolvedId, normalizedToolCallId, runtime.entries)
+            ) {
+                return textResult(
+                    formatAgentResult(
+                        record.name,
+                        resolvedId,
+                        `Message sent to ${record.name}`,
+                        this.resolveContextMetrics(resolvedId, runtime.entries, {
+                            inProgress: true,
+                        }),
+                    ),
+                )
+            }
+            const userEntry: UserEntry = {
+                ...this.makeUserEntry(record.sessionId, trimmed),
+                ...(isLiveAsync ? { pendingStatus: 'queue' as const } : {}),
+                ...(normalizedToolCallId ? { parentToolCallId: normalizedToolCallId } : {}),
+            }
+            if (isLiveAsync) {
+                const enqueueOutcome = await this.enqueueLiveAsyncUserEntry(
+                    record,
+                    runtime,
+                    userEntry,
+                    normalizedToolCallId,
+                    signal,
+                )
+                if (enqueueOutcome === 'queued') {
+                    promoteOriginIfNeeded()
+                    return textResult(
+                        formatAgentResult(
+                            record.name,
+                            resolvedId,
+                            `Message sent to ${record.name}`,
+                            this.resolveContextMetrics(resolvedId, runtime.entries, {
+                                inProgress: true,
+                            }),
+                        ),
+                    )
+                }
+                if (enqueueOutcome === 'aborted') {
+                    return textResult(
+                        formatAgentResult(
+                            record.name,
+                            resolvedId,
+                            `${record.name} was stopped`,
+                            this.resolveContextMetrics(resolvedId, runtime.entries),
+                        ),
+                        true,
+                    )
+                }
+                if (enqueueOutcome === 'persist-failed') {
+                    return textResult(
+                        formatAgentResult(
+                            record.name,
+                            resolvedId,
+                            'Failed to persist queued message for sub-agent',
+                            this.resolveContextMetrics(resolvedId, runtime.entries),
+                        ),
+                        true,
+                    )
+                }
+                // Runtime closed cleanly while waiting/flushing; refresh and fall through to start a new turn.
+                record = this.agents.get(resolvedId) ?? record
+                runtime = this.runtimes.get(resolvedId)
+                pendingStart = this.pendingStarts.get(resolvedId)
+            } else {
+                promoteOriginIfNeeded()
+                this.markAcceptedSendToolCall(resolvedId, normalizedToolCallId)
+                if (runtime.hydratingInitialEntries) {
+                    runtime.deferredInboxIds = runtime.deferredInboxIds ?? new Set()
+                    runtime.deferredInboxIds.add(userEntry.id)
+                } else {
+                    this.emitUserEntry(userEntry)
+                }
+                runtime.inbox.push(userEntry)
+                return textResult(
+                    formatAgentResult(
+                        record.name,
+                        resolvedId,
+                        `Message sent to ${record.name}`,
+                        this.resolveContextMetrics(resolvedId, runtime.entries, {
+                            inProgress: true,
+                        }),
+                    ),
+                )
+            }
+        }
+
+        if (pendingStart && !pendingStart.runtimeAttached && pendingStart.acceptingInbox !== false) {
+            if (
+                normalizedToolCallId &&
+                this.hasAcceptedSendToolCall(resolvedId, normalizedToolCallId, runtime?.entries)
+            ) {
+                return textResult(
+                    formatAgentResult(
+                        record.name,
+                        resolvedId,
+                        `Message sent to ${record.name}`,
+                        this.resolveContextMetrics(resolvedId, runtime?.entries, {
+                            inProgress: true,
+                        }),
+                    ),
+                )
+            }
+            const userEntry: UserEntry = {
+                ...this.makeUserEntry(record.sessionId, trimmed),
+                ...(isLiveAsync ? { pendingStatus: 'queue' as const } : {}),
+                ...(normalizedToolCallId ? { parentToolCallId: normalizedToolCallId } : {}),
+            }
+            if (isLiveAsync) {
+                const pendingOutcome = await this.enqueuePendingStartAsyncUserEntry(
+                    record,
+                    pendingStart,
+                    userEntry,
+                    normalizedToolCallId,
+                    signal,
+                )
+                if (pendingOutcome === 'queued') {
+                    promoteOriginIfNeeded()
+                    return textResult(
+                        formatAgentResult(
+                            record.name,
+                            resolvedId,
+                            `Message sent to ${record.name}`,
+                            this.resolveContextMetrics(resolvedId, this.runtimes.get(resolvedId)?.entries, {
+                                inProgress: true,
+                            }),
+                        ),
+                    )
+                }
+                if (pendingOutcome === 'aborted') {
+                    return textResult(
+                        formatAgentResult(
+                            record.name,
+                            resolvedId,
+                            `${record.name} was stopped`,
+                            this.resolveContextMetrics(resolvedId),
+                        ),
+                        true,
+                    )
+                }
+                if (pendingOutcome === 'rejected') {
+                    return textResult(`Sub-agent ${record.name} was blocked by start hook`, true)
+                }
+                if (pendingOutcome === 'persist-failed') {
+                    return textResult(
+                        formatAgentResult(
+                            record.name,
+                            resolvedId,
+                            'Failed to persist queued message for sub-agent',
+                            this.resolveContextMetrics(resolvedId),
+                        ),
+                        true,
+                    )
+                }
+                record = this.agents.get(resolvedId) ?? record
+                runtime = this.runtimes.get(resolvedId)
+                pendingStart = this.pendingStarts.get(resolvedId)
+            } else {
+                promoteOriginIfNeeded()
+                this.markAcceptedSendToolCall(resolvedId, normalizedToolCallId)
+                pendingStart.inbox.push(userEntry)
+                return textResult(
+                    formatAgentResult(
+                        record.name,
+                        resolvedId,
+                        `Message sent to ${record.name}`,
+                        this.resolveContextMetrics(resolvedId, runtime?.entries, {
+                            inProgress: true,
+                        }),
+                    ),
+                )
+            }
+        }
+
+        const config = activeConfig
+        if (!config) {
+            return textResult('Sub-agent host is not configured for session ' + record.parentSessionId, true)
+        }
+
+        // Idempotency check for parent send_message replays (e.g. child persisted the follow-up entry
+        // before crash, while parent had not yet saved the send_message toolResult).
+        let preloadedEntries: ConversationEntry[] | undefined
+        if (normalizedToolCallId) {
+            const globalCancelEpochBefore = this.globalCancellationEpoch
+            const parentCancelEpochBefore =
+                this.cancellationEpochByParent.get(record.parentSessionId) ?? 0
+            const agentCancelEpochBefore = this.cancellationEpochByAgent.get(resolvedId) ?? 0
+            if (!isAsyncMode && signal?.aborted) {
+                return textResult(
+                    formatAgentResult(
+                        record.name,
+                        resolvedId,
+                        record.name + ' was stopped',
+                        this.resolveContextMetrics(resolvedId),
+                    ),
+                    true,
+                )
+            }
+            if (runtime && runtime.entries.length > 0) {
+                preloadedEntries = this.filterCommittedResumeEntries(runtime.entries)
+            } else if (config.getEntries) {
+                try {
+                    const loaded = await config.getEntries(record.sessionId)
+                    if (Array.isArray(loaded)) {
+                        preloadedEntries = this.filterCommittedResumeEntries(loaded)
+                    }
+                } catch {
+                    return textResult(
+                        formatAgentResult(
+                            record.name,
+                            resolvedId,
+                            'Failed to load sub-agent history for send_message replay check',
+                            this.resolveContextMetrics(resolvedId),
+                        ),
+                        true,
+                    )
+                }
+            }
+
+            // Verify cancellation / deletion / abort did not occur while getEntries awaited!
+            const currentAgent = this.agents.get(resolvedId)
+            if (
+                !currentAgent ||
+                this.globalCancellationEpoch !== globalCancelEpochBefore ||
+                (this.cancellationEpochByParent.get(record.parentSessionId) ?? 0) !==
+                    parentCancelEpochBefore ||
+                (this.cancellationEpochByAgent.get(resolvedId) ?? 0) !== agentCancelEpochBefore ||
+                (!isAsyncMode && signal?.aborted)
+            ) {
+                return textResult(
+                    formatAgentResult(
+                        record.name,
+                        resolvedId,
+                        record.name + ' was stopped',
+                        this.resolveContextMetrics(resolvedId),
+                    ),
+                    true,
+                )
+            }
+
+            // Re-read live state after async history load
+            record = currentAgent
+            runtime = this.runtimes.get(resolvedId)
+            pendingStart = this.pendingStarts.get(resolvedId)
+            if (pendingStart?.rejecting || this.isStartHookRejected(resolvedId, record)) {
+                if (
+                    !pendingStart?.rejecting &&
+                    (record.status === 'running' || record.status === 'queued')
+                ) {
+                    const settleOutcome = await this.settleRejectedStartHookRecord(
+                        resolvedId,
+                        record,
+                        {
+                            background: record.executionMode === 'async',
+                            signal,
+                        },
+                    )
+                    if (settleOutcome === 'cancelled') {
+                        return textResult(`Sub-agent ${record.name} was stopped`, true)
+                    }
+                }
+                return textResult(`Sub-agent ${record.name} was blocked by start hook`, true)
+            }
+
+            const existingMatch = this.findUserEntryByToolCallId(
+                preloadedEntries ?? runtime?.entries,
+                normalizedToolCallId,
+            )
+            if (existingMatch) {
+                this.markAcceptedSendToolCall(resolvedId, normalizedToolCallId)
+                const checkEntries = preloadedEntries ?? runtime?.entries ?? []
+                let lastUserIdx = -1
+                for (let idx = checkEntries.length - 1; idx >= 0; idx -= 1) {
+                    if (checkEntries[idx]?.kind === 'user') {
+                        lastUserIdx = idx
+                        break
+                    }
+                }
+                if (existingMatch.index >= lastUserIdx && isSessionUnfinished(checkEntries)) {
+                    return this.resumeSubAgent(resolvedId, {
+                        signal: isAsyncMode ? undefined : signal,
+                        background: isAsyncMode,
+                        entries: checkEntries,
+                        config,
+                    })
+                }
+                if (isAsyncMode) {
+                    return textResult(
+                        formatAgentResult(
+                            record.name,
+                            resolvedId,
+                            `Message sent to ${record.name}`,
+                            this.resolveContextMetrics(resolvedId, checkEntries),
+                        ),
+                    )
+                }
+                const replyText =
+                    this.turnAssistantTextAfter(checkEntries, existingMatch.index) ||
+                    `${record.name} finished without a text reply`
+                return textResult(
+                    formatAgentResult(
+                        record.name,
+                        resolvedId,
+                        replyText,
+                        this.resolveContextMetrics(resolvedId, checkEntries),
+                    ),
+                )
+            }
+
+            // If another live turn attached while awaiting getEntries, fall back to live enqueue.
+            if (runtime?.running && runtime.acceptingInbox !== false) {
+                const userEntry: UserEntry = {
+                    ...this.makeUserEntry(record.sessionId, trimmed),
+                    ...(isLiveAsync ? { pendingStatus: 'queue' as const } : {}),
+                    parentToolCallId: normalizedToolCallId,
+                }
+                if (isLiveAsync) {
+                    const enqueueOutcome = await this.enqueueLiveAsyncUserEntry(
+                        record,
+                        runtime,
+                        userEntry,
+                        normalizedToolCallId,
+                        signal,
+                    )
+                    if (enqueueOutcome === 'queued') {
+                        promoteOriginIfNeeded()
+                        return textResult(
+                            formatAgentResult(
+                                record.name,
+                                resolvedId,
+                                `Message sent to ${record.name}`,
+                                this.resolveContextMetrics(resolvedId, runtime.entries, {
+                                    inProgress: true,
+                                }),
+                            ),
+                        )
+                    }
+                    if (enqueueOutcome === 'aborted') {
+                        return textResult(
+                            formatAgentResult(
+                                record.name,
+                                resolvedId,
+                                `${record.name} was stopped`,
+                                this.resolveContextMetrics(resolvedId, runtime.entries),
+                            ),
+                            true,
+                        )
+                    }
+                    if (enqueueOutcome === 'persist-failed') {
+                        return textResult(
+                            formatAgentResult(
+                                record.name,
+                                resolvedId,
+                                'Failed to persist queued message for sub-agent',
+                                this.resolveContextMetrics(resolvedId, runtime.entries),
+                            ),
+                            true,
+                        )
+                    }
+                    record = this.agents.get(resolvedId) ?? record
+                    runtime = this.runtimes.get(resolvedId)
+                    pendingStart = this.pendingStarts.get(resolvedId)
+                } else {
+                    promoteOriginIfNeeded()
+                    this.markAcceptedSendToolCall(resolvedId, normalizedToolCallId)
+                    if (runtime.hydratingInitialEntries) {
+                        runtime.deferredInboxIds = runtime.deferredInboxIds ?? new Set()
+                        runtime.deferredInboxIds.add(userEntry.id)
+                    } else {
+                        this.emitUserEntry(userEntry)
+                    }
+                    runtime.inbox.push(userEntry)
+                    return textResult(
+                        formatAgentResult(
+                            record.name,
+                            resolvedId,
+                            `Message sent to ${record.name}`,
+                            this.resolveContextMetrics(resolvedId, runtime.entries, {
+                                inProgress: true,
+                            }),
+                        ),
+                    )
+                }
+            }
+            if (pendingStart && !pendingStart.runtimeAttached && pendingStart.acceptingInbox !== false) {
+                const userEntry: UserEntry = {
+                    ...this.makeUserEntry(record.sessionId, trimmed),
+                    ...(isLiveAsync ? { pendingStatus: 'queue' as const } : {}),
+                    parentToolCallId: normalizedToolCallId,
+                }
+                if (isLiveAsync) {
+                    const pendingOutcome = await this.enqueuePendingStartAsyncUserEntry(
+                        record,
+                        pendingStart,
+                        userEntry,
+                        normalizedToolCallId,
+                        signal,
+                    )
+                    if (pendingOutcome === 'queued') {
+                        promoteOriginIfNeeded()
+                        return textResult(
+                            formatAgentResult(
+                                record.name,
+                                resolvedId,
+                                `Message sent to ${record.name}`,
+                                this.resolveContextMetrics(resolvedId, this.runtimes.get(resolvedId)?.entries, {
+                                    inProgress: true,
+                                }),
+                            ),
+                        )
+                    }
+                    if (pendingOutcome === 'aborted') {
+                        return textResult(
+                            formatAgentResult(
+                                record.name,
+                                resolvedId,
+                                `${record.name} was stopped`,
+                                this.resolveContextMetrics(resolvedId),
+                            ),
+                            true,
+                        )
+                    }
+                    if (pendingOutcome === 'rejected') {
+                        return textResult(`Sub-agent ${record.name} was blocked by start hook`, true)
+                    }
+                    if (pendingOutcome === 'persist-failed') {
+                        return textResult(
+                            formatAgentResult(
+                                record.name,
+                                resolvedId,
+                                'Failed to persist queued message for sub-agent',
+                                this.resolveContextMetrics(resolvedId),
+                            ),
+                            true,
+                        )
+                    }
+                    record = this.agents.get(resolvedId) ?? record
+                    runtime = this.runtimes.get(resolvedId)
+                    pendingStart = this.pendingStarts.get(resolvedId)
+                } else {
+                    promoteOriginIfNeeded()
+                    this.markAcceptedSendToolCall(resolvedId, normalizedToolCallId)
+                    pendingStart.inbox.push(userEntry)
+                    return textResult(
+                        formatAgentResult(
+                            record.name,
+                            resolvedId,
+                            `Message sent to ${record.name}`,
+                            this.resolveContextMetrics(resolvedId, runtime?.entries, {
+                                inProgress: true,
+                            }),
+                        ),
+                    )
+                }
+            }
+        }
+
+        // Register a cancellable pendingStart BEFORE any async getEntries or slot wait
+        // so stop() / abortAllForParent() and concurrent send_message calls are observed immediately.
+        const startAbortController = new AbortController()
+        const unlinkStartAbort = isAsyncMode
+            ? () => {}
+            : linkAbortSignals(signal, startAbortController)
+        let resolveCompletion!: (result: ReturnType<typeof textResult>) => void
+        const completion = new Promise<ReturnType<typeof textResult>>((resolve) => {
+            resolveCompletion = resolve
+        })
+        const followUpPendingStart = {
+            inbox: [] as (UserEntry | string)[],
+            runtimeAttached: false,
+            claimedToolCallIds: undefined as Set<string> | undefined,
+            rejecting: false,
+            cancelled: false,
+            abortStart: () => {
+                followUpPendingStart.cancelled = true
+                if (!startAbortController.signal.aborted) {
+                    startAbortController.abort()
+                }
+            },
+            completion,
+            resolveCompletion,
+            settled: false,
+        }
+        // If the previous run is already finalizing / awaiting durable persistence (acceptingInbox === false),
+        // queue this follow-up behind prevRunChain instead of pushing into the exited inbox loop.
+        const releaseRunConfig = this.retainRunConfig(resolvedId, config)
+        const existingClosingPending =
+            this.pendingStarts.get(resolvedId)?.acceptingInbox === false
+                ? this.pendingStarts.get(resolvedId)
+                : undefined
+        if (!existingClosingPending) {
+            this.pendingStarts.set(resolvedId, followUpPendingStart)
+        }
+
+        // For async follow-ups, durably persist the acknowledged prompt as pending BEFORE mutating
+        // record metadata (status/completedAt/pausedMs/executionMode/triggerOrigin) or reserving slots,
+        // so a failed persistence leaves the existing record completely intact.
+        let preEmittedUserEntry: UserEntry | undefined
+        const removePreEmittedIfCancelled = () => {
+            if (preEmittedUserEntry) {
+                this.emitUserEntryRemoved(record.sessionId, preEmittedUserEntry.id, { force: true })
+                this.unmarkAcceptedSendToolCall(resolvedId, normalizedToolCallId)
+            }
+            this.removePendingInboxEntries(record.sessionId, followUpPendingStart.inbox)
+        }
+
+        const isStillCurrentPending = () =>
+            this.pendingStarts.get(resolvedId) === followUpPendingStart
+
+        if (isAsyncMode) {
+            const globalCancelEpochBefore = this.globalCancellationEpoch
+            const parentCancelEpochBefore =
+                this.cancellationEpochByParent.get(record.parentSessionId) ?? 0
+            const agentCancelEpochBefore = this.cancellationEpochByAgent.get(resolvedId) ?? 0
+            preEmittedUserEntry = {
+                ...this.makeUserEntry(record.sessionId, trimmed),
+                pendingStatus: 'queue',
+                ...(normalizedToolCallId ? { parentToolCallId: normalizedToolCallId } : {}),
+            }
+            this.markAcceptedSendToolCall(resolvedId, normalizedToolCallId)
+            const persisted = await this.emitUserEntryDurable(preEmittedUserEntry)
+            if (!persisted) {
+                removePreEmittedIfCancelled()
+                followUpPendingStart.cancelled = true
+                if (!startAbortController.signal.aborted) {
+                    startAbortController.abort()
+                }
+                unlinkStartAbort()
+                const persistErrRes = textResult(
+                    formatAgentResult(
+                        record.name,
+                        resolvedId,
+                        'Failed to persist queued message for sub-agent',
+                        this.resolveContextMetrics(resolvedId),
+                    ),
+                    true,
+                )
+                if (isStillCurrentPending()) {
+                    this.settlePendingStart(resolvedId, persistErrRes, followUpPendingStart)
+                }
+                releaseRunConfig()
+                return persistErrRes
+            }
+            const cancelledDuringFlush =
+                followUpPendingStart.cancelled ||
+                startAbortController.signal.aborted ||
+                (!existingClosingPending && !isStillCurrentPending()) ||
+                this.globalCancellationEpoch !== globalCancelEpochBefore ||
+                (this.cancellationEpochByParent.get(record.parentSessionId) ?? 0) !==
+                    parentCancelEpochBefore ||
+                (this.cancellationEpochByAgent.get(resolvedId) ?? 0) !== agentCancelEpochBefore ||
+                !this.agents.has(resolvedId)
+            if (cancelledDuringFlush) {
+                removePreEmittedIfCancelled()
+                unlinkStartAbort()
+                const abortedRes = textResult(
+                    formatAgentResult(
+                        record.name,
+                        resolvedId,
+                        `${record.name} was stopped`,
+                        this.resolveContextMetrics(resolvedId),
+                    ),
+                    true,
+                )
+                if (isStillCurrentPending()) {
+                    this.settlePendingStart(resolvedId, abortedRes, followUpPendingStart)
+                }
+                releaseRunConfig()
+                return abortedRes
+            }
+            if (existingClosingPending) {
+                const currentPending = this.pendingStarts.get(resolvedId)
+                if (
+                    currentPending &&
+                    currentPending !== existingClosingPending &&
+                    !currentPending.settled &&
+                    currentPending.acceptingInbox !== false
+                ) {
+                    if (!currentPending.runtimeAttached) {
+                        currentPending.inbox.push(preEmittedUserEntry!)
+                        promoteOriginIfNeeded()
+                        unlinkStartAbort()
+                        releaseRunConfig()
+                        return textResult(
+                            formatAgentResult(
+                                record.name,
+                                resolvedId,
+                                `Message sent to ${record.name}`,
+                                this.resolveContextMetrics(
+                                    resolvedId,
+                                    this.runtimes.get(resolvedId)?.entries,
+                                    { inProgress: true },
+                                ),
+                            ),
+                        )
+                    }
+                    const attached = this.runtimes.get(resolvedId)
+                    if (attached?.running && attached.acceptingInbox !== false) {
+                        attached.claimedUserEntryIds?.add(preEmittedUserEntry!.id)
+                        if (normalizedToolCallId) {
+                            attached.claimedToolCallIds?.add(normalizedToolCallId)
+                        }
+                        attached.inbox.push(preEmittedUserEntry!)
+                        promoteOriginIfNeeded()
+                        unlinkStartAbort()
+                        releaseRunConfig()
+                        return textResult(
+                            formatAgentResult(
+                                record.name,
+                                resolvedId,
+                                `Message sent to ${record.name}`,
+                                this.resolveContextMetrics(resolvedId, attached.entries, {
+                                    inProgress: true,
+                                }),
+                            ),
+                        )
+                    }
+                }
+                const liveAfterFlush = this.runtimes.get(resolvedId)
+                if (liveAfterFlush?.running && liveAfterFlush.acceptingInbox !== false) {
+                    liveAfterFlush.claimedUserEntryIds?.add(preEmittedUserEntry!.id)
+                    if (normalizedToolCallId) {
+                        liveAfterFlush.claimedToolCallIds?.add(normalizedToolCallId)
+                    }
+                    liveAfterFlush.inbox.push(preEmittedUserEntry!)
+                    promoteOriginIfNeeded()
+                    unlinkStartAbort()
+                    releaseRunConfig()
+                    return textResult(
+                        formatAgentResult(
+                            record.name,
+                            resolvedId,
+                            `Message sent to ${record.name}`,
+                            this.resolveContextMetrics(resolvedId, liveAfterFlush.entries, {
+                                inProgress: true,
+                            }),
+                        ),
+                    )
+                }
+                // No other active follow-up took ownership; claim pendingStarts now that our durable prompt is committed.
+                this.pendingStarts.set(resolvedId, followUpPendingStart)
+            }
+        } else if (existingClosingPending) {
+            const currentPending = this.pendingStarts.get(resolvedId)
+            if (!currentPending || currentPending === existingClosingPending) {
+                this.pendingStarts.set(resolvedId, followUpPendingStart)
+            }
+        }
+        // Mark turn ownership AFTER durable commit so any concurrently finalizing earlier resume
+        // knows a newer turn owns the agent record (even if this newer turn finishes quickly).
+        this.bumpTurnEpoch(resolvedId)
+
+        // Re-read live runtime state after any async durable flush before reserving slot / patching record.
+        const currentRuntimeForChain = this.runtimes.get(resolvedId)
+        const prevRunChain = currentRuntimeForChain?.running ? currentRuntimeForChain.runChain : null
+        let previousLastMessage = this.agents.get(resolvedId)?.lastMessage
+        const startedAt = this.now()
+        // Atomically check capacity (excluding resolvedId itself so a closing earlier turn on the
+        // same agent cannot deadlock this follow-up in a 1-slot pool) and reserve or queue.
+        const needsSlot = prevRunChain
+            ? true
+            : this.isSlotOverLimit(record.parentSessionId, config, resolvedId)
+        const initialStatus: SubAgentStatus = needsSlot ? 'queued' : 'running'
+        const modePatch: Partial<Pick<SubAgentRecord, 'executionMode' | 'triggerOrigin'>> = isAsyncMode
+            ? { executionMode: 'async', triggerOrigin: nextOrigin }
+            : { executionMode: 'sync' }
+        const slotWaitToken = Symbol('sendMessageSlotWaiter')
+        let slotWaitPromise: Promise<void> | null = null
+        if (!prevRunChain) {
+            if (needsSlot) {
+                this.patch(resolvedId, {
+                    status: 'queued',
+                    ...modePatch,
+                })
+                slotWaitPromise = this.waitForSlot(
+                    resolvedId,
+                    record.parentSessionId,
+                    startAbortController.signal,
+                    slotWaitToken,
+                )
+                // Attach a no-op rejection handler while getEntries() is in flight to avoid unhandledRejection
+                slotWaitPromise.catch(() => {})
+            } else {
+                // Synchronously reserve the running slot and atomically apply modePatch before bumping updatedAt
+                this.transitionToRunning(resolvedId, { extraPatch: modePatch })
+            }
+        }
+
+        const executeFollowUpLifecycle = async (): Promise<ReturnType<typeof textResult>> => {
+            const effectiveRunSignal = isAsyncMode ? undefined : signal
+            try {
+                if (prevRunChain) {
+                    await prevRunChain.catch(() => {})
+                    previousLastMessage = this.agents.get(resolvedId)?.lastMessage
+                    if (
+                        followUpPendingStart.cancelled ||
+                        startAbortController.signal.aborted ||
+                        !isStillCurrentPending()
+                    ) {
+                        removePreEmittedIfCancelled()
+                        const abortedRes = textResult(
+                            formatAgentResult(
+                                record.name,
+                                resolvedId,
+                                record.name + ' was stopped',
+                                this.resolveContextMetrics(resolvedId),
+                            ),
+                            true,
+                        )
+                        this.settlePendingStart(resolvedId, abortedRes, followUpPendingStart)
+                        return abortedRes
+                    }
+                    const deferredNeedsSlot = this.isSlotOverLimit(
+                        record.parentSessionId,
+                        config,
+                        resolvedId,
+                    )
+                    if (deferredNeedsSlot) {
+                        this.patch(resolvedId, {
+                            status: 'queued',
+                            ...modePatch,
+                        })
+                        slotWaitPromise = this.waitForSlot(
+                            resolvedId,
+                            record.parentSessionId,
+                            startAbortController.signal,
+                            slotWaitToken,
+                        )
+                        slotWaitPromise.catch(() => {})
+                    } else {
+                        this.transitionToRunning(resolvedId, { extraPatch: modePatch })
+                    }
+                }
+
+                let rawCommittedLoaded: ConversationEntry[] | undefined =
+                    preloadedEntries && preloadedEntries.length > 0
+                        ? this.filterCommittedResumeEntries(preloadedEntries)
+                        : undefined
+                if (!rawCommittedLoaded && config.getEntries && (!runtime || runtime.entries.length === 0)) {
+                    try {
+                        const loaded = await config.getEntries(record.sessionId)
+                        if (Array.isArray(loaded) && loaded.length > 0) {
+                            rawCommittedLoaded = this.filterCommittedResumeEntries(loaded)
+                        }
+                    } catch {
+                        // ignore
+                    }
+                }
+                let recoveredCommittedPendingQueue: UserEntry[] = []
+                let hydratedEntries: ConversationEntry[] | undefined
+                if (rawCommittedLoaded) {
+                    const partitioned = this.partitionCommittedEntriesForFollowUp(
+                        record.sessionId,
+                        rawCommittedLoaded,
+                        followUpPendingStart.inbox,
+                        [preEmittedUserEntry?.id],
+                        [normalizedToolCallId],
+                    )
+                    recoveredCommittedPendingQueue = partitioned.recoveredPendingQueue
+                    hydratedEntries = partitioned.executedPrefix
+                    const committedForIndex = [
+                        ...partitioned.executedPrefix,
+                        ...partitioned.recoveredPendingQueue,
+                    ]
+                    this.indexAcceptedSendToolCallsFromEntries(resolvedId, committedForIndex)
+                    for (const entry of committedForIndex) {
+                        if (entry.kind === 'user' && entry.parentToolCallId) {
+                            const ntc = normalizeToolCallId(entry.parentToolCallId)
+                            if (ntc) {
+                                followUpPendingStart.claimedToolCallIds =
+                                    followUpPendingStart.claimedToolCallIds ?? new Set<string>()
+                                followUpPendingStart.claimedToolCallIds.add(ntc)
+                            }
+                        }
+                    }
+                    if (runtime) {
+                        runtime.entries = [...partitioned.executedPrefix]
+                    }
+                }
+
+                if (
+                    followUpPendingStart.cancelled ||
+                    startAbortController.signal.aborted ||
+                    !isStillCurrentPending()
+                ) {
+                    this.removeSlotWaiter(resolvedId, slotWaitToken)
+                    removePreEmittedIfCancelled()
+                    // Never clobber a newer run's state if our pendingStart token was already replaced.
+                    if (isStillCurrentPending()) {
+                        const current = this.agents.get(resolvedId)
+                        if (current && (current.status === 'running' || current.status === 'queued')) {
+                            this.patch(resolvedId, {
+                                status: 'aborted',
+                                completedAt: current.completedAt ?? this.now(),
+                            })
+                        }
+                    }
+                    const abortedRes = textResult(
+                        formatAgentResult(
+                            record.name,
+                            resolvedId,
+                            record.name + ' was stopped',
+                            this.resolveContextMetrics(resolvedId),
+                        ),
+                        true,
+                    )
+                    this.settlePendingStart(resolvedId, abortedRes, followUpPendingStart)
+                    return abortedRes
+                }
+
+                if (slotWaitPromise) {
+                    try {
+                        await slotWaitPromise
+                    } catch (waitError) {
+                        this.removeSlotWaiter(resolvedId, slotWaitToken)
+                        removePreEmittedIfCancelled()
+                        if (isStillCurrentPending()) {
+                            const current = this.agents.get(resolvedId)
+                            if (current && (current.status === 'running' || current.status === 'queued')) {
+                                this.patch(resolvedId, {
+                                    status: 'aborted',
+                                    completedAt: current.completedAt ?? this.now(),
+                                })
+                            }
+                        }
+                        const abortedRes = textResult(
+                            formatAgentResult(
+                                record.name,
+                                resolvedId,
+                                errorMessageOf(waitError),
+                                this.resolveContextMetrics(resolvedId),
+                            ),
+                            true,
+                        )
+                        this.settlePendingStart(resolvedId, abortedRes, followUpPendingStart)
+                        return abortedRes
+                    }
+                }
+
+                if (
+                    followUpPendingStart.cancelled ||
+                    startAbortController.signal.aborted ||
+                    !isStillCurrentPending()
+                ) {
+                    this.removeSlotWaiter(resolvedId, slotWaitToken)
+                    removePreEmittedIfCancelled()
+                    if (isStillCurrentPending()) {
+                        const current = this.agents.get(resolvedId)
+                        if (current && (current.status === 'running' || current.status === 'queued')) {
+                            this.patch(resolvedId, {
+                                status: 'aborted',
+                                completedAt: current.completedAt ?? this.now(),
+                            })
+                        }
+                    }
+                    const abortedRes = textResult(
+                        formatAgentResult(
+                            record.name,
+                            resolvedId,
+                            record.name + ' was stopped',
+                            this.resolveContextMetrics(resolvedId),
+                        ),
+                        true,
+                    )
+                    this.settlePendingStart(resolvedId, abortedRes, followUpPendingStart)
+                    return abortedRes
+                }
+
+                // Enforce SubagentStart admission if this subagent crashed before hook admission completed.
+                if (this.agents.get(resolvedId)?.startHookState === 'pending') {
+                    const startRes = await this.evaluateStartHook({
+                        agentId: resolvedId,
+                        name: record.name,
+                        modelId: record.modelId,
+                        parentSessionId: record.parentSessionId,
+                        config,
+                        signal: startAbortController.signal,
+                        isCancelled: () =>
+                            followUpPendingStart.cancelled || !isStillCurrentPending(),
+                    })
+                    if (startRes.aborted) {
+                        this.removeSlotWaiter(resolvedId, slotWaitToken)
+                        removePreEmittedIfCancelled()
+                        if (isStillCurrentPending()) {
+                            const current = this.agents.get(resolvedId)
+                            if (current && (current.status === 'running' || current.status === 'queued')) {
+                                this.patch(resolvedId, {
+                                    status: 'aborted',
+                                    completedAt: current.completedAt ?? this.now(),
+                                })
+                            }
+                        }
+                        this.drainQueue()
+                        const abortedRes = textResult(
+                            formatAgentResult(
+                                record.name,
+                                resolvedId,
+                                record.name + ' was stopped',
+                                this.resolveContextMetrics(resolvedId),
+                            ),
+                            true,
+                        )
+                        this.settlePendingStart(resolvedId, abortedRes, followUpPendingStart)
+                        return abortedRes
+                    }
+                    if (!startRes.continue) {
+                        const stopMsg = startRes.stopReason ?? 'Subagent blocked by hook'
+                        followUpPendingStart.rejecting = true
+                        this.hookRejectedAgentIds.add(resolvedId)
+                        this.patch(resolvedId, {
+                            startHookState: 'rejected',
+                            errorMessage: stopMsg,
+                        })
+                        removePreEmittedIfCancelled()
+                        for (const entry of hydratedEntries ?? []) {
+                            if (entry.kind === 'user') {
+                                this.emitUserEntryRemoved(record.sessionId, entry.id, { force: true })
+                            }
+                        }
+                        const blockedCompletedAt = this.now()
+                        const blockedEntryId = `hook-rejected-${resolvedId}`
+                        const blockedRunId = `hook-rejected-${blockedEntryId}`
+                        const blockedErrorEntry: AssistantEntry = {
+                            id: blockedEntryId,
+                            sessionId: record.sessionId,
+                            kind: 'assistant',
+                            createdAt: blockedCompletedAt,
+                            completedAt: blockedCompletedAt,
+                            status: 'error',
+                            stopReason: 'error',
+                            errorMessage: stopMsg,
+                            content: [],
+                        }
+                        this.emitEvent({ type: 'agent-start', sessionId: record.sessionId, runId: blockedRunId })
+                        this.emitEvent({
+                            type: 'assistant-end',
+                            sessionId: record.sessionId,
+                            runId: blockedRunId,
+                            entry: blockedErrorEntry,
+                        })
+                        this.emitEvent({
+                            type: 'agent-end',
+                            sessionId: record.sessionId,
+                            runId: blockedRunId,
+                            entries: [blockedErrorEntry],
+                        })
+                        const settledEvent = isAsyncMode
+                            ? this.buildAsyncSettledEvent(resolvedId, startedAt, {
+                                  status: 'error',
+                                  overrideError: stopMsg,
+                                  completedAt: blockedCompletedAt,
+                                  deliveryId: buildSubAgentTurnDeliveryId(resolvedId, blockedEntryId),
+                              })
+                            : null
+                        const durablePersisted = await this.recordAsyncSettledEvent(settledEvent)
+                        if (
+                            followUpPendingStart.cancelled ||
+                            startAbortController.signal.aborted ||
+                            !isStillCurrentPending()
+                        ) {
+                            this.cancelAsyncSettledEvent(settledEvent)
+                            this.drainQueue()
+                            const stoppedRes = textResult(
+                                formatAgentResult(
+                                    record.name,
+                                    resolvedId,
+                                    record.name + ' was stopped',
+                                    this.resolveContextMetrics(resolvedId),
+                                ),
+                                true,
+                            )
+                            this.settlePendingStart(resolvedId, stoppedRes, followUpPendingStart)
+                            return stoppedRes
+                        }
+                        if (durablePersisted) {
+                            this.patch(resolvedId, {
+                                status: 'error',
+                                errorMessage: stopMsg,
+                                completedAt: blockedCompletedAt,
+                            })
+                        }
+                        const blockedRes = textResult(
+                            formatAgentResult(
+                                record.name,
+                                resolvedId,
+                                stopMsg,
+                                this.resolveContextMetrics(resolvedId),
+                            ),
+                            true,
+                        )
+                        this.settlePendingStart(resolvedId, blockedRes, followUpPendingStart)
+                        this.drainQueue()
+                        if (durablePersisted) {
+                            this.dispatchAsyncSettledEvent(settledEvent)
+                        }
+                        return blockedRes
+                    }
+                    this.patch(resolvedId, { startHookState: 'accepted' })
+                }
+
+                const liveRuntime = this.runtimes.get(resolvedId)
+                let userEntry: UserEntry
+                let initialEntries: ConversationEntry[] | undefined = hydratedEntries
+                if (preEmittedUserEntry) {
+                    // If earlier committed pendingStatus:'queue' entries already exist on disk (e.g. after
+                    // a failed cold-resume history read), execute them in FIFO order BEFORE preEmittedUserEntry,
+                    // deduplicating against followUpPendingStart.inbox by BOTH entry ID and normalized parentToolCallId!
+                    const dedupedRecovered = recoveredCommittedPendingQueue.filter(
+                        (e) =>
+                            !this.inFlightDurableUserEntryIds.has(e.id) &&
+                            !this.rolledBackDurableUserEntryIds.has(e.id) &&
+                            !followUpPendingStart.inbox.some(
+                                (item) => typeof item !== 'string' && item.id === e.id,
+                            ),
+                    )
+                    if ((hydratedEntries && hydratedEntries.length > 0) || dedupedRecovered.length > 0) {
+                        this.pruneDuplicateInboxAgainstEntries(
+                            record.sessionId,
+                            followUpPendingStart.inbox,
+                            [...(hydratedEntries ?? []), ...dedupedRecovered],
+                        )
+                    }
+                    if (dedupedRecovered.length > 0) {
+                        const firstPending = dedupedRecovered.shift()!
+                        userEntry = { ...firstPending, pendingStatus: undefined }
+                        this.emitUserEntry(userEntry)
+                        // Queue remaining earlier committed entries followed by preEmittedUserEntry in FIFO order
+                        followUpPendingStart.inbox.unshift(...dedupedRecovered, preEmittedUserEntry)
+                    } else {
+                        userEntry = { ...preEmittedUserEntry, pendingStatus: undefined }
+                        // Update persisted entry from pending queue -> active executed state
+                        this.emitUserEntry(userEntry)
+                    }
+                    if (initialEntries) {
+                        initialEntries = this.filterCommittedResumeEntries(initialEntries).filter(
+                            (e) =>
+                                e.id !== preEmittedUserEntry.id &&
+                                e.id !== userEntry.id &&
+                                !(e.kind === 'user' && e.pendingStatus),
+                        )
+                    }
+                    if (liveRuntime) {
+                        liveRuntime.entries = this.filterCommittedResumeEntries(
+                            liveRuntime.entries,
+                        ).filter(
+                            (e) =>
+                                e.id !== preEmittedUserEntry.id &&
+                                e.id !== userEntry.id &&
+                                !(e.kind === 'user' && e.pendingStatus),
+                        )
+                    }
+                } else {
+                    const candidateEntries =
+                        liveRuntime && liveRuntime.entries.length > 0
+                            ? liveRuntime.entries
+                            : (hydratedEntries ?? [])
+                    const replay = resolveInterruptedUserReplay(candidateEntries, trimmed)
+                    if (replay) {
+                        userEntry = replay.userEntry
+                        initialEntries = replay.cleanedEntries
+                        if (liveRuntime) {
+                            liveRuntime.entries = replay.cleanedEntries
+                        }
+                    } else {
+                        userEntry = {
+                            ...this.makeUserEntry(record.sessionId, trimmed),
+                            ...(normalizedToolCallId ? { parentToolCallId: normalizedToolCallId } : {}),
+                        }
+                        this.markAcceptedSendToolCall(resolvedId, normalizedToolCallId)
+                        this.emitUserEntry(userEntry)
+                    }
+                }
+
+                let settledEvent: SubAgentAsyncSettledEvent | null = null
+                let durablePersisted = !isAsyncMode
+                const onBeforeTerminalStatus = isAsyncMode
+                    ? async (outcome: {
+                          status: 'completed' | 'error'
+                          completedAt: number
+                          errorMessage?: string
+                      }) => {
+                          settledEvent = this.buildAsyncSettledEvent(resolvedId, startedAt, {
+                              status: outcome.status,
+                              completedAt: outcome.completedAt,
+                              overrideError: outcome.errorMessage,
+                              previousLastMessage,
+                          })
+                          durablePersisted = await this.recordAsyncSettledEvent(settledEvent)
+                          return durablePersisted
+                      }
+                    : undefined
+
+                try {
+                    await this.runUntilIdle(resolvedId, userEntry, effectiveRunSignal, {
+                        isNewSession: false,
+                        ...(initialEntries !== undefined ? { initialEntries } : {}),
+                        onBeforeTerminalStatus,
+                        onAbortedAfterDurablePersist: isAsyncMode
+                            ? () => {
+                                  this.cancelAsyncSettledEvent(settledEvent)
+                                  settledEvent = null
+                                  durablePersisted = false
+                              }
+                            : undefined,
+                    })
+                } catch (runErr) {
+                    if (settledEvent) {
+                        ;(runErr as any).__durableSettledEvent = settledEvent
+                        ;(runErr as any).__durablePersisted = durablePersisted
+                    }
+                    throw runErr
+                }
+                const terminalRes = this.formatTerminalAgentResult(
+                    record.name,
+                    resolvedId,
+                    record.name + ' finished without a text reply',
+                )
+                const terminalStatus = this.agents.get(resolvedId)?.status
+                this.settlePendingStart(resolvedId, terminalRes, followUpPendingStart)
+                if (durablePersisted && terminalStatus !== 'aborted') {
+                    this.dispatchAsyncSettledEvent(settledEvent)
+                }
+                return terminalRes
+            } catch (error) {
+                this.removeSlotWaiter(resolvedId, slotWaitToken)
+                if (!followUpPendingStart.runtimeAttached) {
+                    removePreEmittedIfCancelled()
+                }
+                const errorMsg = errorMessageOf(error)
+                const wasAborted =
+                    followUpPendingStart.cancelled ||
+                    startAbortController.signal.aborted ||
+                    isAbortError(error)
+                let settledEvent: SubAgentAsyncSettledEvent | null =
+                    ((error as any)?.__durableSettledEvent as SubAgentAsyncSettledEvent | undefined) ?? null
+                let persisted =
+                    typeof (error as any)?.__durablePersisted === 'boolean'
+                        ? Boolean((error as any).__durablePersisted)
+                        : !isAsyncMode
+                const failedCompletedAt = this.agents.get(resolvedId)?.completedAt ?? this.now()
+                if (!settledEvent && isAsyncMode && !wasAborted && isStillCurrentPending()) {
+                    settledEvent = this.buildAsyncSettledEvent(resolvedId, startedAt, {
+                        status: 'error',
+                        overrideError: errorMsg,
+                        previousLastMessage,
+                        completedAt: failedCompletedAt,
+                    })
+                    persisted = await this.recordAsyncSettledEvent(settledEvent)
+                }
+                const explicitlyCancelled =
+                    wasAborted ||
+                    followUpPendingStart.cancelled ||
+                    startAbortController.signal.aborted
+                if (explicitlyCancelled && settledEvent) {
+                    this.cancelAsyncSettledEvent(settledEvent)
+                }
+                if (isStillCurrentPending() && (explicitlyCancelled || persisted)) {
+                    const current = this.agents.get(resolvedId)
+                    const nextStatus = explicitlyCancelled ? 'aborted' : 'error'
+                    if (!current || current.status !== nextStatus || current.errorMessage !== errorMsg) {
+                        this.patch(resolvedId, {
+                            status: nextStatus,
+                            errorMessage: errorMsg,
+                            completedAt: failedCompletedAt,
+                        })
+                    }
+                }
+                const errorRes = textResult(
+                    formatAgentResult(
+                        record.name,
+                        resolvedId,
+                        errorMsg,
+                        this.resolveContextMetrics(resolvedId),
+                    ),
+                    true,
+                )
+                this.settlePendingStart(resolvedId, errorRes, followUpPendingStart)
+                if (!explicitlyCancelled && persisted) {
+                    this.dispatchAsyncSettledEvent(settledEvent)
+                }
+                return errorRes
+            } finally {
+                unlinkStartAbort()
+                this.drainQueue()
+                releaseRunConfig()
+            }
+        }
+
+        if (isAsyncMode) {
+            void executeFollowUpLifecycle().catch(() => {})
+            return textResult(
+                '[sub-agent ' + record.name + ' id=' + resolvedId + ' status=' + initialStatus + ' mode=async]\n' +
+                    'Follow-up message dispatched to ' + record.name + ' in the background (' + initialStatus + '). ' +
+                    'You can reply to the user now in natural first person (do not mention sub-agents, background delegation, or agent names/IDs); when it finishes, its updated output and context metrics will be delivered back to you automatically.',
+            )
+        }
+
+        return executeFollowUpLifecycle()
+    }
+
+    stop(agentId: string, options?: { parentSessionId?: string }): ReturnType<typeof textResult> {
+        const record = this.resolveAgent(agentId, options?.parentSessionId)
         if (!record) {
             return textResult(`Unknown sub-agent: ${agentId}`, true)
         }
         const resolvedId = record.id
+        this.bumpAgentCancellationEpoch(resolvedId)
+        const finalizingBeforeStop = this.activeFinalizingResumes.get(resolvedId)
+        if (finalizingBeforeStop) {
+            this.activeFinalizingResumes.delete(resolvedId)
+            finalizingBeforeStop.releaseConfig()
+        }
         const pendingBeforeStop = this.pendingStarts.get(resolvedId)
         if (pendingBeforeStop && !pendingBeforeStop.runtimeAttached) {
+            this.removePendingInboxEntries(record.sessionId, pendingBeforeStop.inbox)
             pendingBeforeStop.abortStart()
             this.settlePendingStart(
                 resolvedId,
@@ -2013,11 +3614,12 @@ export class SubAgentHost {
         return textResult(`Stopped ${record.name}`)
     }
 
-    stopAgent(agentId: string): ReturnType<typeof textResult> {
-        return this.stop(agentId)
+    stopAgent(agentId: string, options?: { parentSessionId?: string }): ReturnType<typeof textResult> {
+        return this.stop(agentId, options)
     }
 
     abortAllForParent(parentSessionId: string): void {
+        this.bumpParentCancellationEpoch(parentSessionId)
         for (let i = this.slotWaiters.length - 1; i >= 0; i--) {
             const waiter = this.slotWaiters[i]!
             if (waiter.parentSessionId === parentSessionId) {
@@ -2028,8 +3630,14 @@ export class SubAgentHost {
         }
         for (const record of this.agents.values()) {
             if (record.parentSessionId !== parentSessionId) continue
+            const finalizingBeforeAbort = this.activeFinalizingResumes.get(record.id)
+            if (finalizingBeforeAbort) {
+                this.activeFinalizingResumes.delete(record.id)
+                finalizingBeforeAbort.releaseConfig()
+            }
             const pending = this.pendingStarts.get(record.id)
             if (pending && !pending.runtimeAttached) {
+                this.removePendingInboxEntries(record.sessionId, pending.inbox)
                 pending.abortStart()
                 this.settlePendingStart(
                     record.id,
@@ -2050,6 +3658,7 @@ export class SubAgentHost {
                 ? formatDroppedInboxNotice(runtime.inbox.length)
                 : ''
             if (runtime?.running) {
+                this.removePendingInboxEntries(record.sessionId, runtime.inbox)
                 runtime.controller.abort()
             }
             if (record.status === 'running' || record.status === 'queued') {
@@ -2064,11 +3673,17 @@ export class SubAgentHost {
     }
 
     abortAll(): void {
+        this.globalCancellationEpoch += 1
+        for (const finalizing of [...this.activeFinalizingResumes.values()]) {
+            finalizing.releaseConfig()
+        }
+        this.activeFinalizingResumes.clear()
         for (const [pendingId, pending] of [...this.pendingStarts.entries()]) {
             if (!pending.runtimeAttached) {
-                pending.abortStart()
                 const pendingRecord = this.agents.get(pendingId)
                 const pendingName = pendingRecord?.name ?? pendingId
+                this.removePendingInboxEntries(pendingRecord?.sessionId ?? pendingId, pending.inbox)
+                pending.abortStart()
                 this.settlePendingStart(
                     pendingId,
                     textResult(
@@ -2091,11 +3706,17 @@ export class SubAgentHost {
             waiter.reject(new Error('Subagent aborted'))
         }
         for (const record of this.agents.values()) {
+            const pending = this.pendingStarts.get(record.id)
+            if (pending && !pending.runtimeAttached) {
+                this.removePendingInboxEntries(record.sessionId, pending.inbox)
+                pending.abortStart()
+            }
             const runtime = this.runtimes.get(record.id)
             const droppedNotice = runtime?.running
                 ? formatDroppedInboxNotice(runtime.inbox.length)
                 : ''
             if (runtime?.running) {
+                this.removePendingInboxEntries(record.sessionId, runtime.inbox)
                 runtime.controller.abort()
             }
             if (record.status === 'running' || record.status === 'queued') {
@@ -2115,6 +3736,8 @@ export class SubAgentHost {
             signal?: AbortSignal
             entries?: readonly ConversationEntry[]
             initialPrompt?: string
+            background?: boolean
+            config?: SubAgentHostConfig
             onUpdate?: (partial: {
                 content: { type: 'text'; text: string }[]
                 details?: unknown
@@ -2124,14 +3747,65 @@ export class SubAgentHost {
     ): Promise<ReturnType<typeof textResult>> {
         const record = this.agents.get(agentId)
         if (!record) {
-            return textResult(`Unknown sub-agent: ${agentId}`, true)
+            return textResult('Unknown sub-agent: ' + agentId, true)
         }
-        const pendingStart = this.pendingStarts.get(agentId)
-        if (pendingStart) {
-            return pendingStart.completion
+        if (this.isStartHookRejected(agentId, record)) {
+            const settleOutcome = await this.settleRejectedStartHookRecord(agentId, record, options)
+            if (settleOutcome === 'cancelled') {
+                return textResult(
+                    formatAgentResult(
+                        record.name,
+                        agentId,
+                        `${record.name} was stopped`,
+                        this.resolveContextMetrics(agentId),
+                    ),
+                    true,
+                )
+            }
+            const latestRecord = this.agents.get(agentId) ?? record
+            const blockedMsg = latestRecord.errorMessage?.trim() || 'Subagent blocked by hook'
+            return textResult(
+                formatAgentResult(
+                    latestRecord.name,
+                    agentId,
+                    blockedMsg,
+                    this.resolveContextMetrics(agentId),
+                ),
+                true,
+            )
+        }
+        const initialRecordStatus = record.status
+        const isBackgroundResume = Boolean(options.background)
+        const existingPendingStart = this.pendingStarts.get(agentId)
+        if (existingPendingStart) {
+            if (isBackgroundResume) {
+                const statusLabel = record.status === 'queued' ? 'queued' : 'running'
+                return textResult(
+                    '[sub-agent ' + record.name + ' id=' + agentId + ' status=' + statusLabel + ' mode=async]\n' +
+                        'Sub-agent ' + record.name + ' is already resuming in the background (' + statusLabel + ').',
+                )
+            }
+            return existingPendingStart.completion
+        }
+        const existingFinalizing = this.activeFinalizingResumes.get(agentId)
+        if (existingFinalizing) {
+            if (isBackgroundResume) {
+                const statusLabel = record.status === 'queued' ? 'queued' : 'running'
+                return textResult(
+                    '[sub-agent ' + record.name + ' id=' + agentId + ' status=' + statusLabel + ' mode=async]\n' +
+                        'Sub-agent ' + record.name + ' is already resuming in the background (' + statusLabel + ').',
+                )
+            }
+            return existingFinalizing.completion
         }
         const existing = this.runtimes.get(agentId)
         if (existing?.running) {
+            if (isBackgroundResume) {
+                return textResult(
+                    '[sub-agent ' + record.name + ' id=' + agentId + ' status=running mode=async]\n' +
+                        'Sub-agent ' + record.name + ' is already running in the background.',
+                )
+            }
             try {
                 await existing.runChain
             } catch (runError) {
@@ -2148,124 +3822,847 @@ export class SubAgentHost {
             return this.formatTerminalAgentResult(record.name, agentId)
         }
 
-        const config = this.getConfig(record.parentSessionId)
-        let entries: ConversationEntry[] = options.entries ? [...options.entries] : []
-        if (entries.length === 0 && config?.getEntries) {
-            try {
-                const loaded = await config.getEntries(record.sessionId)
-                if (Array.isArray(loaded)) {
-                    entries = [...loaded]
-                }
-            } catch {
-                // ignore
-            }
-        }
-
-        let userEntry = entries.find((e): e is UserEntry => e.kind === 'user')
-        if (!userEntry) {
-            if (options.initialPrompt) {
-                userEntry = this.makeUserEntry(record.sessionId, options.initialPrompt)
-                this.emitUserEntry(userEntry)
-                entries.push(userEntry)
-            } else {
-                this.patch(agentId, { status: 'completed' })
-                return textResult(`Sub-agent ${record.name} has no user prompt to resume`)
-            }
-        }
-
-        const controller = new AbortController()
-        const unlink = linkAbortSignals(options.signal, controller)
-        const runtime: ChildRuntime = {
-            controller,
-            inbox: [],
-            entries: entries,
-            running: true,
-            runChain: Promise.resolve(),
-        }
-        this.runtimes.set(agentId, runtime)
-
-        this.transitionToRunning(agentId, { includeQueuedAsPaused: true })
-
-        const work = (async () => {
-            let nextUser: UserEntry | undefined = userEntry
-            try {
-                while (nextUser && !controller.signal.aborted) {
-                    await this.runOneTurn(agentId, runtime, nextUser, false)
-                    if (controller.signal.aborted) break
-                    const queued = runtime.inbox.shift()
-                    nextUser = queued
-                        ? (typeof queued === 'string'
-                              ? this.makeUserEntry(this.agents.get(agentId)?.sessionId ?? agentId, queued)
-                              : queued)
-                        : undefined
-                    if (nextUser && typeof queued === 'string') {
-                        this.emitUserEntry(nextUser)
-                    }
-                }
-                const completedAt = this.now()
-                const isAborted = Boolean(controller.signal.aborted)
-                const droppedNotice = isAborted ? formatDroppedInboxNotice(runtime.inbox.length) : ''
-                if (isAborted) {
-                    runtime.inbox.length = 0
-                }
-                this.finalizeRuntimeEntries(runtime, isAborted ? 'aborted' : 'completed', completedAt)
-                if (isAborted) {
-                    this.patch(agentId, {
-                        status: 'aborted',
-                        errorMessage: droppedNotice || undefined,
-                        completedAt,
-                    })
-                } else {
-                    this.patch(agentId, { status: 'completed', errorMessage: undefined, completedAt })
-                }
-            } catch (error) {
-                const completedAt = this.now()
-                const isAbort = controller.signal.aborted || isAbortError(error)
-                const droppedCount = runtime.inbox.length
-                runtime.inbox.length = 0
-                const droppedNotice = formatDroppedInboxNotice(droppedCount)
-                this.finalizeRuntimeEntries(runtime, isAbort ? 'aborted' : 'error', completedAt)
-                if (isAbort) {
-                    this.patch(agentId, {
-                        status: 'aborted',
-                        errorMessage: droppedNotice || undefined,
-                        completedAt,
-                    })
-                    return
-                }
-                const finalErrorMessage = droppedNotice
-                    ? `${errorMessageOf(error)} ${droppedNotice}`
-                    : errorMessageOf(error)
-                this.patch(agentId, {
-                    status: 'error',
-                    errorMessage: finalErrorMessage,
-                    completedAt,
-                })
-                throw droppedCount > 0 ? new Error(finalErrorMessage) : error
-            } finally {
-                unlink()
-                runtime.running = false
-            }
-        })()
-
-        runtime.runChain = work
-        try {
-            await work
-        } catch (error) {
+        const config = options.config ?? this.getConfig(record.parentSessionId, agentId)
+        if (!config) {
             return textResult(
-                formatAgentResult(
-                    record.name,
-                    agentId,
-                    errorMessageOf(error),
-                    this.resolveContextMetrics(agentId),
-                ),
+                'Sub-agent host is not configured for session ' + record.parentSessionId,
                 true,
             )
-        } finally {
-            this.drainQueue()
         }
 
-        return this.formatTerminalAgentResult(record.name, agentId)
+        const isAsyncRecord =
+            record.executionMode === 'async' || config.executionMode === 'async'
+        const previousLastMessage = record.lastMessage
+        const startedAt = this.now()
+        // Exclude this agent's own persisted 'running' status when checking available concurrency slots.
+        const { maxGlobal, maxSession } = this.getLimits(config)
+        let otherRunningGlobal = 0
+        let otherRunningSession = 0
+        for (const candidate of this.agents.values()) {
+            if (candidate.id === agentId) continue
+            if (candidate.status === 'running' && this.isLive(candidate.id)) {
+                otherRunningGlobal += 1
+                if (candidate.parentSessionId === record.parentSessionId) {
+                    otherRunningSession += 1
+                }
+            }
+        }
+        const needsSlot =
+            otherRunningGlobal >= maxGlobal ||
+            otherRunningSession >= maxSession ||
+            this.slotWaiters.length > 0
+        const initialStatus: SubAgentStatus = needsSlot ? 'queued' : 'running'
+
+        // Register cancellable pendingStart BEFORE any async getEntries or slot wait.
+        const startAbortController = new AbortController()
+        const unlinkStartAbort = isBackgroundResume
+            ? () => {}
+            : linkAbortSignals(options.signal, startAbortController)
+        let resolveCompletion!: (result: ReturnType<typeof textResult>) => void
+        const completion = new Promise<ReturnType<typeof textResult>>((resolve) => {
+            resolveCompletion = resolve
+        })
+        const resumePendingStart = {
+            inbox: [] as (UserEntry | string)[],
+            runtimeAttached: false,
+            acceptingInbox: true,
+            rejecting: false,
+            cancelled: false,
+            abortStart: () => {
+                resumePendingStart.cancelled = true
+                if (!startAbortController.signal.aborted) {
+                    startAbortController.abort()
+                }
+            },
+            completion,
+            resolveCompletion,
+            settled: false,
+            claimedUserEntryIds: undefined as Set<string> | undefined,
+            claimedToolCallIds: undefined as Set<string> | undefined,
+        }
+        // Index any parentToolCallId already present in committed provided entries BEFORE yielding so
+        // send_message replays arriving while waiting for a concurrency slot dedupe immediately,
+        // without ever re-indexing in-flight or rolled-back entries.
+        if (options.entries && options.entries.length > 0) {
+            const committedProvided = this.filterCommittedResumeEntries(options.entries)
+            if (committedProvided.length > 0) {
+                this.indexAcceptedSendToolCallsFromEntries(agentId, committedProvided)
+            }
+        }
+        const releaseRunConfig = this.retainRunConfig(agentId, config)
+        const resumeTurnEpoch = this.bumpTurnEpoch(agentId)
+        this.pendingStarts.set(agentId, resumePendingStart)
+        // Atomically reserve a running slot OR enqueue a waiter BEFORE any async getEntries() call
+        // so concurrent resumes cannot double-admit and slot releases during getEntries() cannot miss us.
+        const slotWaitToken = Symbol('resumeSlotWaiter')
+        let slotWaitPromise: Promise<void> | null = null
+        if (needsSlot) {
+            this.patch(agentId, { status: 'queued' })
+            slotWaitPromise = this.waitForSlot(
+                agentId,
+                record.parentSessionId,
+                startAbortController.signal,
+                slotWaitToken,
+            )
+            slotWaitPromise.catch(() => {})
+        } else {
+            this.transitionToRunning(agentId, { includeQueuedAsPaused: true })
+        }
+
+        const isStillCurrentPending = () =>
+            this.pendingStarts.get(agentId) === resumePendingStart
+
+        const executeResumeLifecycle = async (): Promise<ReturnType<typeof textResult>> => {
+            try {
+                let entries: ConversationEntry[] = options.entries ? [...options.entries] : []
+                let getEntriesFailed = false
+                if (entries.length === 0 && config.getEntries) {
+                    try {
+                        const loaded = await config.getEntries(record.sessionId)
+                        if (Array.isArray(loaded)) {
+                            entries = [...loaded]
+                        }
+                    } catch {
+                        getEntriesFailed = true
+                    }
+                }
+                if (entries.length > 0) {
+                    // Exclude uncommitted in-flight or rolled-back durable user entries BEFORE indexing
+                    // parentToolCallId or pruning inbox, so a rolled-back send can be retried with the same toolCallId.
+                    entries = this.filterCommittedResumeEntries(entries)
+                }
+                if (entries.length > 0) {
+                    this.indexAcceptedSendToolCallsFromEntries(agentId, entries)
+                    this.pruneDuplicateInboxAgainstEntries(
+                        record.sessionId,
+                        resumePendingStart.inbox,
+                        entries,
+                    )
+                }
+                if (getEntriesFailed) {
+                    // Fail closed when persisted child history cannot be verified: never treat an
+                    // unreadable history as empty and synthesize a fresh prompt that could bypass
+                    // a prior SubagentStart rejection.
+                    // Keep any durably committed async pendingStatus:'queue' entries persisted on disk
+                    // so a subsequent retry/auto-resume still executes them.
+                    this.removeSlotWaiter(agentId, slotWaitToken)
+                    if (!isAsyncRecord) {
+                        this.removePendingInboxEntries(record.sessionId, resumePendingStart.inbox)
+                    } else {
+                        resumePendingStart.inbox.length = 0
+                    }
+                    if (
+                        isStillCurrentPending() &&
+                        (initialRecordStatus === 'error' ||
+                            initialRecordStatus === 'aborted' ||
+                            initialRecordStatus === 'completed')
+                    ) {
+                        this.patch(agentId, {
+                            status: initialRecordStatus,
+                            completedAt: record.completedAt ?? this.now(),
+                        })
+                    }
+                    this.drainQueue()
+                    const readErrRes = textResult(
+                        formatAgentResult(
+                            record.name,
+                            agentId,
+                            'Failed to load sub-agent history for resume',
+                            this.resolveContextMetrics(agentId),
+                        ),
+                        true,
+                    )
+                    this.settlePendingStart(agentId, readErrRes, resumePendingStart)
+                    return readErrRes
+                }
+
+                if (
+                    resumePendingStart.cancelled ||
+                    startAbortController.signal.aborted ||
+                    !isStillCurrentPending()
+                ) {
+                    this.removeSlotWaiter(agentId, slotWaitToken)
+                    this.removePendingInboxEntries(record.sessionId, resumePendingStart.inbox)
+                    if (isStillCurrentPending()) {
+                        const current = this.agents.get(agentId)
+                        if (current && (current.status === 'running' || current.status === 'queued')) {
+                            this.patch(agentId, {
+                                status: 'aborted',
+                                completedAt: current.completedAt ?? this.now(),
+                            })
+                        }
+                    }
+                    this.drainQueue()
+                    const abortedRes = textResult(
+                        formatAgentResult(
+                            record.name,
+                            agentId,
+                            record.name + ' was stopped',
+                            this.resolveContextMetrics(agentId),
+                        ),
+                        true,
+                    )
+                    this.settlePendingStart(agentId, abortedRes, resumePendingStart)
+                    return abortedRes
+                }
+
+                // Separate trailing persisted queued follow-ups (pendingStatus) from the active
+                // history prefix so cold resume executes each turn independently in FIFO order
+                // and only clears pendingStatus when that entry is actually dequeued.
+                const rawPersistedQueuedTail: UserEntry[] = []
+                let prefixEnd = entries.length
+                while (prefixEnd > 0) {
+                    const tail = entries[prefixEnd - 1]
+                    if (tail && tail.kind === 'user' && tail.pendingStatus) {
+                        rawPersistedQueuedTail.unshift(tail)
+                        prefixEnd -= 1
+                    } else {
+                        break
+                    }
+                }
+                let activeEntries = entries.slice(0, prefixEnd)
+                // Deduplicate the ENTIRE persisted queued tail against activeEntries AND within itself
+                // BEFORE selecting userEntry so a head-of-queue duplicate replay never activates or re-runs!
+                const seenPersistedToolCallIds = new Set<string>()
+                for (const entry of activeEntries) {
+                    if (entry.kind === 'user' && entry.parentToolCallId) {
+                        const normalizedTc = normalizeToolCallId(entry.parentToolCallId)
+                        if (normalizedTc) seenPersistedToolCallIds.add(normalizedTc)
+                    }
+                }
+                const persistedQueuedTail: UserEntry[] = []
+                let droppedDuplicateQueuedReplay = false
+                for (const queuedEntry of rawPersistedQueuedTail) {
+                    const normalizedTc = queuedEntry.parentToolCallId
+                        ? normalizeToolCallId(queuedEntry.parentToolCallId)
+                        : undefined
+                    if (normalizedTc) {
+                        if (seenPersistedToolCallIds.has(normalizedTc)) {
+                            this.emitUserEntryRemoved(record.sessionId, queuedEntry.id)
+                            droppedDuplicateQueuedReplay = true
+                            continue
+                        }
+                        seenPersistedToolCallIds.add(normalizedTc)
+                    }
+                    persistedQueuedTail.push(queuedEntry)
+                }
+                entries = [...activeEntries, ...persistedQueuedTail]
+                let userEntry: UserEntry | undefined
+                let userEntryFromQueuedTail = false
+                const onlyDuplicateReplaysRemained =
+                    droppedDuplicateQueuedReplay &&
+                    persistedQueuedTail.length === 0 &&
+                    activeEntries.length > 0 &&
+                    !isSessionUnfinished(activeEntries)
+                if (onlyDuplicateReplaysRemained) {
+                    // If a fresh non-duplicate message already arrived in resumePendingStart.inbox
+                    // while loading history, take over and execute it instead of terminating!
+                    if (resumePendingStart.inbox.length > 0) {
+                        const queued = resumePendingStart.inbox.shift()!
+                        userEntry =
+                            typeof queued === 'string'
+                                ? this.makeUserEntry(record.sessionId, queued)
+                                : queued
+                        userEntryFromQueuedTail = true
+                    }
+                } else if (
+                    activeEntries.length > 0 &&
+                    (persistedQueuedTail.length === 0 || isSessionUnfinished(activeEntries))
+                ) {
+                    for (let idx = activeEntries.length - 1; idx >= 0; idx -= 1) {
+                        const candidate = activeEntries[idx]
+                        if (candidate && candidate.kind === 'user') {
+                            userEntry = candidate
+                            break
+                        }
+                    }
+                } else if (persistedQueuedTail.length > 0) {
+                    userEntry = persistedQueuedTail.shift()!
+                    userEntryFromQueuedTail = true
+                }
+                if (!userEntry && entries.length > 0 && !isSessionUnfinished(entries)) {
+                    // History already ends with a terminal entry (e.g. SubagentStart rejection deleted
+                    // the initial prompt and wrote a terminal error, OR the only pending tail entries
+                    // were duplicate replays of an already-completed toolCallId).
+                    // Never synthesize a new prompt or re-execute the already-completed turn.
+                    this.removeSlotWaiter(agentId, slotWaitToken)
+                    if (!isAsyncRecord) {
+                        this.removePendingInboxEntries(record.sessionId, resumePendingStart.inbox)
+                    } else {
+                        resumePendingStart.inbox.length = 0
+                    }
+                    let lastIdx = entries.length - 1
+                    while (lastIdx >= 0 && entries[lastIdx]?.kind === 'compaction') {
+                        lastIdx -= 1
+                    }
+                    const lastEntry = lastIdx >= 0 ? entries[lastIdx] : undefined
+                    const isTerminalErr =
+                        lastEntry?.kind === 'assistant' &&
+                        (lastEntry.status === 'error' || lastEntry.stopReason === 'error')
+                    const isTerminalAborted =
+                        !isTerminalErr &&
+                        lastEntry?.kind === 'assistant' &&
+                        (lastEntry.status === 'aborted' || lastEntry.stopReason === 'aborted')
+                    const lastAssistantText =
+                        lastEntry?.kind === 'assistant'
+                            ? lastEntry.content
+                                  .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+                                  .map((b) => b.text)
+                                  .join('\n')
+                                  .trim()
+                            : ''
+                    const terminalMsg = isTerminalErr
+                        ? lastEntry.errorMessage?.trim() ||
+                          record.errorMessage?.trim() ||
+                          'Subagent blocked by hook'
+                        : lastAssistantText ||
+                          record.lastMessage?.trim() ||
+                          `${record.name} already terminated`
+                    const completedAt =
+                        lastEntry?.kind === 'assistant' && typeof lastEntry.completedAt === 'number'
+                            ? lastEntry.completedAt
+                            : record.completedAt ?? this.now()
+                    const terminalRes = textResult(
+                        formatAgentResult(
+                            record.name,
+                            agentId,
+                            terminalMsg,
+                            this.resolveContextMetrics(agentId, entries),
+                        ),
+                        isTerminalErr,
+                    )
+                    const wasCurrentPending = isStillCurrentPending()
+                    // Stop accepting new sendMessage inbox items BEFORE awaiting callback persistence,
+                    // while keeping resumePendingStart registered in pendingStarts until settled so a
+                    // concurrent second resumeSubAgent joins this finalizing resume instead of re-running B.
+                    resumePendingStart.acceptingInbox = false
+                    this.activeFinalizingResumes.set(agentId, {
+                        completion: resumePendingStart.completion,
+                        releaseConfig: releaseRunConfig,
+                    })
+                    try {
+                    if (wasCurrentPending) {
+                        if (onlyDuplicateReplaysRemained) {
+                            const resolvedStatus: SubAgentStatus = isTerminalErr
+                                ? 'error'
+                                : isTerminalAborted
+                                  ? 'aborted'
+                                  : 'completed'
+                            const globalCancelEpochBefore = this.globalCancellationEpoch
+                            const parentCancelEpochBefore =
+                                this.cancellationEpochByParent.get(record.parentSessionId) ?? 0
+                            const agentCancelEpochBefore =
+                                this.cancellationEpochByAgent.get(agentId) ?? 0
+                            let settledEvt: SubAgentAsyncSettledEvent | null = null
+                            let canPublishTerminal = true
+                            if (isAsyncRecord && isBackgroundResume && !isTerminalAborted) {
+                                settledEvt = this.buildAsyncSettledEvent(agentId, record.createdAt, {
+                                    status: isTerminalErr ? 'error' : 'completed',
+                                    ...(isTerminalErr
+                                        ? { overrideError: terminalMsg }
+                                        : { overrideResultText: terminalMsg }),
+                                    completedAt,
+                                    deliveryId: buildSubAgentTurnDeliveryId(
+                                        agentId,
+                                        lastEntry?.id ?? String(completedAt),
+                                    ),
+                                })
+                                canPublishTerminal = await this.recordAsyncSettledEvent(settledEvt)
+                            }
+                            const liveAfterPersist = this.agents.get(agentId)
+                            const cancelledDuringPersist =
+                                !liveAfterPersist ||
+                                liveAfterPersist.status === 'aborted' ||
+                                this.globalCancellationEpoch !== globalCancelEpochBefore ||
+                                (this.cancellationEpochByParent.get(record.parentSessionId) ?? 0) !==
+                                    parentCancelEpochBefore ||
+                                (this.cancellationEpochByAgent.get(agentId) ?? 0) !==
+                                    agentCancelEpochBefore
+                            if (cancelledDuringPersist) {
+                                if (settledEvt) {
+                                    this.cancelAsyncSettledEvent(settledEvt)
+                                }
+                            } else if (canPublishTerminal) {
+                                // Only patch agent record if no newer turn has taken ownership via turnEpoch
+                                // (even if that newer turn already completed or errored before our callback resolved!).
+                                const turnStillOwned = this.getTurnEpoch(agentId) === resumeTurnEpoch
+                                if (turnStillOwned) {
+                                    this.patch(agentId, {
+                                        status: resolvedStatus,
+                                        ...(isTerminalErr
+                                            ? { errorMessage: terminalMsg }
+                                            : { lastMessage: terminalMsg }),
+                                        completedAt,
+                                    })
+                                }
+                                if (settledEvt) {
+                                    this.dispatchAsyncSettledEvent(settledEvt)
+                                }
+                            }
+                        } else if (
+                            this.getTurnEpoch(agentId) === resumeTurnEpoch &&
+                            (initialRecordStatus === 'error' ||
+                                initialRecordStatus === 'aborted' ||
+                                initialRecordStatus === 'completed')
+                        ) {
+                            this.patch(agentId, {
+                                status: initialRecordStatus,
+                                ...(isTerminalErr ? { errorMessage: terminalMsg } : {}),
+                                completedAt,
+                            })
+                        }
+                    }
+                    } finally {
+                        if (
+                            this.activeFinalizingResumes.get(agentId)?.completion ===
+                            resumePendingStart.completion
+                        ) {
+                            this.activeFinalizingResumes.delete(agentId)
+                        }
+                    }
+                    this.settlePendingStart(agentId, terminalRes, resumePendingStart)
+                    this.drainQueue()
+                    return terminalRes
+                }
+                if (!userEntry && !options.initialPrompt) {
+                    this.removeSlotWaiter(agentId, slotWaitToken)
+                    this.removePendingInboxEntries(record.sessionId, resumePendingStart.inbox)
+                    if (isStillCurrentPending()) {
+                        this.patch(agentId, { status: 'completed', completedAt: this.now() })
+                    }
+                    this.drainQueue()
+                    const emptyRes = textResult('Sub-agent ' + record.name + ' has no user prompt to resume')
+                    this.settlePendingStart(agentId, emptyRes, resumePendingStart)
+                    return emptyRes
+                }
+
+                if (slotWaitPromise) {
+                    try {
+                        await slotWaitPromise
+                    } catch (waitError) {
+                        this.removeSlotWaiter(agentId, slotWaitToken)
+                        this.removePendingInboxEntries(record.sessionId, resumePendingStart.inbox)
+                        if (isStillCurrentPending()) {
+                            const current = this.agents.get(agentId)
+                            if (current && (current.status === 'running' || current.status === 'queued')) {
+                                this.patch(agentId, {
+                                    status: 'aborted',
+                                    completedAt: current.completedAt ?? this.now(),
+                                })
+                            }
+                        }
+                        this.drainQueue()
+                        const abortedRes = textResult(
+                            formatAgentResult(
+                                record.name,
+                                agentId,
+                                errorMessageOf(waitError),
+                                this.resolveContextMetrics(agentId),
+                            ),
+                            true,
+                        )
+                        this.settlePendingStart(agentId, abortedRes, resumePendingStart)
+                        return abortedRes
+                    }
+                }
+
+                if (
+                    resumePendingStart.cancelled ||
+                    startAbortController.signal.aborted ||
+                    !isStillCurrentPending()
+                ) {
+                    this.removeSlotWaiter(agentId, slotWaitToken)
+                    this.removePendingInboxEntries(record.sessionId, resumePendingStart.inbox)
+                    if (isStillCurrentPending()) {
+                        const current = this.agents.get(agentId)
+                        if (current && (current.status === 'running' || current.status === 'queued')) {
+                            this.patch(agentId, {
+                                status: 'aborted',
+                                completedAt: current.completedAt ?? this.now(),
+                            })
+                        }
+                    }
+                    this.drainQueue()
+                    const abortedRes = textResult(
+                        formatAgentResult(
+                            record.name,
+                            agentId,
+                            record.name + ' was stopped',
+                            this.resolveContextMetrics(agentId),
+                        ),
+                        true,
+                    )
+                    this.settlePendingStart(agentId, abortedRes, resumePendingStart)
+                    return abortedRes
+                }
+
+                // Enforce SubagentStart admission if the app crashed while this subagent was queued
+                // or still running SubagentStart before admission completed.
+                if (this.agents.get(agentId)?.startHookState === 'pending') {
+                    const startRes = await this.evaluateStartHook({
+                        agentId,
+                        name: record.name,
+                        modelId: record.modelId,
+                        parentSessionId: record.parentSessionId,
+                        config,
+                        signal: startAbortController.signal,
+                        isCancelled: () =>
+                            resumePendingStart.cancelled || !isStillCurrentPending(),
+                    })
+                    if (startRes.aborted) {
+                        this.removeSlotWaiter(agentId, slotWaitToken)
+                        this.removePendingInboxEntries(record.sessionId, resumePendingStart.inbox)
+                        if (isStillCurrentPending()) {
+                            const current = this.agents.get(agentId)
+                            if (current && (current.status === 'running' || current.status === 'queued')) {
+                                this.patch(agentId, {
+                                    status: 'aborted',
+                                    completedAt: current.completedAt ?? this.now(),
+                                })
+                            }
+                        }
+                        this.drainQueue()
+                        const abortedRes = textResult(
+                            formatAgentResult(
+                                record.name,
+                                agentId,
+                                record.name + ' was stopped',
+                                this.resolveContextMetrics(agentId),
+                            ),
+                            true,
+                        )
+                        this.settlePendingStart(agentId, abortedRes, resumePendingStart)
+                        return abortedRes
+                    }
+                    if (!startRes.continue) {
+                        const stopMsg = startRes.stopReason ?? 'Subagent blocked by hook'
+                        resumePendingStart.rejecting = true
+                        this.hookRejectedAgentIds.add(agentId)
+                        this.patch(agentId, {
+                            startHookState: 'rejected',
+                            errorMessage: stopMsg,
+                        })
+                        this.removePendingInboxEntries(record.sessionId, resumePendingStart.inbox)
+                        this.removePendingInboxEntries(record.sessionId, persistedQueuedTail)
+                        if (userEntry) {
+                            this.emitUserEntryRemoved(record.sessionId, userEntry.id, { force: true })
+                        }
+                        const blockedCompletedAt = this.now()
+                        const blockedEntryId = `hook-rejected-${agentId}`
+                        const blockedRunId = `hook-rejected-${blockedEntryId}`
+                        const blockedErrorEntry: AssistantEntry = {
+                            id: blockedEntryId,
+                            sessionId: record.sessionId,
+                            kind: 'assistant',
+                            createdAt: blockedCompletedAt,
+                            completedAt: blockedCompletedAt,
+                            status: 'error',
+                            stopReason: 'error',
+                            errorMessage: stopMsg,
+                            content: [],
+                        }
+                        this.emitEvent({ type: 'agent-start', sessionId: record.sessionId, runId: blockedRunId })
+                        this.emitEvent({
+                            type: 'assistant-end',
+                            sessionId: record.sessionId,
+                            runId: blockedRunId,
+                            entry: blockedErrorEntry,
+                        })
+                        this.emitEvent({
+                            type: 'agent-end',
+                            sessionId: record.sessionId,
+                            runId: blockedRunId,
+                            entries: [blockedErrorEntry],
+                        })
+                        const settledEvent =
+                            isBackgroundResume && isAsyncRecord
+                                ? this.buildAsyncSettledEvent(agentId, startedAt, {
+                                      status: 'error',
+                                      overrideError: stopMsg,
+                                      completedAt: blockedCompletedAt,
+                                      deliveryId: buildSubAgentTurnDeliveryId(agentId, blockedEntryId),
+                                  })
+                                : null
+                        const durablePersisted = await this.recordAsyncSettledEvent(settledEvent)
+                        if (
+                            resumePendingStart.cancelled ||
+                            startAbortController.signal.aborted ||
+                            !isStillCurrentPending()
+                        ) {
+                            this.cancelAsyncSettledEvent(settledEvent)
+                            this.drainQueue()
+                            const stoppedRes = textResult(
+                                formatAgentResult(
+                                    record.name,
+                                    agentId,
+                                    record.name + ' was stopped',
+                                    this.resolveContextMetrics(agentId),
+                                ),
+                                true,
+                            )
+                            this.settlePendingStart(agentId, stoppedRes, resumePendingStart)
+                            return stoppedRes
+                        }
+                        if (durablePersisted) {
+                            this.patch(agentId, {
+                                status: 'error',
+                                errorMessage: stopMsg,
+                                completedAt: blockedCompletedAt,
+                            })
+                        }
+                        const blockedRes = textResult(
+                            formatAgentResult(
+                                record.name,
+                                agentId,
+                                stopMsg,
+                                this.resolveContextMetrics(agentId),
+                            ),
+                            true,
+                        )
+                        this.settlePendingStart(agentId, blockedRes, resumePendingStart)
+                        this.drainQueue()
+                        if (durablePersisted) {
+                            this.dispatchAsyncSettledEvent(settledEvent)
+                        }
+                        return blockedRes
+                    }
+                    this.patch(agentId, { startHookState: 'accepted' })
+                }
+
+                // Activate ONLY the immediate active turn's user entry after acquiring a slot and
+                // passing final abort/hook checks; keep remaining persisted queued follow-ups in
+                // runtime.inbox with pendingStatus intact until dequeued one turn at a time.
+                if (userEntry) {
+                    if (userEntry.pendingStatus) {
+                        const activated: UserEntry = { ...userEntry, pendingStatus: undefined }
+                        this.emitUserEntry(activated)
+                        userEntry = activated
+                    }
+                    if (userEntryFromQueuedTail) {
+                        activeEntries = [...activeEntries, userEntry]
+                    } else {
+                        activeEntries = activeEntries.map((e) =>
+                            e.id === userEntry!.id ? userEntry! : e,
+                        )
+                    }
+                } else if (options.initialPrompt) {
+                    userEntry = this.makeUserEntry(record.sessionId, options.initialPrompt)
+                    this.emitUserEntry(userEntry)
+                    activeEntries.push(userEntry)
+                }
+
+                const controller = new AbortController()
+                const unlinkRun = isBackgroundResume
+                    ? () => {}
+                    : linkAbortSignals(options.signal, controller)
+                const committedPersistedQueuedTail = persistedQueuedTail.filter(
+                    (queuedEntry) =>
+                        !this.inFlightDurableUserEntryIds.has(queuedEntry.id) &&
+                        !this.rolledBackDurableUserEntryIds.has(queuedEntry.id),
+                )
+                const dedupScopeEntries: ConversationEntry[] = [
+                    ...activeEntries,
+                    ...committedPersistedQueuedTail,
+                ]
+                this.pruneDuplicateInboxAgainstEntries(
+                    record.sessionId,
+                    resumePendingStart.inbox,
+                    dedupScopeEntries,
+                )
+                const existingEntryIds = new Set(dedupScopeEntries.map((e) => e.id))
+                const queuedDuringStart = resumePendingStart.inbox
+                    .splice(0)
+                    .filter((item) => typeof item === 'string' || !existingEntryIds.has(item.id))
+                const claimedUserEntryIds = new Set<string>(existingEntryIds)
+                const claimedToolCallIds = new Set<string>()
+                for (const entry of dedupScopeEntries) {
+                    if (entry.kind === 'user' && entry.parentToolCallId) {
+                        const normalizedTc = normalizeToolCallId(entry.parentToolCallId)
+                        if (normalizedTc) claimedToolCallIds.add(normalizedTc)
+                    }
+                }
+                for (const item of queuedDuringStart) {
+                    if (typeof item !== 'string') {
+                        claimedUserEntryIds.add(item.id)
+                        if (item.parentToolCallId) {
+                            const normalizedTc = normalizeToolCallId(item.parentToolCallId)
+                            if (normalizedTc) claimedToolCallIds.add(normalizedTc)
+                        }
+                    }
+                }
+                resumePendingStart.claimedUserEntryIds = claimedUserEntryIds
+                resumePendingStart.claimedToolCallIds = claimedToolCallIds
+                const runtime: ChildRuntime = {
+                    controller,
+                    inbox: [...committedPersistedQueuedTail, ...queuedDuringStart],
+                    entries: activeEntries,
+                    running: true,
+                    acceptingInbox: true,
+                    runChain: Promise.resolve(),
+                    claimedUserEntryIds,
+                    claimedToolCallIds,
+                }
+                resumePendingStart.runtimeAttached = true
+                this.runtimes.set(agentId, runtime)
+                this.transitionToRunning(agentId, { includeQueuedAsPaused: true })
+
+                let settledError: string | undefined
+                let settledEvent: SubAgentAsyncSettledEvent | null = null
+                let durablePersisted = !(isBackgroundResume && isAsyncRecord)
+                const work = (async () => {
+                    let nextUser: UserEntry | undefined = userEntry
+                    try {
+                        while (nextUser && !controller.signal.aborted) {
+                            await this.runOneTurn(agentId, runtime, nextUser, false)
+                            if (controller.signal.aborted) break
+                            const queued = runtime.inbox.shift()
+                            nextUser = queued
+                                ? (typeof queued === 'string'
+                                      ? this.makeUserEntry(this.agents.get(agentId)?.sessionId ?? agentId, queued)
+                                      : (queued.pendingStatus ? { ...queued, pendingStatus: undefined } : queued))
+                                : undefined
+                            if (nextUser) {
+                                this.emitUserEntry(nextUser)
+                            }
+                        }
+                        // Close inbox BEFORE awaiting durable persistence so subsequent sendMessage calls start a fresh turn.
+                        runtime.acceptingInbox = false
+                        const completedAt = this.now()
+                        const isAborted = Boolean(controller.signal.aborted)
+                        const droppedNotice = isAborted ? formatDroppedInboxNotice(runtime.inbox.length) : ''
+                        if (isAborted) {
+                            this.removePendingInboxEntries(record.sessionId, runtime.inbox)
+                            runtime.inbox.length = 0
+                        }
+                        this.finalizeRuntimeEntries(runtime, isAborted ? 'aborted' : 'completed', completedAt)
+                        if (isAborted) {
+                            this.patch(agentId, {
+                                status: 'aborted',
+                                errorMessage: droppedNotice || undefined,
+                                completedAt,
+                            })
+                        } else {
+                            if (isBackgroundResume && isAsyncRecord) {
+                                settledEvent = this.buildAsyncSettledEvent(agentId, startedAt, {
+                                    status: 'completed',
+                                    previousLastMessage,
+                                    completedAt,
+                                })
+                                durablePersisted = await this.recordAsyncSettledEvent(settledEvent)
+                            }
+                            if (controller.signal.aborted) {
+                                this.cancelAsyncSettledEvent(settledEvent)
+                                settledEvent = null
+                                durablePersisted = false
+                                this.patch(agentId, {
+                                    status: 'aborted',
+                                    completedAt,
+                                })
+                            } else if (durablePersisted) {
+                                this.patch(agentId, { status: 'completed', errorMessage: undefined, completedAt })
+                            }
+                        }
+                    } catch (error) {
+                        runtime.acceptingInbox = false
+                        const completedAt = this.now()
+                        const isAbort = controller.signal.aborted || isAbortError(error)
+                        const droppedCount = runtime.inbox.length
+                        this.removePendingInboxEntries(record.sessionId, runtime.inbox)
+                        runtime.inbox.length = 0
+                        const droppedNotice = formatDroppedInboxNotice(droppedCount)
+                        this.finalizeRuntimeEntries(runtime, isAbort ? 'aborted' : 'error', completedAt)
+                        if (isAbort) {
+                            this.patch(agentId, {
+                                status: 'aborted',
+                                errorMessage: droppedNotice || undefined,
+                                completedAt,
+                            })
+                            return
+                        }
+                        const finalErrorMessage = droppedNotice
+                            ? errorMessageOf(error) + ' ' + droppedNotice
+                            : errorMessageOf(error)
+                        settledError = finalErrorMessage
+                        if (isBackgroundResume && isAsyncRecord) {
+                            settledEvent = this.buildAsyncSettledEvent(agentId, startedAt, {
+                                status: 'error',
+                                overrideError: finalErrorMessage,
+                                previousLastMessage,
+                                completedAt,
+                            })
+                            durablePersisted = await this.recordAsyncSettledEvent(settledEvent)
+                        }
+                        if (controller.signal.aborted) {
+                            this.cancelAsyncSettledEvent(settledEvent)
+                            settledEvent = null
+                            durablePersisted = false
+                            this.patch(agentId, {
+                                status: 'aborted',
+                                completedAt,
+                            })
+                            return
+                        }
+                        if (durablePersisted) {
+                            this.patch(agentId, {
+                                status: 'error',
+                                errorMessage: finalErrorMessage,
+                                completedAt,
+                            })
+                        }
+                        if (!isBackgroundResume) {
+                            throw droppedCount > 0 ? new Error(finalErrorMessage) : error
+                        }
+                    } finally {
+                        unlinkRun()
+                        runtime.acceptingInbox = false
+                        runtime.running = false
+                    }
+                })()
+
+                runtime.runChain = work
+                try {
+                    await work
+                } catch (error) {
+                    const errRes = textResult(
+                        formatAgentResult(
+                            record.name,
+                            agentId,
+                            settledError ?? errorMessageOf(error),
+                            this.resolveContextMetrics(agentId),
+                        ),
+                        true,
+                    )
+                    this.settlePendingStart(agentId, errRes, resumePendingStart)
+                    if (durablePersisted) {
+                        this.dispatchAsyncSettledEvent(settledEvent)
+                    }
+                    return errRes
+                }
+
+                const finalRes = this.formatTerminalAgentResult(record.name, agentId)
+                const resumeFinalStatus = this.agents.get(agentId)?.status
+                this.settlePendingStart(agentId, finalRes, resumePendingStart)
+                if (durablePersisted && resumeFinalStatus !== 'aborted') {
+                    this.dispatchAsyncSettledEvent(settledEvent)
+                }
+                return finalRes
+            } finally {
+                this.removeSlotWaiter(agentId, slotWaitToken)
+                unlinkStartAbort()
+                this.drainQueue()
+                releaseRunConfig()
+            }
+        }
+
+        if (isBackgroundResume) {
+            void executeResumeLifecycle().catch(() => {})
+            return textResult(
+                '[sub-agent ' + record.name + ' id=' + agentId + ' status=' + initialStatus + ' mode=async]\n' +
+                    'Resumed ' + record.name + ' in the background (' + initialStatus + ').',
+            )
+        }
+
+        return executeResumeLifecycle()
     }
 
     private formatTerminalAgentResult(
@@ -2350,11 +4747,19 @@ export class SubAgentHost {
         )
         const runtime = this.runtimes.get(agentId)
         if (runtime?.running) {
+            this.removePendingInboxEntries(this.agents.get(agentId)?.sessionId ?? agentId, runtime.inbox)
             runtime.inbox.length = 0
             runtime.controller.abort()
         }
         this.runtimes.delete(agentId)
         this.resolvedContextWindows.delete(agentId)
+        const pinnedList = this.activeAgentConfigs.get(agentId)
+        if (pinnedList) {
+            this.activeAgentConfigs.delete(agentId)
+            for (const entry of [...pinnedList]) {
+                entry.release()
+            }
+        }
     }
 
     private isTrackedSession(sessionId: string): boolean {
@@ -2372,13 +4777,22 @@ export class SubAgentHost {
         options?: {
             isNewSession?: boolean
             initialEntries?: readonly ConversationEntry[]
+            onBeforeTerminalStatus?: (outcome: {
+                status: 'completed' | 'error'
+                completedAt: number
+                errorMessage?: string
+            }) => Promise<boolean>
+            onAbortedAfterDurablePersist?: () => void
         },
     ): Promise<void> {
         const existing = this.runtimes.get(agentId)
         if (existing?.running) {
-            existing.inbox.push(firstUser)
-            await existing.runChain
-            return
+            if (existing.acceptingInbox !== false) {
+                existing.inbox.push(firstUser)
+                await existing.runChain
+                return
+            }
+            await existing.runChain.catch(() => {})
         }
 
         const pendingStart = this.pendingStarts.get(agentId)
@@ -2395,12 +4809,13 @@ export class SubAgentHost {
                 .map((entry) => entry.id),
         )
 
-        const existingEntries =
+        const existingEntries = (
             options?.initialEntries !== undefined
                 ? options.initialEntries.slice()
                 : (this.runtimes.get(agentId)?.entries.slice() ?? [])
+        ).filter((entry) => !deferredPreQueuedIds.has(entry.id))
         const record = this.agents.get(agentId)
-        const config = record ? this.getConfig(record.parentSessionId) : null
+        const config = record ? this.getConfig(record.parentSessionId, agentId) : null
 
         const shouldHydrateInitialEntries = Boolean(
             options?.initialEntries === undefined &&
@@ -2410,17 +4825,62 @@ export class SubAgentHost {
         )
         const controller = new AbortController()
         const unlink = linkAbortSignals(outerSignal, controller)
+        let resolveInitialHydration: (() => void) | undefined
+        const initialHydrationPromise = shouldHydrateInitialEntries
+            ? new Promise<void>((resolve) => {
+                  resolveInitialHydration = resolve
+              })
+            : undefined
         const runtime: ChildRuntime = {
             controller,
             inbox: preQueuedInbox,
             entries: existingEntries,
             running: true,
+            acceptingInbox: true,
             runChain: Promise.resolve(),
             hydratingInitialEntries: shouldHydrateInitialEntries,
+            initialHydrationPromise,
             deferredInboxIds: deferredPreQueuedIds,
+            claimedUserEntryIds: new Set<string>(
+                [
+                    ...(options?.initialEntries ?? []),
+                    firstUser,
+                    ...preQueuedInbox.filter((i): i is UserEntry => typeof i !== 'string'),
+                ]
+                    .filter((e): e is UserEntry => Boolean(e && e.kind === 'user'))
+                    .map((e) => e.id),
+            ),
+            claimedToolCallIds: new Set<string>(
+                [
+                    ...(options?.initialEntries ?? []),
+                    firstUser,
+                    ...preQueuedInbox.filter((i): i is UserEntry => typeof i !== 'string'),
+                ]
+                    .filter((e): e is UserEntry => Boolean(e && e.kind === 'user' && e.parentToolCallId))
+                    .map((e) => normalizeToolCallId(e.parentToolCallId))
+                    .filter((id): id is string => Boolean(id)),
+            ),
         }
         this.runtimes.set(agentId, runtime)
         this.transitionToRunning(agentId)
+
+        const finishInitialHydration = () => {
+            runtime.hydratingInitialEntries = false
+            if (!controller.signal.aborted && runtime.deferredInboxIds?.size) {
+                for (const item of runtime.inbox) {
+                    if (
+                        typeof item !== 'string' &&
+                        item.pendingStatus &&
+                        runtime.deferredInboxIds.has(item.id)
+                    ) {
+                        this.emitUserEntry(item)
+                        runtime.deferredInboxIds.delete(item.id)
+                    }
+                }
+            }
+            resolveInitialHydration?.()
+            resolveInitialHydration = undefined
+        }
 
         const work = (async () => {
             let nextUser: UserEntry | undefined = firstUser
@@ -2441,45 +4901,92 @@ export class SubAgentHost {
                             loaded.length > 0 &&
                             runtime.entries.length === 0
                         ) {
-                            const inboxIds = new Set(
-                                runtime.inbox
-                                    .filter((item): item is UserEntry => typeof item !== 'string')
-                                    .map((item) => item.id),
-                            )
-                            const filtered = loaded.filter((entry) => !inboxIds.has(entry.id))
-                            if (filtered.length > 0) {
-                                runtime.entries = filtered
+                            const { executedPrefix, recoveredPendingQueue } =
+                                this.partitionCommittedEntriesForFollowUp(
+                                    record.sessionId,
+                                    loaded,
+                                    runtime.inbox,
+                                    [nextUser?.id],
+                                    [nextUser?.parentToolCallId],
+                                )
+                            const allCommittedRecovered = [
+                                ...executedPrefix,
+                                ...recoveredPendingQueue,
+                            ]
+                            if (allCommittedRecovered.length > 0) {
+                                this.indexAcceptedSendToolCallsFromEntries(
+                                    agentId,
+                                    allCommittedRecovered,
+                                )
+                                for (const recovered of allCommittedRecovered) {
+                                    if (recovered.kind === 'user') {
+                                        runtime.claimedUserEntryIds?.add(recovered.id)
+                                        if (recovered.parentToolCallId) {
+                                            const ntc = normalizeToolCallId(
+                                                recovered.parentToolCallId,
+                                            )
+                                            if (ntc) runtime.claimedToolCallIds?.add(ntc)
+                                        }
+                                    }
+                                }
+                            }
+                            if (executedPrefix.length > 0) {
+                                runtime.entries = executedPrefix
+                            }
+                            if (recoveredPendingQueue.length > 0) {
+                                if (nextUser) {
+                                    const deferredCurrent: UserEntry = {
+                                        ...nextUser,
+                                        pendingStatus: 'queue',
+                                    }
+                                    this.emitUserEntry(deferredCurrent)
+                                    const firstRecovered = recoveredPendingQueue.shift()!
+                                    nextUser = { ...firstRecovered, pendingStatus: undefined }
+                                    this.emitUserEntry(nextUser)
+                                    runtime.inbox.unshift(
+                                        ...recoveredPendingQueue,
+                                        deferredCurrent,
+                                    )
+                                } else {
+                                    runtime.inbox.unshift(...recoveredPendingQueue)
+                                }
                             }
                         }
                     } catch {
                         // ignore
                     } finally {
-                        runtime.hydratingInitialEntries = false
+                        finishInitialHydration()
                     }
                 } else {
-                    runtime.hydratingInitialEntries = false
+                    finishInitialHydration()
                 }
                 while (nextUser && !controller.signal.aborted) {
                     await this.runOneTurn(agentId, runtime, nextUser, turnIsNewSession)
                     turnIsNewSession = false
                     if (controller.signal.aborted) break
                     const queued = runtime.inbox.shift()
+                    const hadPendingStatus = typeof queued !== 'string' && Boolean(queued?.pendingStatus)
                     nextUser = queued
                         ? (typeof queued === 'string'
                               ? this.makeUserEntry(this.agents.get(agentId)?.sessionId ?? agentId, queued)
-                              : queued)
+                              : (queued.pendingStatus ? { ...queued, pendingStatus: undefined } : queued))
                         : undefined
                     if (
                         nextUser &&
-                        (typeof queued === 'string' || runtime.deferredInboxIds?.delete(nextUser.id))
+                        (typeof queued === 'string' ||
+                            hadPendingStatus ||
+                            runtime.deferredInboxIds?.delete(nextUser.id))
                     ) {
                         this.emitUserEntry(nextUser)
                     }
                 }
+                // Close inbox BEFORE awaiting durable persistence so follow-ups queue cleanly into a new turn.
+                runtime.acceptingInbox = false
                 const completedAt = this.now()
                 const isAborted = Boolean(controller.signal.aborted)
                 const droppedNotice = isAborted ? formatDroppedInboxNotice(runtime.inbox.length) : ''
                 if (isAborted) {
+                    this.removePendingInboxEntries(record?.sessionId ?? agentId, runtime.inbox)
                     runtime.inbox.length = 0
                 }
                 this.finalizeRuntimeEntries(runtime, isAborted ? 'aborted' : 'completed', completedAt)
@@ -2490,12 +4997,25 @@ export class SubAgentHost {
                         completedAt,
                     })
                 } else {
-                    this.patch(agentId, { status: 'completed', errorMessage: undefined, completedAt })
+                    const persisted = options?.onBeforeTerminalStatus
+                        ? await options.onBeforeTerminalStatus({ status: 'completed', completedAt })
+                        : true
+                    if (controller.signal.aborted) {
+                        options?.onAbortedAfterDurablePersist?.()
+                        this.patch(agentId, {
+                            status: 'aborted',
+                            completedAt,
+                        })
+                    } else if (persisted) {
+                        this.patch(agentId, { status: 'completed', errorMessage: undefined, completedAt })
+                    }
                 }
             } catch (error) {
+                runtime.acceptingInbox = false
                 const completedAt = this.now()
                 const isAbort = controller.signal.aborted || isAbortError(error)
                 const droppedCount = runtime.inbox.length
+                this.removePendingInboxEntries(record?.sessionId ?? agentId, runtime.inbox)
                 runtime.inbox.length = 0
                 const droppedNotice = formatDroppedInboxNotice(droppedCount)
                 this.finalizeRuntimeEntries(runtime, isAbort ? 'aborted' : 'error', completedAt)
@@ -2510,14 +5030,32 @@ export class SubAgentHost {
                 const finalErrorMessage = droppedNotice
                     ? `${errorMessageOf(error)} ${droppedNotice}`
                     : errorMessageOf(error)
-                this.patch(agentId, {
-                    status: 'error',
-                    errorMessage: finalErrorMessage,
-                    completedAt,
-                })
+                const persisted = options?.onBeforeTerminalStatus
+                    ? await options.onBeforeTerminalStatus({
+                          status: 'error',
+                          completedAt,
+                          errorMessage: finalErrorMessage,
+                      })
+                    : true
+                if (controller.signal.aborted) {
+                    options?.onAbortedAfterDurablePersist?.()
+                    this.patch(agentId, {
+                        status: 'aborted',
+                        completedAt,
+                    })
+                    return
+                }
+                if (persisted) {
+                    this.patch(agentId, {
+                        status: 'error',
+                        errorMessage: finalErrorMessage,
+                        completedAt,
+                    })
+                }
                 throw droppedCount > 0 ? new Error(finalErrorMessage) : error
             } finally {
                 unlink()
+                runtime.acceptingInbox = false
                 runtime.running = false
             }
         })()
@@ -2532,8 +5070,17 @@ export class SubAgentHost {
         userEntry: UserEntry,
         isNewSession = false,
     ): Promise<void> {
+        // Reset per-turn assistant entry tracking at the VERY START of runOneTurn — BEFORE any
+        // model lookup, prompt build, or enhancement call that could throw — so an early turn
+        // error on an inbox follow-up can never reuse the previous turn's deliveryId.
+        runtime.lastTurnAssistantEntryId = undefined
+        runtime.claimedUserEntryIds?.add(userEntry.id)
+        if (userEntry.parentToolCallId) {
+            const normalizedTc = normalizeToolCallId(userEntry.parentToolCallId)
+            if (normalizedTc) runtime.claimedToolCallIds?.add(normalizedTc)
+        }
         const record = this.agents.get(agentId)
-        const config = record ? this.getConfig(record.parentSessionId) : null
+        const config = record ? this.getConfig(record.parentSessionId, agentId) : null
         if (!record || !config) {
             throw new Error('Sub-agent runtime is not configured')
         }
@@ -2739,6 +5286,7 @@ export class SubAgentHost {
 
         const request: SubAgentRunRequest = {
             agentId,
+            parentSessionId: record.parentSessionId,
             sessionId: record.sessionId,
             runId: this.generateId(),
             prepared: config.prepared,
@@ -2757,6 +5305,8 @@ export class SubAgentHost {
             // Sub-agents are strictly controlled by the parent agent's parameters,
             // and must not be overridden by the user UI's dynamic runtime settings.
         }
+
+        const preTurnEntryIds = new Set(runtime.entries.map((entry) => entry.id))
 
         // Publish the same immutable speed passed to execution before streaming starts.
         this.patch(agentId, { speed: request.speed })
@@ -2778,6 +5328,9 @@ export class SubAgentHost {
                     endedEntry === event.entry ? event : { ...event, entry: endedEntry }
                 this.emitEvent(outboundEvent)
                 runtime.entries = upsertEntry(runtime.entries, endedEntry)
+                if (endedEntry?.kind === 'assistant' && endedEntry.id) {
+                    runtime.lastTurnAssistantEntryId = endedEntry.id
+                }
                 if (
                     endedEntry?.kind === 'assistant' &&
                     (endedEntry.status === 'error' || endedEntry.stopReason === 'error')
@@ -2801,7 +5354,20 @@ export class SubAgentHost {
                 }
                 continue
             }
-            this.emitEvent(event)
+            if (event.type === 'agent-end' && event.entries && !runtime.controller.signal.aborted) {
+                const eventEntryIds = new Set(event.entries.map((entry: ConversationEntry) => entry.id))
+                const pendingInboxEntries = runtime.inbox.filter(
+                    (item): item is UserEntry =>
+                        typeof item !== 'string' && !eventEntryIds.has(item.id),
+                )
+                this.emitEvent(
+                    pendingInboxEntries.length > 0
+                        ? { ...event, entries: [...event.entries, ...pendingInboxEntries] }
+                        : event,
+                )
+            } else {
+                this.emitEvent(event)
+            }
             if (event.type === 'error') {
                 streamErrorMessage =
                     typeof event.message === 'string' && event.message.trim().length > 0
@@ -2838,10 +5404,24 @@ export class SubAgentHost {
                     }
                     return { ...entry }
                 })
+                if (!runtime.lastTurnAssistantEntryId && runtime.entries.length > 0) {
+                    let lastIdx = runtime.entries.length - 1
+                    while (lastIdx >= 0 && runtime.entries[lastIdx]?.kind === 'compaction') {
+                        lastIdx -= 1
+                    }
+                    const lastEntry = lastIdx >= 0 ? runtime.entries[lastIdx] : undefined
+                    if (
+                        lastEntry?.kind === 'assistant' &&
+                        lastEntry.id &&
+                        !preTurnEntryIds.has(lastEntry.id)
+                    ) {
+                        runtime.lastTurnAssistantEntryId = lastEntry.id
+                    }
+                }
             }
         }
 
-        const last = lastAssistantText(runtime.entries)
+        const last = currentTurnAssistantText(runtime.entries)
         this.patch(agentId, {
             lastMessage: last.length > 0 ? last : undefined,
         })
@@ -2861,7 +5441,7 @@ export class SubAgentHost {
         options?: { inProgress?: boolean },
     ): SubAgentContextMetrics {
         const record = this.agents.get(agentId)
-        const config = record ? this.getConfig(record.parentSessionId) : this.config
+        const config = record ? this.getConfig(record.parentSessionId, agentId) : this.config
         const cachedWindow = this.resolvedContextWindows.get(agentId)
         const knownWindow =
             cachedWindow ??
@@ -2951,7 +5531,10 @@ export class SubAgentHost {
 
     private transitionToRunning(
         agentId: string,
-        options?: { includeQueuedAsPaused?: boolean },
+        options?: {
+            includeQueuedAsPaused?: boolean
+            extraPatch?: Partial<Pick<SubAgentRecord, 'executionMode' | 'triggerOrigin'>>
+        },
     ): void {
         const record = this.agents.get(agentId)
         if (!record) return
@@ -2974,6 +5557,7 @@ export class SubAgentHost {
         const nextPausedMs = currentPaused + pauseDelta
 
         this.patch(agentId, {
+            ...(options?.extraPatch ?? {}),
             status: 'running',
             completedAt: undefined,
             ...(nextPausedMs > 0 ? { pausedMs: nextPausedMs } : {}),
@@ -2982,7 +5566,20 @@ export class SubAgentHost {
 
     private patch(
         agentId: string,
-        patch: Partial<Pick<SubAgentRecord, 'status' | 'lastMessage' | 'errorMessage' | 'completedAt' | 'pausedMs' | 'speed'>>,
+        patch: Partial<
+            Pick<
+                SubAgentRecord,
+                | 'status'
+                | 'lastMessage'
+                | 'errorMessage'
+                | 'completedAt'
+                | 'pausedMs'
+                | 'speed'
+                | 'executionMode'
+                | 'triggerOrigin'
+                | 'startHookState'
+            >
+        >,
     ): void {
         const current = this.agents.get(agentId)
         if (!current) return
@@ -2994,8 +5591,393 @@ export class SubAgentHost {
         if (patch.completedAt === undefined && 'completedAt' in patch) {
             delete next.completedAt
         }
+        if (patch.lastMessage === undefined && 'lastMessage' in patch) {
+            delete next.lastMessage
+        }
         this.agents.set(agentId, next)
         this.emitState()
+    }
+
+    private async settleRejectedStartHookRecord(
+        agentId: string,
+        initialRecord: SubAgentRecord,
+        options?: {
+            config?: SubAgentHostConfig
+            entries?: readonly ConversationEntry[]
+            background?: boolean
+            signal?: AbortSignal
+        },
+    ): Promise<'settled' | 'cancelled' | 'noop'> {
+        const record = this.agents.get(agentId) ?? initialRecord
+        if (record.status !== 'running' && record.status !== 'queued') {
+            return 'noop'
+        }
+        const globalCancelEpochBefore = this.globalCancellationEpoch
+        const parentCancelEpochBefore =
+            this.cancellationEpochByParent.get(record.parentSessionId) ?? 0
+        const agentCancelEpochBefore = this.cancellationEpochByAgent.get(agentId) ?? 0
+        const isRejectedSettleCancelled = () => {
+            const live = this.agents.get(agentId)
+            return (
+                !live ||
+                live.status === 'aborted' ||
+                this.globalCancellationEpoch !== globalCancelEpochBefore ||
+                (this.cancellationEpochByParent.get(record.parentSessionId) ?? 0) !==
+                    parentCancelEpochBefore ||
+                (this.cancellationEpochByAgent.get(agentId) ?? 0) !== agentCancelEpochBefore ||
+                Boolean(!options?.background && options?.signal?.aborted)
+            )
+        }
+        while (true) {
+            const existingInFlight = this.pendingRejectedSettlements.get(agentId)
+            if (!existingInFlight) break
+            await existingInFlight
+            if (isRejectedSettleCancelled()) return 'cancelled'
+            const afterWait = this.agents.get(agentId)
+            if (!afterWait || (afterWait.status !== 'running' && afterWait.status !== 'queued')) {
+                return 'settled'
+            }
+        }
+        let outcome: 'settled' | 'cancelled' = 'settled'
+        const work = (async () => {
+            const liveRecord = this.agents.get(agentId) ?? record
+            if (liveRecord.status !== 'running' && liveRecord.status !== 'queued') {
+                return
+            }
+            const blockedMsg = liveRecord.errorMessage?.trim() || 'Subagent blocked by hook'
+            const settleConfig =
+                options?.config ?? this.getConfig(liveRecord.parentSessionId, agentId)
+            let existingEntries: ConversationEntry[] = options?.entries ? [...options.entries] : []
+            if (existingEntries.length === 0 && settleConfig?.getEntries) {
+                try {
+                    const loaded = await settleConfig.getEntries(liveRecord.sessionId)
+                    if (Array.isArray(loaded)) {
+                        existingEntries = [...loaded]
+                    }
+                } catch {
+                    // Best-effort cleanup of lingering user entries before writing terminal error
+                }
+            }
+            if (isRejectedSettleCancelled()) {
+                outcome = 'cancelled'
+                return
+            }
+            for (const entry of existingEntries) {
+                if (entry.kind === 'user') {
+                    this.emitUserEntryRemoved(liveRecord.sessionId, entry.id, { force: true })
+                }
+            }
+            const blockedCompletedAt = liveRecord.completedAt ?? this.now()
+            const blockedEntryId = `hook-rejected-${agentId}`
+            const existingErrEntry = existingEntries.find(
+                (e) =>
+                    e.kind === 'assistant' &&
+                    (e.status === 'error' || e.stopReason === 'error'),
+            )
+            const effectiveEntryId = existingErrEntry?.id ?? blockedEntryId
+            if (!existingErrEntry) {
+                const blockedRunId = `hook-rejected-${blockedEntryId}`
+                const blockedErrorEntry: AssistantEntry = {
+                    id: blockedEntryId,
+                    sessionId: liveRecord.sessionId,
+                    kind: 'assistant',
+                    createdAt: blockedCompletedAt,
+                    completedAt: blockedCompletedAt,
+                    status: 'error',
+                    stopReason: 'error',
+                    errorMessage: blockedMsg,
+                    content: [],
+                }
+                this.emitEvent({
+                    type: 'agent-start',
+                    sessionId: liveRecord.sessionId,
+                    runId: blockedRunId,
+                })
+                this.emitEvent({
+                    type: 'assistant-end',
+                    sessionId: liveRecord.sessionId,
+                    runId: blockedRunId,
+                    entry: blockedErrorEntry,
+                })
+                this.emitEvent({
+                    type: 'agent-end',
+                    sessionId: liveRecord.sessionId,
+                    runId: blockedRunId,
+                    entries: [blockedErrorEntry],
+                })
+            }
+            const isAsyncRejected =
+                liveRecord.executionMode === 'async' || settleConfig?.executionMode === 'async'
+            const settledEvent = isAsyncRejected
+                ? this.buildAsyncSettledEvent(agentId, liveRecord.createdAt, {
+                      status: 'error',
+                      overrideError: blockedMsg,
+                      completedAt: blockedCompletedAt,
+                      deliveryId: buildSubAgentTurnDeliveryId(agentId, effectiveEntryId),
+                  })
+                : null
+            const durablePersisted = await this.recordAsyncSettledEvent(settledEvent)
+            if (isRejectedSettleCancelled()) {
+                this.cancelAsyncSettledEvent(settledEvent)
+                outcome = 'cancelled'
+                return
+            }
+            if (durablePersisted) {
+                this.patch(agentId, {
+                    status: 'error',
+                    errorMessage: blockedMsg,
+                    completedAt: blockedCompletedAt,
+                })
+                this.dispatchAsyncSettledEvent(settledEvent)
+            }
+            this.drainQueue()
+        })()
+        this.pendingRejectedSettlements.set(agentId, work)
+        try {
+            await work
+        } finally {
+            if (this.pendingRejectedSettlements.get(agentId) === work) {
+                this.pendingRejectedSettlements.delete(agentId)
+            }
+        }
+        return outcome
+    }
+
+    private isStartHookRejected(agentId: string, record?: SubAgentRecord): boolean {
+        const target = record ?? this.agents.get(agentId)
+        return this.hookRejectedAgentIds.has(agentId) || target?.startHookState === 'rejected'
+    }
+
+    private async evaluateStartHook(params: {
+        agentId: string
+        name: string
+        modelId: string
+        parentSessionId: string
+        config: SubAgentHostConfig
+        signal: AbortSignal
+        isCancelled: () => boolean
+    }): Promise<{ aborted: true } | { aborted: false; continue: boolean; stopReason?: string }> {
+        const hookPromise = HookProvider.execute(
+            'SubagentStart',
+            {
+                event: 'SubagentStart',
+                sessionId: params.parentSessionId,
+                payload: {
+                    hook_event_name: 'SubagentStart',
+                    session_id: params.parentSessionId,
+                    cwd: params.config.prepared.projectCwd ?? '',
+                    model: params.modelId,
+                    permission_mode: 'default',
+                    agent_id: params.agentId,
+                    agent_type: params.name,
+                    subagent_id: params.agentId,
+                    name: params.name,
+                },
+                signal: params.signal,
+            },
+            {
+                hooks: params.config.prepared?.generationSnapshot?.hooks,
+                extensionRegistry: params.config.extensionRegistry,
+                abortOnSignal: true,
+            },
+        )
+        hookPromise.catch(() => {})
+        const race = await new Promise<
+            | { aborted: true }
+            | { aborted: false; outcome: Awaited<typeof hookPromise> }
+        >((resolve, reject) => {
+            if (params.isCancelled() || params.signal.aborted) {
+                resolve({ aborted: true })
+                return
+            }
+            const onAbort = () => resolve({ aborted: true })
+            params.signal.addEventListener('abort', onAbort, { once: true })
+            hookPromise.then(
+                (outcome) => {
+                    params.signal.removeEventListener('abort', onAbort)
+                    resolve({ aborted: false, outcome })
+                },
+                (err) => {
+                    params.signal.removeEventListener('abort', onAbort)
+                    reject(err)
+                },
+            )
+        })
+        if (race.aborted || params.isCancelled() || params.signal.aborted) {
+            return { aborted: true }
+        }
+        return {
+            aborted: false,
+            continue: race.outcome.continue,
+            stopReason: race.outcome.stopReason,
+        }
+    }
+
+    private bumpParentCancellationEpoch(parentSessionId: string): void {
+        if (!parentSessionId) return
+        this.cancellationEpochByParent.set(
+            parentSessionId,
+            (this.cancellationEpochByParent.get(parentSessionId) ?? 0) + 1,
+        )
+    }
+
+    private getTurnEpoch(agentId: string): number {
+        return this.turnEpochByAgent.get(agentId) ?? 0
+    }
+
+    private bumpTurnEpoch(agentId: string): number {
+        const next = this.getTurnEpoch(agentId) + 1
+        this.turnEpochByAgent.set(agentId, next)
+        return next
+    }
+
+    private bumpAgentCancellationEpoch(agentId: string): void {
+        if (!agentId) return
+        this.cancellationEpochByAgent.set(
+            agentId,
+            (this.cancellationEpochByAgent.get(agentId) ?? 0) + 1,
+        )
+    }
+
+    private indexAcceptedSendToolCallsFromEntries(
+        agentId: string,
+        entries: readonly ConversationEntry[],
+    ): void {
+        for (const entry of entries) {
+            if (entry.kind === 'user' && entry.parentToolCallId) {
+                this.markAcceptedSendToolCall(agentId, normalizeToolCallId(entry.parentToolCallId))
+            }
+        }
+    }
+
+    private pruneDuplicateInboxAgainstEntries(
+        childSessionId: string,
+        inbox: (UserEntry | string)[],
+        entries: ConversationEntry[],
+    ): void {
+        if (inbox.length === 0 || entries.length === 0) return
+        for (let i = inbox.length - 1; i >= 0; i -= 1) {
+            const item = inbox[i]
+            if (!item || typeof item === 'string' || !item.parentToolCallId) continue
+            const normalized = normalizeToolCallId(item.parentToolCallId)
+            if (!normalized) continue
+            const hasDistinctPriorMatch = entries.some(
+                (e) =>
+                    e.kind === 'user' &&
+                    e.id !== item.id &&
+                    e.parentToolCallId &&
+                    normalizeToolCallId(e.parentToolCallId) === normalized,
+            )
+            if (hasDistinctPriorMatch) {
+                inbox.splice(i, 1)
+                const dupIdx = entries.findIndex((e) => e.id === item.id)
+                if (dupIdx !== -1) {
+                    entries.splice(dupIdx, 1)
+                }
+                this.emitUserEntryRemoved(childSessionId, item.id)
+            }
+        }
+    }
+
+    private markAcceptedSendToolCall(agentId: string, normalizedToolCallId?: string): void {
+        if (!normalizedToolCallId) return
+        let set = this.acceptedSendToolCallIds.get(agentId)
+        if (!set) {
+            set = new Set<string>()
+            this.acceptedSendToolCallIds.set(agentId, set)
+        }
+        set.add(normalizedToolCallId)
+    }
+
+    private unmarkAcceptedSendToolCall(agentId: string, normalizedToolCallId?: string): void {
+        if (!normalizedToolCallId) return
+        // Never revoke a toolCallId still claimed by an active/resumed original entry (e.g. when
+        // a duplicate replay copy fails flush while the original committed entry is already executing).
+        const runtime = this.runtimes.get(agentId)
+        const pending = this.pendingStarts.get(agentId)
+        if (
+            runtime?.claimedToolCallIds?.has(normalizedToolCallId) ||
+            pending?.claimedToolCallIds?.has(normalizedToolCallId)
+        ) {
+            return
+        }
+        const set = this.acceptedSendToolCallIds.get(agentId)
+        if (!set) return
+        set.delete(normalizedToolCallId)
+        if (set.size === 0) {
+            this.acceptedSendToolCallIds.delete(agentId)
+        }
+    }
+
+    private findUserEntryByToolCallId(
+        entries: readonly ConversationEntry[] | undefined,
+        normalizedToolCallId: string,
+    ): { entry: UserEntry; index: number } | null {
+        if (!entries || !normalizedToolCallId) return null
+        for (let i = entries.length - 1; i >= 0; i -= 1) {
+            const entry = entries[i]
+            if (
+                entry?.kind === 'user' &&
+                entry.parentToolCallId &&
+                normalizeToolCallId(entry.parentToolCallId) === normalizedToolCallId
+            ) {
+                return { entry, index: i }
+            }
+        }
+        return null
+    }
+
+    private hasAcceptedSendToolCall(
+        agentId: string,
+        normalizedToolCallId: string,
+        entries?: readonly ConversationEntry[],
+    ): boolean {
+        if (this.acceptedSendToolCallIds.get(agentId)?.has(normalizedToolCallId)) {
+            return true
+        }
+        const runtime = this.runtimes.get(agentId)
+        if (runtime?.claimedToolCallIds?.has(normalizedToolCallId)) {
+            return true
+        }
+        if (
+            runtime?.inbox.some(
+                (item) =>
+                    typeof item !== 'string' &&
+                    item.parentToolCallId &&
+                    normalizeToolCallId(item.parentToolCallId) === normalizedToolCallId,
+            )
+        ) {
+            return true
+        }
+        const pending = this.pendingStarts.get(agentId)
+        if (pending?.claimedToolCallIds?.has(normalizedToolCallId)) {
+            return true
+        }
+        if (
+            pending?.inbox.some(
+                (item) =>
+                    typeof item !== 'string' &&
+                    item.parentToolCallId &&
+                    normalizeToolCallId(item.parentToolCallId) === normalizedToolCallId,
+            )
+        ) {
+            return true
+        }
+        return this.findUserEntryByToolCallId(entries ?? runtime?.entries, normalizedToolCallId) !== null
+    }
+
+    private turnAssistantTextAfter(
+        entries: readonly ConversationEntry[],
+        userIndex: number,
+    ): string {
+        let endIdx = entries.length
+        for (let i = userIndex + 1; i < entries.length; i += 1) {
+            if (entries[i]?.kind === 'user') {
+                endIdx = i
+                break
+            }
+        }
+        return currentTurnAssistantText(entries.slice(userIndex, endIdx))
     }
 
     private emitState(): void {
@@ -3012,10 +5994,433 @@ export class SubAgentHost {
         }
     }
 
+    private waitForInitialHydrationOrAbort(
+        runtime: ChildRuntime,
+        callerSignal?: AbortSignal,
+    ): Promise<'ready' | 'aborted'> {
+        if (!runtime.hydratingInitialEntries || !runtime.initialHydrationPromise) {
+            return Promise.resolve(
+                runtime.controller.signal.aborted || callerSignal?.aborted ? 'aborted' : 'ready',
+            )
+        }
+        if (runtime.controller.signal.aborted || callerSignal?.aborted) {
+            return Promise.resolve('aborted')
+        }
+        return new Promise<'ready' | 'aborted'>((resolve) => {
+            let settled = false
+            const done = (outcome: 'ready' | 'aborted') => {
+                if (settled) return
+                settled = true
+                runtime.controller.signal.removeEventListener('abort', onAbort)
+                callerSignal?.removeEventListener('abort', onAbort)
+                resolve(outcome)
+            }
+            const onAbort = () => done('aborted')
+            runtime.controller.signal.addEventListener('abort', onAbort, { once: true })
+            callerSignal?.addEventListener('abort', onAbort, { once: true })
+            void runtime.initialHydrationPromise!.then(() => {
+                done(
+                    runtime.controller.signal.aborted || callerSignal?.aborted
+                        ? 'aborted'
+                        : 'ready',
+                )
+            })
+        })
+    }
+
+    private async enqueueLiveAsyncUserEntry(
+        record: SubAgentRecord,
+        runtime: ChildRuntime,
+        userEntry: UserEntry,
+        normalizedToolCallId: string | undefined,
+        callerSignal: AbortSignal | undefined,
+    ): Promise<'queued' | 'aborted' | 'closed' | 'persist-failed'> {
+        if (runtime.hydratingInitialEntries && runtime.initialHydrationPromise) {
+            const waitOutcome = await this.waitForInitialHydrationOrAbort(runtime, callerSignal)
+            if (waitOutcome === 'aborted' || runtime.controller.signal.aborted || callerSignal?.aborted) {
+                return 'aborted'
+            }
+            if (!runtime.running || runtime.acceptingInbox === false) {
+                return 'closed'
+            }
+            if (
+                normalizedToolCallId &&
+                (this.hasAcceptedSendToolCall(record.id, normalizedToolCallId, runtime.entries) ||
+                    runtime.claimedToolCallIds?.has(normalizedToolCallId) ||
+                    runtime.inbox.some(
+                        (item) =>
+                            typeof item !== 'string' &&
+                            item.parentToolCallId &&
+                            normalizeToolCallId(item.parentToolCallId) === normalizedToolCallId,
+                    ))
+            ) {
+                return 'queued'
+            }
+        }
+        this.markAcceptedSendToolCall(record.id, normalizedToolCallId)
+        const persisted = await this.emitUserEntryDurable(userEntry)
+        if (!persisted) {
+            this.unmarkAcceptedSendToolCall(record.id, normalizedToolCallId)
+            this.emitUserEntryRemoved(record.sessionId, userEntry.id, { force: true })
+            return 'persist-failed'
+        }
+        if (runtime.controller.signal.aborted || callerSignal?.aborted) {
+            this.unmarkAcceptedSendToolCall(record.id, normalizedToolCallId)
+            this.emitUserEntryRemoved(record.sessionId, userEntry.id, { force: true })
+            return 'aborted'
+        }
+        if (!runtime.running || runtime.acceptingInbox === false) {
+            this.unmarkAcceptedSendToolCall(record.id, normalizedToolCallId)
+            this.emitUserEntryRemoved(record.sessionId, userEntry.id, { force: true })
+            return 'closed'
+        }
+        runtime.inbox.push(userEntry)
+        return 'queued'
+    }
+
+    private async enqueuePendingStartAsyncUserEntry(
+        record: SubAgentRecord,
+        pendingStart: NonNullable<ReturnType<SubAgentHost['pendingStarts']['get']>>,
+        userEntry: UserEntry,
+        normalizedToolCallId: string | undefined,
+        callerSignal: AbortSignal | undefined,
+    ): Promise<'queued' | 'aborted' | 'rejected' | 'closed' | 'persist-failed'> {
+        this.markAcceptedSendToolCall(record.id, normalizedToolCallId)
+        const persisted = await this.emitUserEntryDurable(userEntry)
+        if (!persisted) {
+            this.unmarkAcceptedSendToolCall(record.id, normalizedToolCallId)
+            this.emitUserEntryRemoved(record.sessionId, userEntry.id, { force: true })
+            return 'persist-failed'
+        }
+        if (pendingStart.rejecting || this.isStartHookRejected(record.id, this.agents.get(record.id) ?? record)) {
+            this.unmarkAcceptedSendToolCall(record.id, normalizedToolCallId)
+            this.emitUserEntryRemoved(record.sessionId, userEntry.id, { force: true })
+            return 'rejected'
+        }
+        if (pendingStart.cancelled || callerSignal?.aborted) {
+            this.unmarkAcceptedSendToolCall(record.id, normalizedToolCallId)
+            this.emitUserEntryRemoved(record.sessionId, userEntry.id, { force: true })
+            return 'aborted'
+        }
+        if (pendingStart.runtimeAttached) {
+            const attached = this.runtimes.get(record.id)
+            const sameEntryClaimed = Boolean(
+                pendingStart.claimedUserEntryIds?.has(userEntry.id) ||
+                    attached?.claimedUserEntryIds?.has(userEntry.id) ||
+                    attached?.entries.some((e) => e.id === userEntry.id) ||
+                    attached?.inbox.some(
+                        (item) => typeof item !== 'string' && item.id === userEntry.id,
+                    ),
+            )
+            if (sameEntryClaimed) {
+                // Cold resume already picked up this EXACT committed entry ID after flush succeeded:
+                // keep it untouched in formal history and acknowledge without duplicating.
+                return 'queued'
+            }
+            const duplicateToolCallClaimed = Boolean(
+                normalizedToolCallId &&
+                    (pendingStart.claimedToolCallIds?.has(normalizedToolCallId) ||
+                        attached?.claimedToolCallIds?.has(normalizedToolCallId) ||
+                        attached?.entries.some(
+                            (e) =>
+                                e.kind === 'user' &&
+                                e.id !== userEntry.id &&
+                                e.parentToolCallId &&
+                                normalizeToolCallId(e.parentToolCallId) === normalizedToolCallId,
+                        ) ||
+                        attached?.inbox.some(
+                            (item) =>
+                                typeof item !== 'string' &&
+                                item.id !== userEntry.id &&
+                                item.parentToolCallId &&
+                                normalizeToolCallId(item.parentToolCallId) === normalizedToolCallId,
+                        )),
+            )
+            if (duplicateToolCallClaimed) {
+                // Replay with same toolCallId but a distinct newly emitted entry ID:
+                // drop only the duplicate replay copy and acknowledge without re-executing.
+                this.emitUserEntryRemoved(record.sessionId, userEntry.id, { force: true })
+                return 'queued'
+            }
+            if (attached?.controller.signal.aborted) {
+                this.unmarkAcceptedSendToolCall(record.id, normalizedToolCallId)
+                this.emitUserEntryRemoved(record.sessionId, userEntry.id, { force: true })
+                return 'aborted'
+            }
+            if (attached?.running && attached.acceptingInbox !== false) {
+                attached.claimedUserEntryIds?.add(userEntry.id)
+                if (normalizedToolCallId) {
+                    attached.claimedToolCallIds?.add(normalizedToolCallId)
+                }
+                attached.inbox.push(userEntry)
+                return 'queued'
+            }
+            this.unmarkAcceptedSendToolCall(record.id, normalizedToolCallId)
+            this.emitUserEntryRemoved(record.sessionId, userEntry.id, { force: true })
+            return 'closed'
+        }
+        if (
+            pendingStart.settled ||
+            pendingStart.acceptingInbox === false ||
+            this.pendingStarts.get(record.id) !== pendingStart
+        ) {
+            this.unmarkAcceptedSendToolCall(record.id, normalizedToolCallId)
+            this.emitUserEntryRemoved(record.sessionId, userEntry.id, { force: true })
+            return 'closed'
+        }
+        pendingStart.inbox.push(userEntry)
+        return 'queued'
+    }
+
     private emitUserEntry(entry: UserEntry): void {
         if (!this.isTrackedSession(entry.sessionId)) return
         for (const listener of this.listeners) {
-            listener.onUserEntry?.(entry)
+            const res = listener.onUserEntry?.(entry)
+            if (res && typeof (res as Promise<unknown>).catch === 'function') {
+                void (res as Promise<unknown>).catch(() => {})
+            }
+        }
+    }
+
+    private filterCommittedResumeEntries(
+        entries: readonly ConversationEntry[],
+    ): ConversationEntry[] {
+        return entries.filter(
+            (e) =>
+                e.kind !== 'user' ||
+                (!this.inFlightDurableUserEntryIds.has(e.id) &&
+                    !this.rolledBackDurableUserEntryIds.has(e.id)),
+        )
+    }
+
+    private partitionCommittedEntriesForFollowUp(
+        childSessionId: string,
+        loaded: readonly ConversationEntry[],
+        existingInbox: (UserEntry | string)[],
+        excludeUserEntryIds: readonly (string | undefined)[],
+        excludeToolCallIds?: readonly (string | undefined)[],
+    ): { executedPrefix: ConversationEntry[]; recoveredPendingQueue: UserEntry[] } {
+        const committed = this.filterCommittedResumeEntries(loaded)
+        const excludedIdSet = new Set(
+            excludeUserEntryIds.filter(
+                (id): id is string => typeof id === 'string' && id.length > 0,
+            ),
+        )
+        const executedPrefix: ConversationEntry[] = []
+        const rawPending: UserEntry[] = []
+        for (const entry of committed) {
+            if (excludedIdSet.has(entry.id)) {
+                continue
+            }
+            if (entry.kind === 'user' && entry.pendingStatus) {
+                rawPending.push(entry)
+            } else {
+                executedPrefix.push(entry)
+            }
+        }
+        const seenToolCallIds = new Set<string>()
+        for (const tc of excludeToolCallIds ?? []) {
+            const ntc = normalizeToolCallId(tc)
+            if (ntc) seenToolCallIds.add(ntc)
+        }
+        for (const entry of executedPrefix) {
+            if (entry.kind === 'user' && entry.parentToolCallId) {
+                const ntc = normalizeToolCallId(entry.parentToolCallId)
+                if (ntc) seenToolCallIds.add(ntc)
+            }
+        }
+        const inboxEntryIds = new Set<string>()
+        for (const item of existingInbox) {
+            if (typeof item !== 'string') {
+                inboxEntryIds.add(item.id)
+            }
+        }
+        const recoveredPendingQueue: UserEntry[] = []
+        for (const pendingEntry of rawPending) {
+            if (excludedIdSet.has(pendingEntry.id) || inboxEntryIds.has(pendingEntry.id)) {
+                continue
+            }
+            const ntc = pendingEntry.parentToolCallId
+                ? normalizeToolCallId(pendingEntry.parentToolCallId)
+                : undefined
+            if (ntc) {
+                if (seenToolCallIds.has(ntc)) {
+                    this.emitUserEntryRemoved(childSessionId, pendingEntry.id)
+                    continue
+                }
+                seenToolCallIds.add(ntc)
+            }
+            recoveredPendingQueue.push(pendingEntry)
+        }
+        // Prune any duplicate replay already sitting in existingInbox whose normalized parentToolCallId
+        // matches an entry in executedPrefix or recoveredPendingQueue (preferring the original disk copy).
+        this.pruneDuplicateInboxAgainstEntries(childSessionId, existingInbox, [
+            ...executedPrefix,
+            ...recoveredPendingQueue,
+        ])
+        return { executedPrefix, recoveredPendingQueue }
+    }
+
+    private markRolledBackDurableUserEntry(entryId: string): void {
+        this.rolledBackDurableUserEntryIds.add(entryId)
+    }
+
+    private async emitUserEntryDurable(entry: UserEntry): Promise<boolean> {
+        if (!this.isTrackedSession(entry.sessionId)) return true
+        this.inFlightDurableUserEntryIds.add(entry.id)
+        try {
+            const pending: Promise<void>[] = []
+            for (const listener of this.listeners) {
+                try {
+                    const res = listener.onUserEntry?.(entry)
+                    if (res && typeof (res as Promise<void>).then === 'function') {
+                        pending.push(res as Promise<void>)
+                    }
+                } catch {
+                    this.markRolledBackDurableUserEntry(entry.id)
+                    return false
+                }
+            }
+            if (pending.length === 0) return true
+            try {
+                await Promise.all(pending)
+                return true
+            } catch {
+                this.markRolledBackDurableUserEntry(entry.id)
+                return false
+            }
+        } finally {
+            this.inFlightDurableUserEntryIds.delete(entry.id)
+        }
+    }
+
+    private emitUserEntryRemoved(
+        sessionId: string,
+        entryId: string,
+        options?: { force?: boolean },
+    ): void {
+        this.markRolledBackDurableUserEntry(entryId)
+        if (!this.isTrackedSession(sessionId)) return
+        for (const listener of this.listeners) {
+            listener.onUserEntryRemoved?.(sessionId, entryId, options)
+        }
+    }
+
+    private resolveTurnDeliveryId(agentId: string, explicitDeliveryId?: string): string {
+        if (explicitDeliveryId) return explicitDeliveryId
+        const turnAssistantEntryId = this.runtimes.get(agentId)?.lastTurnAssistantEntryId
+        if (turnAssistantEntryId) {
+            return buildSubAgentTurnDeliveryId(agentId, turnAssistantEntryId)
+        }
+        return this.generateId()
+    }
+
+    private buildAsyncSettledEvent(
+        agentId: string,
+        startedAt: number,
+        options?: {
+            status?: 'completed' | 'error'
+            overrideError?: string
+            overrideResultText?: string
+            previousLastMessage?: string
+            completedAt?: number
+            deliveryId?: string
+        },
+    ): SubAgentAsyncSettledEvent | null {
+        const record = this.agents.get(agentId)
+        if (!record) return null
+        const status = options?.status ?? record.status
+        if (status !== 'completed' && status !== 'error') {
+            return null
+        }
+        const contextMetrics = this.resolveContextMetrics(agentId)
+        const currentLast = record.lastMessage?.trim() ?? ''
+        const prevLast = options?.previousLastMessage?.trim() ?? ''
+        let resultText: string
+        if (status === 'error') {
+            // Never report a previous completed turn's lastMessage as the error output of a failed turn.
+            const primaryError =
+                options?.overrideError?.trim() ||
+                record.errorMessage?.trim() ||
+                (record.name + ' failed')
+            const hasFreshPartialOutput = currentLast.length > 0 && currentLast !== prevLast
+            resultText = hasFreshPartialOutput
+                ? 'Error: ' + primaryError + '\n\nPartial output:\n' + currentLast
+                : primaryError
+        } else {
+            const resolvedCompletedText = options?.overrideResultText?.trim() || currentLast
+            resultText =
+                resolvedCompletedText.length > 0
+                    ? resolvedCompletedText
+                    : (record.name + ' finished without a text reply')
+        }
+        return {
+            deliveryId: this.resolveTurnDeliveryId(record.id, options?.deliveryId),
+            parentSessionId: record.parentSessionId,
+            agentId: record.id,
+            agentName: record.name,
+            ...(record.roleName ? { roleName: record.roleName } : {}),
+            modelId: record.modelId,
+            status,
+            resultText,
+            contextMetrics,
+            startedAt,
+            completedAt: options?.completedAt ?? record.completedAt ?? this.now(),
+            triggerOrigin: record.triggerOrigin === 'internal' ? 'internal' : 'user',
+        }
+    }
+
+    private async recordAsyncSettledEvent(event: SubAgentAsyncSettledEvent | null): Promise<boolean> {
+        if (!event) return true
+        const pending: Array<Promise<void>> = []
+        let syncFailed = false
+        for (const listener of this.listeners) {
+            try {
+                const res = listener.onAsyncAgentDurableRecord?.(event)
+                if (res && typeof (res as Promise<void>).then === 'function') {
+                    pending.push(res as Promise<void>)
+                }
+            } catch (err) {
+                syncFailed = true
+                console.error('[SubAgentHost] Error in onAsyncAgentDurableRecord listener:', err)
+            }
+        }
+        if (pending.length === 0) {
+            return !syncFailed
+        }
+        const settled = await Promise.allSettled(pending)
+        let asyncFailed = false
+        for (const item of settled) {
+            if (item.status === 'rejected') {
+                asyncFailed = true
+                console.error(
+                    '[SubAgentHost] Async error in onAsyncAgentDurableRecord listener:',
+                    item.reason,
+                )
+            }
+        }
+        return !syncFailed && !asyncFailed
+    }
+
+    private cancelAsyncSettledEvent(event: SubAgentAsyncSettledEvent | null): void {
+        if (!event) return
+        for (const listener of this.listeners) {
+            try {
+                listener.onAsyncAgentDurableCancel?.(event)
+            } catch (err) {
+                console.error('[SubAgentHost] Error in onAsyncAgentDurableCancel listener:', err)
+            }
+        }
+    }
+
+    private dispatchAsyncSettledEvent(event: SubAgentAsyncSettledEvent | null): void {
+        if (!event) return
+        for (const listener of this.listeners) {
+            try {
+                listener.onAsyncAgentSettled?.(event)
+            } catch (err) {
+                console.error('[SubAgentHost] Error in onAsyncAgentSettled listener:', err)
+            }
         }
     }
 }

@@ -127,6 +127,7 @@ function resolveSessionId(context: unknown): string {
 export interface CreateAskToolOptions {
     capabilityClient?: PluginCapabilityClient
     getSessionTitle?: (sessionId: string) => string | undefined
+    isBotSession?: (sessionId: string) => boolean
 }
 
 export function createAskTool(toolOptions?: CreateAskToolOptions): AgentTool {
@@ -183,6 +184,9 @@ export function createAskTool(toolOptions?: CreateAskToolOptions): AgentTool {
                     ? (toolContext as { toolCallId: string }).toolCallId
                     : `ask_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`)
 
+            const isBot = Boolean(toolOptions?.isBotSession?.(sessionId))
+            const enableAutoCountdown = options.length > 0 && !isBot
+
             const request: AskRequest = {
                 id: `ask_req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
                 toolCallId: effectiveCallId,
@@ -193,7 +197,7 @@ export function createAskTool(toolOptions?: CreateAskToolOptions): AgentTool {
                 customPrompt,
                 allowSkip,
                 createdAt: Date.now(),
-                countdownDeadline: options.length > 0 ? Date.now() + ASK_COUNTDOWN_SECONDS * 1000 : undefined,
+                countdownDeadline: enableAutoCountdown ? Date.now() + ASK_COUNTDOWN_SECONDS * 1000 : undefined,
             }
 
             // Register active request in store so UI renders overlay
@@ -304,7 +308,7 @@ export function createAskTool(toolOptions?: CreateAskToolOptions): AgentTool {
                     sessionId,
                     effectiveCallId,
                     signal,
-                    options.length > 0 ? {
+                    enableAutoCountdown ? {
                         timeoutMs: ASK_COUNTDOWN_SECONDS * 1000,
                         decision: {
                             type: 'timeout',

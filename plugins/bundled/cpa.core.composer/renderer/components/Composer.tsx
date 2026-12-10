@@ -320,6 +320,9 @@ const BaseComposer = memo(function BaseComposer({
         () => (effectiveSessionId ? sessions.find((s) => s.id === effectiveSessionId) ?? null : null),
         [sessions, effectiveSessionId],
     )
+    const isBotSession = Boolean(currentSession?.botId)
+    const isBotSessionRef = useRef(isBotSession)
+    isBotSessionRef.current = isBotSession
 
     const effectiveModelId = currentSession?.modelId ?? modelId
     const currentModel =
@@ -668,7 +671,7 @@ const BaseComposer = memo(function BaseComposer({
     }, [isRunning, quickModelPickerOpen, gemini4PeriodicPickerOpen])
 
     const handleOpenModelSelector = useCallback(() => {
-        if (isRunningRef.current) return
+        if (isRunningRef.current || isBotSessionRef.current) return
         setComposerDraft('')
         setSlashOpen(false)
         setSkillOpen(false)
@@ -939,6 +942,7 @@ const BaseComposer = memo(function BaseComposer({
                   compactDescription,
                   modelName,
                   modelDescription,
+                  hideModelCommand: isBotSession,
               })
     const previewHasMatches = previewBuild.suggestions.length > 0
     const menuActuallyOpen =
@@ -971,6 +975,7 @@ const BaseComposer = memo(function BaseComposer({
                       compactDescription,
                       modelName,
                       modelDescription,
+                      hideModelCommand: isBotSession,
                   })
 
     const slashSuggestions: SlashSuggestion[] = slashBuild.suggestions.map(
@@ -1224,7 +1229,7 @@ const BaseComposer = memo(function BaseComposer({
         ).slice() as PromptTemplate[]
 
         const expanded = expandSendText(raw, promptsSnap, normalized.references)
-        if (expanded.isModel) {
+        if (expanded.isModel && !isBotSession) {
             handleOpenModelSelector()
             return
         }
@@ -1266,9 +1271,10 @@ const BaseComposer = memo(function BaseComposer({
             }
         }
 
-        const effectiveFollowUpMode =
-            overrideFollowUpMode ??
-            (settings?.editor?.followUpMode === 'queue' ? 'queue' : 'steer')
+        const effectiveFollowUpMode = isBotSession
+            ? 'queue'
+            : (overrideFollowUpMode ??
+                (settings?.editor?.followUpMode === 'queue' ? 'queue' : 'steer'))
 
         const payload: ComposerSendPayload = {
             text: sendText,
@@ -1279,7 +1285,11 @@ const BaseComposer = memo(function BaseComposer({
             branch,
             workLocation,
             environmentId,
-            ...(isRunning ? { followUpMode: effectiveFollowUpMode } : {}),
+            ...(isBotSession
+                ? { followUpMode: 'queue' as const }
+                : isRunning
+                  ? { followUpMode: effectiveFollowUpMode }
+                  : {}),
         }
 
         const sendDraftKey = composerDraftKey
@@ -1463,7 +1473,11 @@ const BaseComposer = memo(function BaseComposer({
 
         if (isReverseFollowUp) {
             event.preventDefault()
-            const reversedMode = followUpModeSetting === 'steer' ? 'queue' : 'steer'
+            const reversedMode = isBotSession
+                ? 'queue'
+                : followUpModeSetting === 'steer'
+                  ? 'queue'
+                  : 'steer'
             void handleSubmit(reversedMode)
             return
         }
@@ -1494,7 +1508,9 @@ const BaseComposer = memo(function BaseComposer({
             return
         }
         if (item.action === 'model') {
-            handleOpenModelSelector()
+            if (!isBotSession) {
+                handleOpenModelSelector()
+            }
             return
         }
         setComposerDraft(item.insertText)
@@ -1648,7 +1664,7 @@ const BaseComposer = memo(function BaseComposer({
         if (files.length === 0) return
         // Consume image pastes so clipboard HTML/text is not inserted as well.
         event.preventDefault()
-        if (controlsLocked || isWorktreeBlocked || quickModelPickerOpen || gemini4PeriodicPickerOpen) return
+        if ((isBotSession ? sending : controlsLocked) || isWorktreeBlocked || quickModelPickerOpen || gemini4PeriodicPickerOpen) return
         enqueueFiles(files)
     }
 
@@ -2327,7 +2343,7 @@ const BaseComposer = memo(function BaseComposer({
                                 }}
                             />
 
-                            {isRunning && !hasContent ? (
+                            {!isBotSession && isRunning && !hasContent ? (
                                 <button
                                     type="button"
                                     aria-label={t('composer.stop', { defaultValue: 'Stop' })}
@@ -2341,7 +2357,7 @@ const BaseComposer = memo(function BaseComposer({
                                 >
                                     <Square className="size-3.5 fill-current" />
                                 </button>
-                            ) : isRunning && hasContent ? (
+                            ) : !isBotSession && isRunning && hasContent ? (
                                 <button
                                     type="button"
                                     aria-label={
@@ -2368,7 +2384,7 @@ const BaseComposer = memo(function BaseComposer({
                                 >
                                     <ArrowUp className="size-4" />
                                 </button>
-                            ) : canResume && !hasContent && !effectiveIsTurnComplete ? (
+                            ) : !isBotSession && canResume && !hasContent && !effectiveIsTurnComplete ? (
                                 <button
                                     type="button"
                                     aria-label={t('composer.resume', { defaultValue: 'Resume' })}

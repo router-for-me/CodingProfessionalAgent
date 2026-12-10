@@ -492,6 +492,7 @@
   "settings.nav.models": "Models",
   "settings.nav.subagents": "Subagents",
   "settings.nav.skills": "Skills",
+  "settings.nav.bot": "Bot",
   "settings.nav.git": "Git",
   "settings.nav.environments": "Environments",
   "settings.nav.worktrees": "Worktrees",
@@ -873,6 +874,17 @@
   "settings.subagents.roles.defaultDebuggerDesc": "Analyzes error logs, investigates call stacks, and isolates root causes.",
   "settings.subagents.roles.defaultArchitectName": "Architect",
   "settings.subagents.roles.defaultArchitectDesc": "Focuses on high-level system design, modular boundaries, technology selection, and interface contracts.",
+  "settings.bot.title": "Bot",
+  "settings.bot.subtitle": "Control the global Bot toggle and configure dedicated subagent models and role presets for Bots. Bot system prompts use these independent settings instead of inheriting global subagent roles.",
+  "settings.bot.enabled": "Enable Bot",
+  "settings.bot.enabledDesc": "When enabled, displays the Bot section in the main sidebar and allows automatic background runs. When disabled, completely hides the Bot section from the main interface and stops automatic triggers.",
+  "settings.bot.saveFailed": "Failed to save Bot settings. Reverted to the last saved configuration.",
+  "settings.bot.subagentRoles.title": "Subagent Model Settings",
+  "settings.bot.subagentRoles.subtitle": "Includes built-in Explore, Debug, Architect, Review, and Code presets (non-deletable). Customize their models, reasoning depth, and prompts, or add custom roles.",
+  "settings.bot.subagentRoles.modelDefault": "Follow Bot default model",
+  "settings.bot.subagentRoles.presetBadge": "Preset",
+  "settings.bot.subagentRoles.presetProtectedHint": "Built-in presets cannot be deleted",
+  "settings.bot.subagentRoles.saveFailed": "Failed to save Bot subagent settings. Reverted to the last saved configuration.",
   "settings.skills.title": "Skills",
   "settings.skills.subtitle": "Configure skill invocation modes, registration policies, and expansion behavior.",
   "settings.skills.basicSection": "Basic Settings",
@@ -1019,6 +1031,7 @@
   "message.contextCompacting": "Compacting context",
   "turn.thinking": "Thinking",
   "turn.processing": "Processed {{time}}",
+  "turn.backgroundProcessing": "Processing in background",
   "turn.completed": "Completed {{time}}",
   "turn.completedBare": "Completed",
   "turn.interrupted": "Execution interrupted, ran for {{time}}",
@@ -1627,6 +1640,50 @@
             "failed": "Failed",
             "terminated": "Terminated",
             "missing": "Missing"
+        }
+    },
+    "bot": {
+        "sidebar": {
+            "title": "Bot",
+            "emptyCta": "Create your first Bot..."
+        },
+        "status": {
+            "running": "Running",
+            "active": "Active",
+            "paused": "Paused",
+            "pausedErrorTooltip": "Paused after 3 consecutive fallback failures: {{error}}",
+            "nextTriggerTooltip": "Active · Next trigger at {{time}} (in {{seconds}}s)"
+        },
+        "actions": {
+            "create": "New Bot",
+            "more": "Bot actions",
+            "pause": "Pause",
+            "resume": "Resume",
+            "edit": "Edit",
+            "delete": "Delete"
+        },
+        "form": {
+            "createTitle": "New Bot",
+            "editTitle": "Edit Bot",
+            "nameLabel": "Bot Name",
+            "namePlaceholder": "e.g. Service Health Watcher",
+            "modelLabel": "Model",
+            "reasoningLabel": "Reasoning Effort",
+            "systemPromptLabel": "Independent System Prompt",
+            "systemPromptPlaceholder": "Describe this Bot's responsibilities, preferred check intervals, and notification criteria...",
+            "nameRequired": "Bot name is required.",
+            "modelRequired": "Please select a model.",
+            "serviceUnavailable": "Bot service is currently unavailable.",
+            "createButton": "Create Bot",
+            "saveButton": "Save Changes"
+        },
+        "delete": {
+            "title": "Delete Bot",
+            "description": "Delete Bot \"{{name}}\" and all of its conversation history and subagents? This action cannot be undone.",
+            "confirm": "Delete"
+        },
+        "notify": {
+            "badge": "Bot Notification"
         }
     }
 }

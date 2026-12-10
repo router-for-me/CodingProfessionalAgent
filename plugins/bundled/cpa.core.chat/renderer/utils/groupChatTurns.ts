@@ -24,11 +24,15 @@ export function groupChatTurns(messages: readonly DisplayMessage[]): ChatTurn[] 
   const turns: ChatTurn[] = []
   let activeTurnStartedAt: number | undefined
   let activeTurnPausedMs: number | undefined
+  let activeAssistantBoundaryId: string | undefined
+  let bufferHasAssistant = false
   const buffer: AssistantTurnItem[] = []
 
   const flushBuffer = () => {
     if (buffer.length === 0) return
-    const hasAssistant = buffer.some((item) => item.type === 'message')
+    const hasAssistant = bufferHasAssistant
+    bufferHasAssistant = false
+    activeAssistantBoundaryId = undefined
     if (hasAssistant || activeTurnStartedAt !== undefined) {
       const first = buffer[0]
       const started =
@@ -81,6 +85,21 @@ export function groupChatTurns(messages: readonly DisplayMessage[]): ChatTurn[] 
       turns.push({ type: 'user', message })
       continue
     }
+    const nextBoundaryId =
+      typeof message.turnBoundaryId === 'string' && message.turnBoundaryId.length > 0
+        ? message.turnBoundaryId
+        : undefined
+    if (bufferHasAssistant && nextBoundaryId !== activeAssistantBoundaryId) {
+      flushBuffer()
+      activeTurnStartedAt = undefined
+      activeTurnPausedMs = undefined
+    } else if (!bufferHasAssistant && nextBoundaryId !== undefined) {
+      // A hidden-trigger assistant turn starts its own timing rather than reusing a prior user turn.
+      activeTurnStartedAt = undefined
+      activeTurnPausedMs = undefined
+    }
+    activeAssistantBoundaryId = nextBoundaryId
+    bufferHasAssistant = true
     buffer.push({ type: 'message', message })
   }
   flushBuffer()
@@ -171,6 +190,10 @@ export function mergeAssistantTurn(
       : fallbackCompletedAt
 
   const hasInterrupted = messages.some((m) => (m as any).interrupted === true)
+  const lastMessageCreatedAt =
+    typeof last.createdAt === 'number' && Number.isFinite(last.createdAt)
+      ? last.createdAt
+      : undefined
 
   return {
     kind: 'message',
@@ -183,6 +206,7 @@ export function mergeAssistantTurn(
     ...(errorMessage ? { errorMessage } : {}),
     ...(hasInterrupted ? { interrupted: true } : {}),
     createdAt: startedAt,
+    ...(lastMessageCreatedAt !== undefined ? { lastMessageCreatedAt } : {}),
     ...(streaming || typeof effectiveCompletedAt !== 'number'
       ? {}
       : { completedAt: effectiveCompletedAt }),

@@ -46,6 +46,15 @@ export function isSessionUnfinished(
       return true
     }
 
+    // Explicitly aborted turns were cancelled by the user and must never be auto-resumed,
+    // even if pending tool calls had not yet recorded tool results.
+    if (
+      lastEntry.status === 'aborted' ||
+      lastEntry.stopReason === 'aborted'
+    ) {
+      return false
+    }
+
     // Streaming or pending stop reason means process was killed mid-flight.
     if (
       lastEntry.status === 'streaming' ||
@@ -75,10 +84,8 @@ export function isSessionUnfinished(
       }
     }
 
-    // If explicitly aborted or errored (and not interrupted by restart or missing tool results), it was cleanly terminated.
+    // If errored (and not interrupted by restart or missing tool results), it was cleanly terminated.
     if (
-      lastEntry.status === 'aborted' ||
-      lastEntry.stopReason === 'aborted' ||
       lastEntry.status === 'error' ||
       lastEntry.stopReason === 'error'
     ) {
@@ -261,14 +268,20 @@ export function cleanUnfinishedEntries(
     } else {
       // If streaming/pending or interrupted by restart or aborted with no tool calls, drop the partial unfinished assistant entry
       // so the LLM generates a complete response from the preceding user/tool entry.
+      const isStandaloneTerminalError =
+        (last.status === 'error' || last.stopReason === 'error') &&
+        last.errorMessage !== RESTART_STREAMING_ERROR &&
+        last.errorMessage !== 'Interrupted by session restart' &&
+        !result.slice(0, lastIndex).some((entry) => entry.kind === 'user')
       if (
-        last.status === 'streaming' ||
-        last.stopReason === 'pending' ||
-        last.status === 'aborted' ||
-        last.stopReason === 'aborted' ||
-        last.status !== 'done' ||
-        last.errorMessage === RESTART_STREAMING_ERROR ||
-        last.errorMessage === 'Interrupted by session restart'
+        !isStandaloneTerminalError &&
+        (last.status === 'streaming' ||
+          last.stopReason === 'pending' ||
+          last.status === 'aborted' ||
+          last.stopReason === 'aborted' ||
+          last.status !== 'done' ||
+          last.errorMessage === RESTART_STREAMING_ERROR ||
+          last.errorMessage === 'Interrupted by session restart')
       ) {
         result.pop()
       }
@@ -329,6 +342,17 @@ export function subAgentParentCallState(
 /**
  * Returns true if a subagent was in-flight (running or queued) when the process was killed.
  */
+/**
+ * Deterministic turn-scoped delivery identifier shared between live SubAgentHost
+ * settlement and restart recovery so adjacent turns on the same subagent never collide.
+ */
+export function buildSubAgentTurnDeliveryId(
+  agentId: string,
+  terminalEntryId: string,
+): string {
+  return `sa-turn:${agentId}:${terminalEntryId}`
+}
+
 export function isSubAgentUnfinished(
   agent: SubAgentRecord,
   childEntries?: readonly ConversationEntry[],

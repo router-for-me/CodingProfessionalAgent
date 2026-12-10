@@ -14,6 +14,7 @@ export interface MainTitleBarProps {
     showPinnedSummaryToggle: boolean
     /** When the right sidebar is closed, reserve room for the window-edge trio. */
     reserveWindowToolbar: boolean
+    sessionId?: string | null
     sessionTitle?: string | null
 }
 
@@ -25,12 +26,14 @@ export function MainTitleBar({
     leftSidebarCollapsed,
     showPinnedSummaryToggle,
     reserveWindowToolbar,
+    sessionId,
     sessionTitle,
 }: MainTitleBarProps) {
     const slotProps: MainTitleBarProps = {
         leftSidebarCollapsed,
         showPinnedSummaryToggle,
         reserveWindowToolbar,
+        sessionId,
         sessionTitle,
     }
     const isWebLayout = isBrowserEnvironment() || isWindowsPlatform()

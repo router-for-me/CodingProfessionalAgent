@@ -10,6 +10,7 @@ import type {
     HookEventName,
     NavigationContribution,
 } from './contributions.js'
+import type { EntryVisibility } from './protocol.js'
 import type {
     PluginSummary,
 } from './manifest.js'
@@ -177,12 +178,78 @@ export interface WorktreeSessionSetup {
     expandedDetails: boolean
 }
 
+export type BotStatus = 'active' | 'paused'
+export type BotPauseReason = 'user' | 'consecutive_failures'
+export type BotTriggerKind = 'initial' | 'self' | 'fallback'
+
+export interface BotItem {
+    id: string
+    name: string
+    modelId: string
+    reasoningEffort?: string
+    systemPrompt: string
+    sessionId: string
+    status: BotStatus
+    pauseReason?: BotPauseReason | null
+    nextTriggerAt?: number | null
+    triggerKind?: BotTriggerKind | null
+    triggerNote?: string | null
+    activeClaimToken?: string | null
+    activeClaimedAt?: number | null
+    timerSetInCurrentRun: boolean
+    consecutiveFallbackFailures: number
+    lastRunAt?: number | null
+    lastError?: string | null
+    promptRevision?: number
+    workingDirectory: string
+    createdAt: number
+    updatedAt: number
+}
+
+export interface CreateBotInput {
+    name: string
+    modelId: string
+    reasoningEffort?: string
+    systemPrompt: string
+}
+
+export interface UpdateBotInput {
+    name?: string
+    modelId?: string
+    reasoningEffort?: string | null
+    systemPrompt?: string
+}
+
+export interface BotClaimResult {
+    bot: BotItem
+    claimToken: string
+    triggerKind: BotTriggerKind | 'user'
+    triggerNote?: string | null
+    workingDirectory: string
+}
+
+export interface BotSettleInput {
+    botId: string
+    claimToken: string
+    succeeded: boolean
+    aborted?: boolean
+    error?: string | null
+    finishedAt?: number
+}
+
+export interface SystemAlertNotificationPayload {
+    sessionId: string
+    title?: string
+    body: string
+}
+
 export interface SessionItem {
     id: string
     /** Persisted inheritance barrier, resolved atomically before any prompt is returned. */
     pendingSystemPromptFrom?: string
     projectId?: string
     scheduleId?: string
+    botId?: string
     parentSessionId?: string
     branch?: string
     baseBranch?: string
@@ -279,6 +346,12 @@ export interface SubagentRole {
   description: string
   modelId: string
   reasoningEffort: string
+  /** When true, marks a built-in preset role that cannot be deleted. */
+  preset?: boolean
+  /** When true, indicates the user explicitly customized a built-in preset's display name. */
+  customizedName?: boolean
+  /** When true, indicates the user explicitly customized a built-in preset's prompt description. */
+  customizedDescription?: boolean
 }
 
 export const DEFAULT_SUBAGENT_ROLES: readonly SubagentRole[] = Object.freeze([])
@@ -289,6 +362,305 @@ export interface SubagentsSettings {
   maxPerSession: number
   maxDepth: number
   roles?: SubagentRole[]
+}
+
+export const BOT_PRESET_ROLE_EXPLORE_ID = 'bot-role-explore'
+export const BOT_PRESET_ROLE_DEBUG_ID = 'bot-role-debug'
+export const BOT_PRESET_ROLE_ARCHITECT_ID = 'bot-role-architect'
+export const BOT_PRESET_ROLE_REVIEW_ID = 'bot-role-review'
+export const BOT_PRESET_ROLE_CODE_ID = 'bot-role-code'
+
+export const BOT_PRESET_SUBAGENT_ROLE_IDS: readonly string[] = Object.freeze([
+  BOT_PRESET_ROLE_EXPLORE_ID,
+  BOT_PRESET_ROLE_DEBUG_ID,
+  BOT_PRESET_ROLE_ARCHITECT_ID,
+  BOT_PRESET_ROLE_REVIEW_ID,
+  BOT_PRESET_ROLE_CODE_ID,
+])
+
+const BOT_PRESET_ID_BY_LOWER = new Map<string, string>(
+  BOT_PRESET_SUBAGENT_ROLE_IDS.map((id) => [id.toLowerCase(), id]),
+)
+
+export function isBotPresetSubagentRoleId(id: string | undefined | null): boolean {
+  if (typeof id !== 'string') return false
+  return BOT_PRESET_ID_BY_LOWER.has(id.trim().toLowerCase())
+}
+
+export const DEFAULT_BOT_SUBAGENT_ROLES: readonly SubagentRole[] = Object.freeze([
+  Object.freeze({
+    id: BOT_PRESET_ROLE_EXPLORE_ID,
+    name: '探索',
+    description: '负责快速探索代码库、检索文件与符号、梳理模块依赖关系与上下文信息，提供准确、结构化的调研结论。',
+    modelId: '',
+    reasoningEffort: 'default',
+    preset: true,
+  }),
+  Object.freeze({
+    id: BOT_PRESET_ROLE_DEBUG_ID,
+    name: '调试',
+    description: '负责分析错误日志与异常堆栈、复现故障、定位问题根本原因，并给出经过验证的修复方案。',
+    modelId: '',
+    reasoningEffort: 'default',
+    preset: true,
+  }),
+  Object.freeze({
+    id: BOT_PRESET_ROLE_ARCHITECT_ID,
+    name: '架构',
+    description: '负责高层系统架构设计、模块边界划分、技术方案选型、接口契约定义与可扩展性评估。',
+    modelId: '',
+    reasoningEffort: 'default',
+    preset: true,
+  }),
+  Object.freeze({
+    id: BOT_PRESET_ROLE_REVIEW_ID,
+    name: '审查',
+    description: '负责代码变更审查，检查安全性、逻辑缺陷、边界条件、性能隐患与工程最佳实践。',
+    modelId: '',
+    reasoningEffort: 'default',
+    preset: true,
+  }),
+  Object.freeze({
+    id: BOT_PRESET_ROLE_CODE_ID,
+    name: '编码',
+    description: '负责日常功能开发、代码实现、重构与测试编写，严格遵循项目规范并确保变更完整可用。',
+    modelId: '',
+    reasoningEffort: 'default',
+    preset: true,
+  }),
+])
+
+export const DEFAULT_BOT_SUBAGENT_ROLES_EN: readonly SubagentRole[] = Object.freeze([
+  Object.freeze({
+    id: BOT_PRESET_ROLE_EXPLORE_ID,
+    name: 'Explore',
+    description: 'Rapidly explore codebases, locate files and symbols, trace module dependencies and context, and return clear structured findings.',
+    modelId: '',
+    reasoningEffort: 'default',
+    preset: true,
+  }),
+  Object.freeze({
+    id: BOT_PRESET_ROLE_DEBUG_ID,
+    name: 'Debug',
+    description: 'Analyze error logs and stack traces, reproduce failures, isolate root causes, and provide verified fixes.',
+    modelId: '',
+    reasoningEffort: 'default',
+    preset: true,
+  }),
+  Object.freeze({
+    id: BOT_PRESET_ROLE_ARCHITECT_ID,
+    name: 'Architect',
+    description: 'Focus on high-level system design, module boundaries, technology selection, interface contracts, and scalability.',
+    modelId: '',
+    reasoningEffort: 'default',
+    preset: true,
+  }),
+  Object.freeze({
+    id: BOT_PRESET_ROLE_REVIEW_ID,
+    name: 'Review',
+    description: 'Review code changes for security issues, logic defects, edge cases, performance risks, and engineering best practices.',
+    modelId: '',
+    reasoningEffort: 'default',
+    preset: true,
+  }),
+  Object.freeze({
+    id: BOT_PRESET_ROLE_CODE_ID,
+    name: 'Code',
+    description: 'Handle feature implementation, coding, refactoring, and test authoring while adhering to project conventions.',
+    modelId: '',
+    reasoningEffort: 'default',
+    preset: true,
+  }),
+])
+
+const BOT_PRESET_ZH_BY_ID = new Map<string, SubagentRole>(
+  DEFAULT_BOT_SUBAGENT_ROLES.map((role) => [role.id, role]),
+)
+const BOT_PRESET_EN_BY_ID = new Map<string, SubagentRole>(
+  DEFAULT_BOT_SUBAGENT_ROLES_EN.map((role) => [role.id, role]),
+)
+
+export function getBotPresetRoleDefault(
+  roleId: string,
+  locale?: string,
+): { name: string; description: string } | undefined {
+  const canonicalId = BOT_PRESET_ID_BY_LOWER.get(roleId.trim().toLowerCase())
+  if (!canonicalId) return undefined
+  const isEnglish = typeof locale === 'string' && locale.trim().toLowerCase().startsWith('en')
+  const role = isEnglish
+    ? BOT_PRESET_EN_BY_ID.get(canonicalId)
+    : BOT_PRESET_ZH_BY_ID.get(canonicalId)
+  return role ? { name: role.name, description: role.description } : undefined
+}
+
+export function isDefaultBotPresetRoleName(roleId: string, value: string): boolean {
+  const canonicalId = BOT_PRESET_ID_BY_LOWER.get(roleId.trim().toLowerCase())
+  if (!canonicalId) return false
+  const zh = BOT_PRESET_ZH_BY_ID.get(canonicalId)
+  const en = BOT_PRESET_EN_BY_ID.get(canonicalId)
+  return value === zh?.name || value === en?.name
+}
+
+export function isDefaultBotPresetRoleDescription(roleId: string, value: string): boolean {
+  const canonicalId = BOT_PRESET_ID_BY_LOWER.get(roleId.trim().toLowerCase())
+  if (!canonicalId) return false
+  const zh = BOT_PRESET_ZH_BY_ID.get(canonicalId)
+  const en = BOT_PRESET_EN_BY_ID.get(canonicalId)
+  return value === zh?.description || value === en?.description
+}
+
+export interface BotSettings {
+  /** Whether the Bot feature is globally enabled (defaults to true). */
+  enabled?: boolean
+  subagentRoles: SubagentRole[]
+  /** Optional monotonic revision stamped by Main on authoritative writes to prevent cross-client stale overwrites. */
+  revision?: number
+}
+
+export type BotSettingsPatchInput =
+  | {
+      op: 'set-enabled'
+      enabled: boolean
+    }
+  | {
+      op: 'upsert-role'
+      roleId: string
+      patch: Partial<SubagentRole>
+    }
+  | {
+      op: 'add-role'
+      role: SubagentRole
+    }
+  | {
+      op: 'delete-role'
+      roleId: string
+    }
+  | {
+      op?: 'replace'
+      enabled?: boolean
+      subagentRoles: SubagentRole[]
+      /** Required when replacing an existing versioned Bot settings record to prevent stale overwrites. */
+      expectedRevision?: number
+      revision?: number
+    }
+
+export interface BotSettingsBotSnapshot {
+  id: string
+  sessionId: string
+  modelId: string
+  reasoningEffort: string
+  systemPrompt: string
+  workingDirectory: string
+  promptRevision: number
+  status?: 'active' | 'paused'
+  pauseReason?: 'user' | 'consecutive_failures' | null
+}
+
+export interface BotSettingsLookupResult extends BotSettings {
+  /** Atomic promptRevision snapshot for the requested Bot ID captured in the same critical section. */
+  botPromptRevision?: number
+  /** Atomic Bot runtime metadata snapshot paired with roles and promptRevision. */
+  botSnapshot?: BotSettingsBotSnapshot
+}
+
+export const DEFAULT_BOT_SETTINGS: BotSettings = Object.freeze({
+  enabled: true,
+  subagentRoles: DEFAULT_BOT_SUBAGENT_ROLES as SubagentRole[],
+}) as BotSettings
+
+export function normalizeBotSettings(raw: unknown): BotSettings {
+  const source =
+    typeof raw === 'object' && raw !== null
+      ? (raw as { enabled?: unknown; subagentRoles?: unknown; revision?: unknown })
+      : undefined
+  const enabled = typeof source?.enabled === 'boolean' ? source.enabled : true
+  const rawRoles = Array.isArray(source?.subagentRoles) ? source.subagentRoles : []
+  const revision =
+    typeof source?.revision === 'number' &&
+    Number.isInteger(source.revision) &&
+    source.revision >= 0
+      ? source.revision
+      : undefined
+
+  // Pass 1: reserve all explicit non-empty IDs (case-insensitive) plus built-in preset IDs
+  // so generated fallback IDs for malformed entries never collide with valid subsequent entries.
+  const reservedLowerIds = new Set<string>(BOT_PRESET_ID_BY_LOWER.keys())
+  for (const item of rawRoles) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue
+    const rec = item as Partial<Record<keyof SubagentRole, unknown>>
+    const rawId = typeof rec.id === 'string' ? rec.id.trim() : ''
+    if (rawId) {
+      reservedLowerIds.add(rawId.toLowerCase())
+    }
+  }
+
+  const presetOverrides = new Map<string, SubagentRole>()
+  const customRoles: SubagentRole[] = []
+  const seenCustomLowerIds = new Set<string>()
+  let generatedIndex = 0
+
+  const allocateCustomId = (): string => {
+    while (true) {
+      generatedIndex += 1
+      const candidate = `bot-role-custom-${generatedIndex}`
+      const lower = candidate.toLowerCase()
+      if (!reservedLowerIds.has(lower) && !seenCustomLowerIds.has(lower)) {
+        reservedLowerIds.add(lower)
+        return candidate
+      }
+    }
+  }
+
+  for (const item of rawRoles) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue
+    const rec = item as Partial<Record<keyof SubagentRole, unknown>>
+    const rawId = typeof rec.id === 'string' ? rec.id.trim() : ''
+    const modelId = typeof rec.modelId === 'string' ? rec.modelId.trim() : ''
+    const reasoningEffort =
+      typeof rec.reasoningEffort === 'string' && rec.reasoningEffort.trim().length > 0
+        ? rec.reasoningEffort.trim()
+        : 'default'
+
+    const canonicalPresetId = rawId ? BOT_PRESET_ID_BY_LOWER.get(rawId.toLowerCase()) : undefined
+    if (canonicalPresetId) {
+      if (presetOverrides.has(canonicalPresetId)) continue
+      const fallback = BOT_PRESET_ZH_BY_ID.get(canonicalPresetId)!
+      presetOverrides.set(canonicalPresetId, {
+        id: canonicalPresetId,
+        name: typeof rec.name === 'string' ? rec.name : fallback.name,
+        description: typeof rec.description === 'string' ? rec.description : fallback.description,
+        modelId,
+        reasoningEffort,
+        preset: true,
+        ...(rec.customizedName === true ? { customizedName: true } : {}),
+        ...(rec.customizedDescription === true ? { customizedDescription: true } : {}),
+      })
+      continue
+    }
+
+    const id = rawId || allocateCustomId()
+    const lowerId = id.toLowerCase()
+    if (seenCustomLowerIds.has(lowerId)) continue
+    seenCustomLowerIds.add(lowerId)
+    customRoles.push({
+      id,
+      name: typeof rec.name === 'string' ? rec.name : '',
+      description: typeof rec.description === 'string' ? rec.description : '',
+      modelId,
+      reasoningEffort,
+    })
+  }
+
+  const normalizedPresets = DEFAULT_BOT_SUBAGENT_ROLES.map((preset) => {
+    const override = presetOverrides.get(preset.id)
+    return override ? { ...override, preset: true } : { ...preset }
+  })
+
+  return {
+    enabled,
+    subagentRoles: [...normalizedPresets, ...customRoles],
+    ...(revision !== undefined ? { revision } : {}),
+  }
 }
 
 export type SkillMode = 'auto' | 'explicit' | 'disabled'
@@ -466,6 +838,7 @@ export interface AppSettings {
   git?: GitSettings
   worktrees?: WorktreeSettings
   subagents?: SubagentsSettings
+  bot?: BotSettings
   skills?: SkillsSettings
   editor?: EditorSettings
   systemPromptEnhancement?: SystemPromptEnhancementSettings
@@ -481,6 +854,8 @@ export interface WorktreeSetupInput {
     environmentId?: string | null
     worktreeRootDir?: string
     fetchUpstream?: boolean
+    /** When false, preserves project entity defaults instead of overwriting workLocation/environmentId. */
+    updateProjectDefaults?: boolean
     onProgress?: (step: 'preparing' | 'checking_out' | 'setting_up' | 'ready' | 'error') => void
     onLog?: (chunk: string) => void
 }
@@ -700,6 +1075,13 @@ export interface ForkSessionExtraOptions {
     branch?: string | null
 }
 
+export interface SessionUnreadRevealRequest {
+    /** Monotonic nonce so repeated unread reveals on the same session always trigger. */
+    nonce: number
+    /** Last visible assistant message ID seen before the session became unread, if known. */
+    afterMessageId?: string
+}
+
 export interface SessionService {
     list(): Promise<readonly SessionItem[]>
     get(sessionId: string): Promise<SessionItem | undefined>
@@ -713,6 +1095,10 @@ export interface SessionService {
         environmentId?: string | null
         modelId?: string
         reasoningEffort?: string
+        /** When false, creates the session silently without changing currentSessionId. Defaults to true. */
+        activate?: boolean
+        /** When false, avoids overwriting project default workLocation/environmentId. Defaults to true. */
+        updateProjectDefaults?: boolean
         [key: string]: unknown
     }): string | Promise<string>
     update(sessionId: string, patch: Partial<SessionItem>): Promise<void>
@@ -731,6 +1117,9 @@ export interface SessionService {
     markRead?(sessionId: string): Promise<void> | void
     markUnreadManually?(sessionId: string): Promise<void> | void
     isManuallyMarkedUnread?(sessionId: string): boolean
+    getUnreadRevealRequest?(sessionId: string): SessionUnreadRevealRequest | undefined
+    consumeUnreadRevealRequest?(sessionId: string, nonce: number): void
+    setLastReadAssistantMessageId?(sessionId: string, messageId: string): void
     getEntriesBySession?(): Record<string, any[]>
     getActiveRun?(sessionId: string): ActiveRunInfo | undefined
     subscribeRuns?(listener: () => void): () => void
@@ -809,11 +1198,16 @@ export interface SettingsService {
     setGitSettings?(partial: Partial<GitSettings>): void
     setWorktreeSettings?(partial: Partial<WorktreeSettings>): void
     setSubagentSettings?(partial: Partial<SubagentsSettings>): void
+    setBotSettings?(partial: Partial<BotSettings>): void
     setSkillsSettings?(partial: Partial<SkillsSettings>): void
     setEditorSettings?(partial: Partial<EditorSettings>): void
     setSystemPromptEnhancement?(partial: Partial<SystemPromptEnhancementSettings>): void
     setAppearance?(partial: Partial<AppSettings>): void
     hydrate?(partial: Partial<AppSettings>): void
+    /** Registers an in-flight settings save promise so cross-client actions can await confirmation. */
+    registerPendingSave?(promise: Promise<unknown>): void
+    /** Waits for all registered in-flight settings saves in this runtime to settle. */
+    flushPendingSaves?(): Promise<void>
 }
 
 export interface DiscoveredWorktree {
@@ -963,7 +1357,38 @@ export interface ChatSendPayload {
     workLocation?: 'local' | 'worktree'
     environmentId?: string | null
     followUpMode?: 'steer' | 'queue'
+    modelId?: string
+    reasoningEffort?: string
     onSessionAccepted?: (sessionId: string) => void
+    onRunFinish?: (succeeded: boolean, errorMessage?: string, meta?: { aborted?: boolean }) => void | Promise<void>
+    botId?: string | null
+    claimToken?: string
+    workingDirectory?: string
+    clearProjectContext?: boolean
+    customSystemPrompt?: string
+    appendSystemPrompt?: string
+    systemPromptRevision?: string
+    expectedPromptRevision?: number
+    ignoreGlobalSystemFiles?: boolean
+    allowedToolNames?: readonly string[]
+    retryDelaysMs?: readonly number[]
+    retryOnAllErrors?: boolean
+    turnVisibility?: EntryVisibility
+    /** Optional visibility stamped specifically on the created user entry (defaults to turnVisibility). */
+    userEntryVisibility?: EntryVisibility
+    /** Optional trigger source forwarded to BeforeSessionRun hooks. */
+    trigger?: 'user' | 'bot' | 'subagent-callback'
+    /** Controls whether subagents execute synchronously or asynchronously in the background. */
+    subagentExecutionMode?: 'sync' | 'async'
+    /** When true, ensures subagent orchestration remains enabled for this run. */
+    ensureSubagentsEnabled?: boolean
+    /** Optional session-scoped subagent role presets overriding global subagent roles. */
+    subagentRoles?: readonly SubagentRole[]
+    requestApproval?: boolean
+    /** When true, preserves the session's existing title and makes title-tool renames a no-op for this run. */
+    preserveTitle?: boolean
+    /** When false, avoids overwriting project default workLocation/environmentId during send/worktree setup. */
+    updateProjectDefaults?: boolean
 }
 
 export interface AgentRunState {
@@ -1020,6 +1445,7 @@ export interface ChatMessageService {
 export interface AgentRunService {
     send(payload: ChatSendPayload): Promise<string | null | undefined>
     stop(sessionId?: string | null): void
+    isRemoteDelegated?(): boolean
     abort(sessionId?: string | null): void
     compact?(focus: string, sessionId?: string | null): Promise<void>
     retrySession?(sessionId: string): Promise<void>
@@ -1124,11 +1550,18 @@ export interface SubAgentRecord {
     roleId?: string
     roleName?: string
     rolePrompt?: string
+    /** Whether this subagent was dispatched in synchronous or asynchronous background mode. */
+    executionMode?: 'sync' | 'async'
+    /** Whether this subagent task originated from a user conversation turn or an internal background turn. */
+    triggerOrigin?: 'user' | 'internal'
+    /** Durable SubagentStart admission state so restarts never bypass pending or rejected start hooks. */
+    startHookState?: 'pending' | 'accepted' | 'rejected'
 }
 
 export interface SubAgentService {
     getAgents(parentSessionId?: string): readonly SubAgentRecord[]
     getAgent(agentId: string): SubAgentRecord | undefined
+    isLive?(agentId: string): boolean
     subscribe(listener: () => void): () => void
     openTab(parentSessionId: string, agentId: string): void
     closeTab(parentSessionId: string, agentId: string): void

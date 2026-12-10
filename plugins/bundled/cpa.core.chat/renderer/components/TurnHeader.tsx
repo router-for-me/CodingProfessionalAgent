@@ -11,6 +11,7 @@ export interface TurnHeaderProps {
   interrupted?: boolean
   expanded?: boolean
   onToggle?: () => void
+  hideDivider?: boolean
   className?: string
   pausedMs?: number
 }
@@ -28,6 +29,7 @@ export const TurnHeader = memo(function TurnHeader({
   interrupted = false,
   expanded = false,
   onToggle,
+  hideDivider = false,
   className,
   pausedMs = 0,
 }: TurnHeaderProps) {
@@ -73,7 +75,9 @@ export const TurnHeader = memo(function TurnHeader({
       ) : (
         <div className="text-[12px] text-[var(--text-muted)]">{label}</div>
       )}
-      <div className="mt-2 border-t border-[var(--border-subtle)]" />
+      {!hideDivider ? (
+        <div className="mt-2 border-t border-[var(--border-subtle)]" />
+      ) : null}
     </div>
   )
 })

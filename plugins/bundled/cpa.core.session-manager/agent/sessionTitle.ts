@@ -56,6 +56,8 @@ export interface SetSessionTitleToolOptions {
     onRename?: SetSessionTitleRenameFn
     services?: HostServices | { sessions?: SessionService }
     capabilityClient?: PluginCapabilityClient
+    /** When true, the tool stays valid and callable, but leaves the session title unchanged. */
+    preserveTitle?: boolean
 }
 
 export function createSetSessionTitleTool(
@@ -81,6 +83,21 @@ export function createSetSessionTitleTool(
         ): Promise<ToolResult> {
             const trimmedTitle = args.title.trim()
             const sessionId = context.sessionId
+            const preserveTitle =
+                options.preserveTitle === true || (context as any)?.preserveTitle === true
+            if (preserveTitle) {
+                return {
+                    content: [
+                        {
+                            type: 'text',
+                            text: 'Session title is preserved and unchanged.',
+                        },
+                    ],
+                    details: { title: trimmedTitle, preserved: true },
+                    isError: false,
+                }
+            }
+
             const effectiveOnRename = options.onRename ?? (context as any)?.onRename
             const effectiveServices = context.services ?? options.services
             const effectiveCapClient = options.capabilityClient ?? (context as any)?.capabilityClient

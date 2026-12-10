@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
-import { cn, useTranslation } from '@cpa/plugin-ui'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import type { SessionUnreadRevealRequest } from '@cpa/plugin-api'
+import { cn, useChatRenderers, useTranslation } from '@cpa/plugin-ui'
 import type {
   DisplayChatMessage,
   DisplayCompaction,
@@ -16,12 +17,26 @@ import {
   type AssistantTurnItem,
   type ChatTurn,
 } from '../utils/groupChatTurns.js'
-import { MessageItem } from './MessageItem.js'
+import {
+  BotMessageBubble,
+  MessageItem,
+  resolveBotMessageTimestamp,
+} from './MessageItem.js'
 import { TurnHeader } from './TurnHeader.js'
+import { BotProcessingIndicator } from './BotProcessingIndicator.js'
 import { SystemPromptBuildStatus } from './SystemPromptBuildStatus.js'
-import { hasVisibleTurnContent, trailingAssistantText } from '../utils/toolActivity.js'
+import {
+  expandNestedSubagentParts,
+  hasVisibleBotBody,
+  hasVisibleTurnContent,
+  isRenderableStandalonePart,
+  resolvePartGroupKey,
+  trailingAssistantText,
+} from '../utils/toolActivity.js'
 
 const STICK_TO_BOTTOM_PX = 48
+const UNREAD_REVEAL_TOP_PADDING_PX = 16
+const BOT_UNREAD_FLASH_DURATION_MS = 1800
 export const DEFAULT_WINDOWED_TURNS = 40
 export const DEFAULT_WINDOWED_MESSAGES = 50
 
@@ -39,6 +54,8 @@ export interface MessageListProps {
   compactActivity?: boolean
   /** True while this session's agent run is in flight. */
   isRunActive?: boolean
+  /** Suppress empty pending assistant placeholder when an internal silent turn is running. */
+  suppressPendingPlaceholder?: boolean
   /** Explicit start time used while a worktree retry hands off to a new run. */
   activeTurnStartedAt?: number
   /** True while this session is summarizing context. */
@@ -47,6 +64,14 @@ export interface MessageListProps {
   isBuildingSystemPrompt?: boolean
   /** Identity used to reset stick-to-bottom when switching conversations. */
   sessionKey?: string
+  /** True when rendering a Bot session (left-aligned Bot bubbles, hidden assistant actions). */
+  isBotSession?: boolean
+  /** Pending unread reply reveal request for Bot sessions (scroll to top + flash theme accent border). */
+  unreadRevealRequest?: SessionUnreadRevealRequest
+  /** True once persisted entries for the active session have finished loading. */
+  isSessionReady?: boolean
+  /** Callback invoked once an unread reveal request has been handled. */
+  onConsumeUnreadReveal?: (nonce: number) => void
   worktreeSetup?: WorktreeSessionSetup
   onRetryWorktreeSetup?: () => void
   onContinueAnywayWorktreeSetup?: () => void
@@ -108,10 +133,15 @@ export function MessageList({
   toolOverlays,
   compactActivity = false,
   isRunActive = false,
+  suppressPendingPlaceholder = false,
   activeTurnStartedAt,
   isCompacting = false,
   isBuildingSystemPrompt = false,
   sessionKey,
+  isBotSession = false,
+  unreadRevealRequest,
+  isSessionReady = true,
+  onConsumeUnreadReveal,
   worktreeSetup,
   onRetryWorktreeSetup,
   onContinueAnywayWorktreeSetup,
@@ -123,13 +153,21 @@ export function MessageList({
   maxInitialTurns = DEFAULT_WINDOWED_TURNS,
 }: MessageListProps) {
   const { t } = useTranslation()
+  const chatRenderers = useChatRenderers()
   const scrollerRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const floatingInsetRef = useRef<HTMLDivElement>(null)
-  const pinnedRef = useRef(true)
+  const isUnreadRevealPending = Boolean(isBotSession && unreadRevealRequest)
+  const isUnreadRevealPendingRef = useRef(isUnreadRevealPending)
+  isUnreadRevealPendingRef.current = isUnreadRevealPending
+  const pinnedRef = useRef(!isUnreadRevealPending)
   const lastKnownScrollTopRef = useRef(0)
   const floatingInsetHeightRef = useRef(0)
   const [expandedAllHistory, setExpandedAllHistory] = useState(false)
+  const [flashingTurnKeys, setFlashingTurnKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const flashRafRef = useRef<number | null>(null)
+  const handledRevealNonceRef = useRef<number | null>(null)
   const lastUserMessage = findLastUserMessage(messages)
   const lastUserMessageKey = lastUserMessage
     ? `${lastUserMessage.id}:${lastUserMessage.content}`
@@ -140,15 +178,39 @@ export function MessageList({
   const buildStatus = isBuildingSystemPrompt ? <SystemPromptBuildStatus key="system-prompt-build-status" /> : null
 
   useEffect(() => {
-    pinnedRef.current = true
+    return () => {
+      if (flashTimerRef.current !== null) {
+        clearTimeout(flashTimerRef.current)
+        flashTimerRef.current = null
+      }
+      if (flashRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(flashRafRef.current)
+        flashRafRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    pinnedRef.current = !isUnreadRevealPendingRef.current
     setExpandedAllHistory(false)
     lastUserMessageKeyRef.current = lastUserMessageKey
+    handledRevealNonceRef.current = null
+    setFlashingTurnKeys(new Set())
+    if (flashTimerRef.current !== null) {
+      clearTimeout(flashTimerRef.current)
+      flashTimerRef.current = null
+    }
+    if (flashRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(flashRafRef.current)
+      flashRafRef.current = null
+    }
   }, [sessionKey])
 
   useEffect(() => {
     // When a new user message is sent or edited, re-pin and jump to the bottom.
     if (lastUserMessageKey && lastUserMessageKey !== lastUserMessageKeyRef.current) {
       lastUserMessageKeyRef.current = lastUserMessageKey
+      if (isUnreadRevealPendingRef.current) return
       pinnedRef.current = true
       const scroller = scrollerRef.current
       if (scroller) {
@@ -178,11 +240,12 @@ export function MessageList({
   }, [sessionKey])
 
   useEffect(() => {
+    if (isUnreadRevealPending) return
     const scroller = scrollerRef.current
     if (!scroller || !pinnedRef.current) return
     scroller.scrollTop = scroller.scrollHeight
     lastKnownScrollTopRef.current = scroller.scrollTop
-  }, [scrollKey, isBuildingSystemPrompt])
+  }, [scrollKey, isBuildingSystemPrompt, isUnreadRevealPending])
 
   useEffect(() => {
     const scroller = scrollerRef.current
@@ -191,7 +254,7 @@ export function MessageList({
       return
     }
     const observer = new ResizeObserver(() => {
-      if (!pinnedRef.current) return
+      if (!pinnedRef.current || isUnreadRevealPendingRef.current) return
       scroller.scrollTop = scroller.scrollHeight
       lastKnownScrollTopRef.current = scroller.scrollTop
     })
@@ -200,6 +263,107 @@ export function MessageList({
       observer.disconnect()
     }
   }, [sessionKey])
+
+  useEffect(() => {
+    if (!isBotSession || !unreadRevealRequest) return
+    if (isSessionReady === false) return
+    if (handledRevealNonceRef.current === unreadRevealRequest.nonce) return
+
+    const targetInfo = compactActivity
+      ? resolveUnreadBotRevealTargets(
+          groupChatTurns(messages),
+          unreadRevealRequest.afterMessageId,
+          toolOverlays,
+          chatRenderers,
+        )
+      : resolveNonCompactUnreadBotRevealTargets(
+          messages,
+          unreadRevealRequest.afterMessageId,
+          toolOverlays,
+          chatRenderers,
+        )
+
+    if (!targetInfo) {
+      handledRevealNonceRef.current = unreadRevealRequest.nonce
+      pinnedRef.current = true
+      const scroller = scrollerRef.current
+      if (scroller) {
+        scroller.scrollTop = scroller.scrollHeight
+        lastKnownScrollTopRef.current = scroller.scrollTop
+      }
+      onConsumeUnreadReveal?.(unreadRevealRequest.nonce)
+      return
+    }
+
+    const totalItems = compactActivity ? groupChatTurns(messages).length : messages.length
+    const maxVisible = compactActivity ? maxInitialTurns : DEFAULT_WINDOWED_MESSAGES
+    const hiddenCount = !expandedAllHistory && totalItems > maxVisible ? totalItems - maxVisible : 0
+    if (targetInfo.firstIndex < hiddenCount) {
+      setExpandedAllHistory(true)
+      return
+    }
+
+    handledRevealNonceRef.current = unreadRevealRequest.nonce
+
+    const scroller = scrollerRef.current
+    const scrollToTargetTop = () => {
+      if (!scroller) return
+      const selector = `[data-bot-turn-key="${escapeCssAttributeValue(targetInfo.scrollTargetKey)}"]`
+      const turnEl = scroller.querySelector<HTMLElement>(selector)
+      const bubbleEl =
+        turnEl?.querySelector<HTMLElement>('[data-testid="bot-message-bubble"]') ?? turnEl
+      if (!bubbleEl) return
+      const scrollerRect = scroller.getBoundingClientRect()
+      const bubbleRect = bubbleEl.getBoundingClientRect()
+      const topOffset = bubbleRect.top - scrollerRect.top + scroller.scrollTop
+      const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+      const desiredScrollTop = Math.max(
+        0,
+        Math.min(maxScrollTop, Math.round(topOffset - UNREAD_REVEAL_TOP_PADDING_PX)),
+      )
+      scroller.scrollTop = desiredScrollTop
+      lastKnownScrollTopRef.current = scroller.scrollTop
+      pinnedRef.current = maxScrollTop - scroller.scrollTop <= 1
+    }
+
+    scrollToTargetTop()
+
+    // Re-align once on the next animation frame in case layout height settles after first paint.
+    if (typeof requestAnimationFrame === 'function') {
+      if (flashRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(flashRafRef.current)
+      }
+      const expectedScrollTop = scroller?.scrollTop ?? 0
+      flashRafRef.current = requestAnimationFrame(() => {
+        flashRafRef.current = null
+        if (scroller && scroller.scrollTop === expectedScrollTop) {
+          scrollToTargetTop()
+        }
+      })
+    }
+
+    setFlashingTurnKeys(new Set(targetInfo.highlightKeys))
+    if (flashTimerRef.current !== null) {
+      clearTimeout(flashTimerRef.current)
+    }
+    flashTimerRef.current = setTimeout(() => {
+      flashTimerRef.current = null
+      setFlashingTurnKeys(new Set())
+    }, BOT_UNREAD_FLASH_DURATION_MS)
+
+    onConsumeUnreadReveal?.(unreadRevealRequest.nonce)
+  }, [
+    isBotSession,
+    unreadRevealRequest,
+    isSessionReady,
+    compactActivity,
+    messages,
+    toolOverlays,
+    chatRenderers,
+    expandedAllHistory,
+    maxInitialTurns,
+    onConsumeUnreadReveal,
+  ])
 
   useEffect(() => {
     const scroller = scrollerRef.current
@@ -260,6 +424,8 @@ export function MessageList({
                   onForkMessage,
                   onExecuteHook,
                   toolOverlays,
+                  isBotSession,
+                  flashingTurnKeys,
                   worktreeSetup,
                   onRetryWorktreeSetup,
                   onContinueAnywayWorktreeSetup,
@@ -270,6 +436,7 @@ export function MessageList({
                   expandedAllHistory,
                   onExpandAllHistory: () => setExpandedAllHistory(true),
                   maxVisibleTurns: maxInitialTurns,
+                  suppressPendingPlaceholder,
                   t,
                 },
               )
@@ -304,18 +471,26 @@ export function MessageList({
                     )}
                     {visibleMessages.map((message) => {
                       if (message.kind === 'compaction') {
-                        return <CompactionDivider key={message.id} />
+                        return isBotSession ? (
+                          <BotStatusBubble key={message.id}>
+                            <CompactionDivider />
+                          </BotStatusBubble>
+                        ) : (
+                          <CompactionDivider key={message.id} />
+                        )
                       }
                       // User message edit menus must escape the row's paint bounds.
                       const isUser = message.role === 'user'
                       const isPendingUser =
-                        isUser && Boolean((message as any).pendingStatus)
+                        isUser && Boolean((message as any).pendingStatus) && !isBotSession
+                      const isHighlighted = !isUser && flashingTurnKeys.has(message.id)
                       return (
                         <div
                           key={message.id}
+                          data-bot-turn-key={!isUser ? message.id : undefined}
                           className={cn(
                             '[contain-intrinsic-size:120px]',
-                            isUser ? 'overflow-visible' : '[content-visibility:auto]',
+                            isUser || isHighlighted ? 'overflow-visible' : '[content-visibility:auto]',
                             isPendingUser && 'py-1',
                           )}
                         >
@@ -340,6 +515,8 @@ export function MessageList({
                                 : undefined
                             }
                             toolOverlays={toolOverlays}
+                            isBotSession={isBotSession}
+                            highlightUnread={isHighlighted}
                           />
                         </div>
                       )
@@ -348,9 +525,21 @@ export function MessageList({
                 )
               })()}
           {!compactActivity && isCompacting ? (
-            <CompactionDivider pending />
+            isBotSession ? (
+              <BotStatusBubble>
+                <CompactionDivider pending />
+              </BotStatusBubble>
+            ) : (
+              <CompactionDivider pending />
+            )
           ) : null}
-          {!compactActivity ? buildStatus : null}
+          {!compactActivity && buildStatus ? (
+            isBotSession ? (
+              <BotStatusBubble>{buildStatus}</BotStatusBubble>
+            ) : (
+              buildStatus
+            )
+          ) : null}
           </div>
           <div
             ref={floatingInsetRef}
@@ -375,6 +564,7 @@ function renderCompactTurns(
     expandedAllHistory?: boolean
     onExpandAllHistory?: () => void
     maxVisibleTurns?: number
+    suppressPendingPlaceholder?: boolean
     t?: (key: string, options?: Record<string, unknown>) => string
   },
 ) {
@@ -438,7 +628,7 @@ function renderCompactTurns(
       return
     }
     if (turn.type === 'user') {
-      const isPendingUser = Boolean((turn.message as any).pendingStatus)
+      const isPendingUser = Boolean((turn.message as any).pendingStatus) && !handlers.isBotSession
       nodes.push(
         <div
           key={turn.message.id}
@@ -454,6 +644,7 @@ function renderCompactTurns(
             onRejectTool={handlers.onRejectTool}
             onEditMessage={handlers.onEditMessage}
             toolOverlays={handlers.toolOverlays}
+            isBotSession={handlers.isBotSession}
           />
         </div>,
       )
@@ -481,13 +672,23 @@ function renderCompactTurns(
       live && activeTurnStartedAt !== undefined
         ? { ...turn, startedAt: activeTurnStartedAt }
         : turn
+    const turnKey = compactAssistantTurnKey(turn)
+    const isHighlighted = Boolean(handlers.flashingTurnKeys?.has(turnKey))
     nodes.push(
-      <div key={compactAssistantTurnKey(turn)} className="[content-visibility:auto] [contain-intrinsic-size:120px]">
+      <div
+        key={turnKey}
+        data-bot-turn-key={turnKey}
+        className={cn(
+          '[contain-intrinsic-size:120px]',
+          isHighlighted ? 'overflow-visible' : '[content-visibility:auto]',
+        )}
+      >
         <CompactAssistantTurn
           turn={displayedTurn}
           live={live}
           compacting={isCompacting && index === activeAssistantTurnIndex}
           activityStatus={live ? buildStatus : null}
+          highlightUnread={isHighlighted}
           handlers={handlers}
         />
       </div>,
@@ -516,6 +717,7 @@ function renderCompactTurns(
     lastTurn?.type === 'user' && Boolean((lastTurn.message as any).pendingStatus)
 
   const needsPendingAssistantTurn =
+    !windowOptions?.suppressPendingPlaceholder &&
     isRunActive &&
     lastTurn?.type !== 'assistant' &&
     !lastTurnIsPendingUser &&
@@ -553,6 +755,8 @@ interface CompactTurnHandlers {
   onForkMessage?: (messageId: string) => void | Promise<void>
   onExecuteHook?: (messageId: string) => void | Promise<void>
   toolOverlays?: Readonly<Record<string, ToolLiveOverlay>>
+  isBotSession?: boolean
+  flashingTurnKeys?: ReadonlySet<string>
   worktreeSetup?: WorktreeSessionSetup
   onRetryWorktreeSetup?: () => void
   onContinueAnywayWorktreeSetup?: () => void
@@ -565,12 +769,14 @@ function CompactAssistantTurn({
   live,
   compacting,
   activityStatus,
+  highlightUnread = false,
   handlers,
 }: {
   turn: Extract<ChatTurn, { type: 'assistant' }>
   live: boolean
   compacting: boolean
   activityStatus?: React.ReactNode
+  highlightUnread?: boolean
   handlers: CompactTurnHandlers
 }) {
   const messages = assistantTurnMessages(turn)
@@ -605,6 +811,8 @@ function CompactAssistantTurn({
         }
         toolOverlays={handlers.toolOverlays}
         compactActivity
+        isBotSession={handlers.isBotSession}
+        highlightUnread={highlightUnread}
         activityStatus={activityStatus}
         collapsedText={
           last ? trailingAssistantText(last.parts, last.content) : undefined
@@ -619,6 +827,7 @@ function CompactAssistantTurn({
       last={last}
       compacting={compacting}
       activityStatus={activityStatus}
+      highlightUnread={highlightUnread}
       handlers={handlers}
     />
   )
@@ -703,6 +912,7 @@ function CompactAssistantTurnWithCompaction({
   last,
   compacting,
   activityStatus,
+  highlightUnread = false,
   handlers,
 }: {
   turn: Extract<ChatTurn, { type: 'assistant' }>
@@ -710,8 +920,10 @@ function CompactAssistantTurnWithCompaction({
   last: DisplayChatMessage | undefined
   compacting: boolean
   activityStatus?: React.ReactNode
+  highlightUnread?: boolean
   handlers: CompactTurnHandlers
 }) {
+  const chatRenderers = useChatRenderers()
   const [historyOpen, setHistoryOpen] = useState(
     () => merged.status === 'streaming',
   )
@@ -764,22 +976,38 @@ function CompactAssistantTurnWithCompaction({
     }
   }
 
-  return (
-    <div className="w-full text-[14px]">
-      <TurnHeader
-        startedAt={merged.createdAt}
-        completedAt={(merged as any).completedAt}
-        streaming={streaming}
-        status={merged.status}
-        interrupted={isInterrupted}
-        expanded={historyOpen}
-        pausedMs={(merged as any).pausedMs}
-        onToggle={
-          terminal && visible
-            ? () => setHistoryOpen((open) => !open)
-            : undefined
-        }
-      />
+  const isBotSession = Boolean(handlers.isBotSession)
+  const showTurnHeader = !isBotSession
+  const lastSection = sections[sections.length - 1]
+  const showTrailingBotProcessing =
+    isBotSession &&
+    streaming &&
+    !compacting &&
+    (lastSection === undefined ||
+      lastSection.type === 'compaction' ||
+      !hasVisibleBotBody(
+        lastSection.merged.parts,
+        lastSection.merged.content,
+        chatRenderers,
+      ))
+  const innerContent = (
+    <>
+      {showTurnHeader ? (
+        <TurnHeader
+          startedAt={merged.createdAt}
+          completedAt={(merged as any).completedAt}
+          streaming={streaming}
+          status={merged.status}
+          interrupted={isInterrupted}
+          expanded={historyOpen}
+          pausedMs={(merged as any).pausedMs}
+          onToggle={
+            terminal && visible
+              ? () => setHistoryOpen((open) => !open)
+              : undefined
+          }
+        />
+      ) : null}
       {showFull
         ? sections.map((section, index) => {
             if (section.type === 'compaction') {
@@ -812,6 +1040,8 @@ function CompactAssistantTurnWithCompaction({
                 }
                 toolOverlays={handlers.toolOverlays}
                 compactActivity
+                isBotSession={isBotSession}
+                suppressBotBubble={isBotSession}
                 suppressTurnHeader
                 forceExpanded
                 suppressActions={!isLast}
@@ -826,7 +1056,42 @@ function CompactAssistantTurnWithCompaction({
                 }
                 const isLast = index === lastMessagesSectionIndex
                 if (!isLast) {
-                  return null
+                  const standaloneParts = Array.isArray(section.merged.parts)
+                    ? (isBotSession
+                        ? section.merged.parts
+                        : expandNestedSubagentParts(
+                            section.merged.parts,
+                            handlers.toolOverlays,
+                          )
+                      ).filter(
+                        (part) =>
+                          part.type === 'tool_call' &&
+                          resolvePartGroupKey(part, chatRenderers) === 'standalone' &&
+                          (!isBotSession || isRenderableStandalonePart(part)),
+                      )
+                    : []
+                  if (standaloneParts.length === 0) {
+                    return null
+                  }
+                  return (
+                    <MessageItem
+                      key={section.merged.id}
+                      message={
+                        isBotSession
+                          ? { ...section.merged, content: '', parts: standaloneParts }
+                          : { ...section.merged, content: '' }
+                      }
+                      onApproveTool={handlers.onApproveTool}
+                      onRejectTool={handlers.onRejectTool}
+                      toolOverlays={handlers.toolOverlays}
+                      compactActivity
+                      isBotSession={isBotSession}
+                      suppressBotBubble={isBotSession}
+                      suppressTurnHeader
+                      suppressActions
+                      collapsedText=""
+                    />
+                  )
                 }
                 return (
                   <MessageItem
@@ -852,6 +1117,8 @@ function CompactAssistantTurnWithCompaction({
                     }
                     toolOverlays={handlers.toolOverlays}
                     compactActivity
+                    isBotSession={isBotSession}
+                    suppressBotBubble={isBotSession}
                     suppressTurnHeader
                     collapsedText={trailingAssistantText(
                       last?.parts,
@@ -863,9 +1130,37 @@ function CompactAssistantTurnWithCompaction({
             </>
           )}
       {compacting ? <CompactionDivider pending /> : null}
+      {showTrailingBotProcessing ? (
+        <BotProcessingIndicator className={sections.length > 0 ? 'mt-2' : undefined} />
+      ) : null}
       {activityStatus}
-    </div>
+    </>
   )
+
+  if (isBotSession) {
+    const hasAssistantMessages = lastMessagesSectionIndex !== -1
+    const hasVisibleBotContent =
+      hasVisibleBotBody(merged.parts, merged.content, chatRenderers) ||
+      merged.status === 'error'
+    return (
+      <BotMessageBubble
+        timestamp={
+          hasAssistantMessages && hasVisibleBotContent
+            ? resolveBotMessageTimestamp(merged)
+            : undefined
+        }
+        highlightUnread={highlightUnread}
+      >
+        {innerContent}
+      </BotMessageBubble>
+    )
+  }
+
+  return <div className="w-full text-[14px]">{innerContent}</div>
+}
+
+function BotStatusBubble({ children }: { children: ReactNode }) {
+  return <BotMessageBubble>{children}</BotMessageBubble>
 }
 
 function findLastUserMessage(
@@ -894,4 +1189,142 @@ function pendingAssistantStartedAt(turns: readonly ChatTurn[]): number {
     if (turn?.type === 'assistant') return turn.startedAt
   }
   return Date.now()
+}
+
+function escapeCssAttributeValue(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+}
+
+function isVisibleBotAssistantMessage(
+  message: DisplayChatMessage,
+  _toolOverlays?: Readonly<Record<string, ToolLiveOverlay>>,
+  chatRenderers?: readonly any[],
+): boolean {
+  if (message.role !== 'assistant') return false
+  if (message.status === 'streaming' || message.status === 'error') return true
+  return hasVisibleBotBody(message.parts, message.content, chatRenderers)
+}
+
+function isVisibleBotAssistantTurn(
+  turn: Extract<ChatTurn, { type: 'assistant' }>,
+  _toolOverlays?: Readonly<Record<string, ToolLiveOverlay>>,
+  chatRenderers?: readonly any[],
+): boolean {
+  if (turn.items.some((item) => item.type === 'compaction')) return true
+  const messages = assistantTurnMessages(turn)
+  if (messages.length === 0) return false
+  const merged = mergeAssistantTurn(messages, turn.startedAt, false, turn.pausedMs)
+  if (merged.status === 'streaming' || merged.status === 'error') return true
+  return hasVisibleBotBody(merged.parts, merged.content, chatRenderers)
+}
+
+export function findLastVisibleBotAssistantMessageId(
+  messages: readonly DisplayMessage[],
+  toolOverlays?: Readonly<Record<string, ToolLiveOverlay>>,
+  chatRenderers?: readonly any[],
+): string | undefined {
+  const turns = groupChatTurns(messages)
+  for (let index = turns.length - 1; index >= 0; index -= 1) {
+    const turn = turns[index]
+    if (!turn || turn.type !== 'assistant') continue
+    if (!isVisibleBotAssistantTurn(turn, toolOverlays, chatRenderers)) continue
+    const turnMessages = assistantTurnMessages(turn)
+    const last = turnMessages[turnMessages.length - 1]
+    if (last?.id) return last.id
+  }
+  return undefined
+}
+
+interface UnreadBotRevealTargets {
+  firstIndex: number
+  scrollTargetKey: string
+  highlightKeys: string[]
+}
+
+function resolveUnreadBotRevealTargets(
+  turns: readonly ChatTurn[],
+  afterMessageId: string | undefined,
+  toolOverlays?: Readonly<Record<string, ToolLiveOverlay>>,
+  chatRenderers?: readonly any[],
+): UnreadBotRevealTargets | null {
+  const visibleTurns: Array<{ index: number; key: string; messageIds: Set<string> }> = []
+  let anchorTurnIndex = -1
+
+  for (let index = 0; index < turns.length; index += 1) {
+    const turn = turns[index]
+    if (!turn || turn.type !== 'assistant') continue
+    const turnMessages = assistantTurnMessages(turn)
+    const messageIds = new Set(turnMessages.map((msg) => msg.id))
+    if (afterMessageId && messageIds.has(afterMessageId)) {
+      anchorTurnIndex = index
+    }
+    if (isVisibleBotAssistantTurn(turn, toolOverlays, chatRenderers)) {
+      visibleTurns.push({
+        index,
+        key: compactAssistantTurnKey(turn),
+        messageIds,
+      })
+    }
+  }
+
+  if (visibleTurns.length === 0) return null
+
+  if (anchorTurnIndex >= 0) {
+    const newerTurns = visibleTurns.filter((item) => item.index > anchorTurnIndex)
+    if (newerTurns.length > 0) {
+      return {
+        firstIndex: newerTurns[0].index,
+        scrollTargetKey: newerTurns[0].key,
+        highlightKeys: [newerTurns[0].key],
+      }
+    }
+  }
+
+  const latest = visibleTurns[visibleTurns.length - 1]
+  return {
+    firstIndex: latest.index,
+    scrollTargetKey: latest.key,
+    highlightKeys: [latest.key],
+  }
+}
+
+function resolveNonCompactUnreadBotRevealTargets(
+  messages: readonly DisplayMessage[],
+  afterMessageId: string | undefined,
+  toolOverlays?: Readonly<Record<string, ToolLiveOverlay>>,
+  chatRenderers?: readonly any[],
+): UnreadBotRevealTargets | null {
+  const visibleMessages: Array<{ index: number; key: string }> = []
+  let anchorIndex = -1
+
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]
+    if (!message || message.kind !== 'message' || message.role !== 'assistant') continue
+    if (afterMessageId && message.id === afterMessageId) {
+      anchorIndex = index
+    }
+    if (isVisibleBotAssistantMessage(message, toolOverlays, chatRenderers)) {
+      visibleMessages.push({ index, key: message.id })
+    }
+  }
+
+  if (visibleMessages.length === 0) return null
+
+  if (anchorIndex >= 0) {
+    const newer = visibleMessages.filter((item) => item.index > anchorIndex)
+    if (newer.length > 0) {
+      return {
+        firstIndex: newer[0].index,
+        scrollTargetKey: newer[0].key,
+        highlightKeys: [newer[0].key],
+      }
+    }
+  }
+
+  const latest = visibleMessages[visibleMessages.length - 1]
+  return {
+    firstIndex: latest.index,
+    scrollTargetKey: latest.key,
+    highlightKeys: [latest.key],
+  }
 }
