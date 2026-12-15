@@ -18,6 +18,167 @@ const INTERNAL_VISIBLE_TOOL_NAMES = new Set<string>([
     'bot_notify_user',
     'ask',
 ])
+const INTERACTIVE_VISIBLE_TOOL_NAMES = new Set<string>(['ask'])
+
+export function isBotInternalVisibleToolName(toolName: string): boolean {
+    return INTERNAL_VISIBLE_TOOL_NAMES.has(toolName)
+}
+
+/**
+ * Returns true for user-facing Bot tools that block waiting for user interaction
+ * (so remote mirrors should surface unread immediately when execution begins).
+ */
+export function isBotInteractiveVisibleToolName(toolName: string): boolean {
+    return INTERACTIVE_VISIBLE_TOOL_NAMES.has(toolName)
+}
+
+function extractNonEmptyString(record: Record<string, unknown> | undefined, keys: readonly string[]): string {
+    if (!record) return ''
+    for (const key of keys) {
+        const value = record[key]
+        if (typeof value === 'string') {
+            const trimmed = value.trim()
+            if (trimmed.length > 0) return trimmed
+        }
+    }
+    return ''
+}
+
+export function extractVisibleBotToolDisplayText(
+    toolName: string,
+    args: unknown,
+    details?: unknown,
+): string {
+    if (!INTERNAL_VISIBLE_TOOL_NAMES.has(toolName)) return ''
+    const detailsRecord =
+        details && typeof details === 'object' && !Array.isArray(details)
+            ? (details as Record<string, unknown>)
+            : undefined
+    const argsRecord =
+        args && typeof args === 'object' && !Array.isArray(args)
+            ? (args as Record<string, unknown>)
+            : undefined
+    if (toolName === 'bot_notify_user') {
+        return (
+            extractNonEmptyString(detailsRecord, ['message']) ||
+            extractNonEmptyString(argsRecord, ['message'])
+        )
+    }
+    if (toolName === 'ask') {
+        const questionKeys = ['question', 'prompt', 'query', 'text'] as const
+        return (
+            extractNonEmptyString(detailsRecord, questionKeys) ||
+            extractNonEmptyString(argsRecord, questionKeys)
+        )
+    }
+    return ''
+}
+
+export function hasRenderableVisibleBotToolArgs(
+    toolName: string,
+    args: unknown,
+    details?: unknown,
+): boolean {
+    return extractVisibleBotToolDisplayText(toolName, args, details).length > 0
+}
+
+/**
+ * Returns true when an assistant entry produces directly rendered visible text
+ * or visible error text (excluding unexecuted tool calls).
+ */
+export function hasVisibleBotAssistantTextOrError(entry: AssistantEntry): boolean {
+    if (entry.visibility === 'internal') return false
+    if (typeof entry.errorMessage === 'string' && entry.errorMessage.trim().length > 0) {
+        return true
+    }
+    return entry.content.some(
+        (block) => block.type === 'text' && block.text.trim().length > 0,
+    )
+}
+
+/**
+ * Returns true when an assistant entry produces user-visible content in a Bot session:
+ * non-empty visible text, visible error text, or a renderable user-facing tool call
+ * (bot_notify_user / ask). Purely internal or tool-only background activity returns false.
+ */
+export function hasVisibleBotAssistantEntryContent(entry: AssistantEntry): boolean {
+    if (hasVisibleBotAssistantTextOrError(entry)) return true
+    const allowToolCalls = entry.status !== 'aborted' && entry.status !== 'error'
+    if (!allowToolCalls) return false
+    return entry.content.some(
+        (block) =>
+            block.type === 'toolCall' &&
+            hasRenderableVisibleBotToolArgs(block.name, block.arguments),
+    )
+}
+
+/**
+ * Captures a stable signature map of user-visible Bot assistant messages so callers
+ * can detect whether a run actually sent new dialog content to the user.
+ */
+export function snapshotVisibleBotReplies(
+    entries: readonly ConversationEntry[],
+): Map<string, string> {
+    const projected = projectConversation([...entries], { isBotSession: true })
+    const snapshot = new Map<string, string>()
+    for (const item of projected) {
+        if (item.kind !== 'message' || item.role !== 'assistant') continue
+        const visibleParts: string[] = []
+        for (const part of item.parts ?? []) {
+            if (part.type === 'text') {
+                const trimmed = part.text.trim()
+                if (trimmed.length > 0) {
+                    visibleParts.push(`t:${trimmed}`)
+                }
+            } else if (
+                part.type === 'tool_call' &&
+                part.status !== 'error' &&
+                part.status !== 'aborted' &&
+                part.status !== 'rejected'
+            ) {
+                const displayText = extractVisibleBotToolDisplayText(
+                    part.name,
+                    part.args,
+                    part.details,
+                )
+                if (displayText.length > 0) {
+                    visibleParts.push(`c:${part.id}:${part.name}:${displayText}`)
+                }
+            }
+        }
+        const fallbackText =
+            visibleParts.length === 0 && typeof item.content === 'string'
+                ? item.content.trim()
+                : ''
+        const errorText =
+            typeof item.errorMessage === 'string' ? item.errorMessage.trim() : ''
+        if (visibleParts.length === 0 && !fallbackText && !errorText) {
+            continue
+        }
+        snapshot.set(
+            item.id,
+            JSON.stringify({ parts: visibleParts, fallbackText, errorText }),
+        )
+    }
+    return snapshot
+}
+
+/**
+ * Returns true when `entries` contain any newly added or updated user-visible Bot
+ * assistant reply compared against a pre-run `before` snapshot.
+ */
+export function hasNewVisibleBotReply(
+    before: ReadonlyMap<string, string>,
+    entries: readonly ConversationEntry[],
+): boolean {
+    const after = snapshotVisibleBotReplies(entries)
+    for (const [id, signature] of after) {
+        if (before.get(id) !== signature) {
+            return true
+        }
+    }
+    return false
+}
 
 // Canonical opening sentences for legacy Bot wakeup prompts that lost visibility metadata on earlier reloads.
 const LEGACY_BOT_WAKEUP_OPENINGS = [

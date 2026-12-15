@@ -121,6 +121,22 @@ export const askAgentEntry = definePluginEntry({
                                 return false
                             }
                         },
+                        getCurrentSessionId: () => {
+                            try {
+                                const sessionService = context.getService?.(SessionServiceToken)
+                                return sessionService?.getCurrentSessionId?.() ?? null
+                            } catch {
+                                return null
+                            }
+                        },
+                        markSessionUnread: (sessionId: string, unread: boolean) => {
+                            try {
+                                const sessionService = context.getService?.(SessionServiceToken)
+                                sessionService?.markUnread?.(sessionId, unread)
+                            } catch {
+                                // Ignore unread failures in isolated test contexts
+                            }
+                        },
                     }),
             },
         })

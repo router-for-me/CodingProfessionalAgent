@@ -49,6 +49,13 @@ import type {
 import type { Skill, PromptTemplate } from '@cpa/plugin-sdk'
 import { useMessageStore } from '@/stores/messageStore'
 import {
+    hasNewVisibleBotReply,
+    hasRenderableVisibleBotToolArgs,
+    hasVisibleBotAssistantTextOrError,
+    isBotInteractiveVisibleToolName,
+    snapshotVisibleBotReplies,
+} from '@/features/agent-runtime/session/projection'
+import {
     allowPreRunSessionFlush,
     deleteSessionEntries,
     ensureSessionLoaded,
@@ -58,6 +65,7 @@ import {
     hasPendingSessionMetadata,
     recordDeferredRemoteSessionMetadata,
     schedulePersist,
+    syncBotSessionUnreadMeta,
     awaitSessionWakeBarrier,
     withSuppressedPersistence,
 } from '@/application/services/persistenceService'
@@ -456,12 +464,56 @@ const hostBindings = new WeakSet<AgentService>()
 const nativeBindings = new WeakSet<AgentService>()
 const nativeUnsubscribes = new WeakMap<AgentService, () => void>()
 
+function isActivelyViewingSession(sessionId: string): boolean {
+    if (useSessionStore.getState().currentSessionId === sessionId) return true
+    return typeof window !== 'undefined' && getHashRoutePathname() === `/chat/${sessionId}`
+}
+
+interface BotReplyBaselineTracker {
+    refreshIfViewing: () => void
+    hasUnreadReply: (entries: readonly ConversationEntry[]) => boolean
+    dispose: () => void
+}
+
+function createBotReplyBaselineTracker(sessionId: string): BotReplyBaselineTracker {
+    let baseline = snapshotVisibleBotReplies(useMessageStore.getState().getEntries(sessionId))
+    let prevCurrentId = useSessionStore.getState().currentSessionId
+    const refresh = () => {
+        baseline = snapshotVisibleBotReplies(useMessageStore.getState().getEntries(sessionId))
+    }
+    const refreshIfViewing = () => {
+        if (isActivelyViewingSession(sessionId)) {
+            refresh()
+        }
+    }
+    const unsubscribe = useSessionStore.subscribe((state) => {
+        const nextCurrentId = state.currentSessionId
+        if (nextCurrentId !== prevCurrentId) {
+            // Capture everything the user saw upon entering or right before leaving the Bot session.
+            if (nextCurrentId === sessionId || prevCurrentId === sessionId) {
+                refresh()
+            }
+            prevCurrentId = nextCurrentId
+        }
+    })
+    return {
+        refreshIfViewing,
+        hasUnreadReply: (entries) => hasNewVisibleBotReply(baseline, entries),
+        dispose: () => {
+            unsubscribe()
+        },
+    }
+}
+
 function bindNativeSync(service: AgentService): void {
     if (nativeBindings.has(service)) return
     nativeBindings.add(service)
 
     const adapter = createAgentEventAdapter(useMessageStore)
     const rt = getRuntime(service)
+    // Tracks interactive Bot tool calls (e.g. ask) that provisionally marked an unread
+    // session so an immediate validation/execution error rolls back the local unread flag.
+    const provisionalRemoteUnreadTools = new Map<string, Set<string>>()
 
     const unsubscribe = subscribeHostNativeEvents((nativeEvent) => {
         if (!nativeEvent || !nativeEvent.kind || !nativeEvent.data) return
@@ -487,10 +539,20 @@ function bindNativeSync(service: AgentService): void {
                 if (rt.deletedSessionIds.has(parsed.sessionId) || rt.deletedSessionIds.has(eventSessionId)) {
                     return
                 }
+                const currentSessionId = useSessionStore.getState().currentSessionId
+                const isCurrentSession = currentSessionId === parsed.sessionId
                 if (event.type === 'error' && isEnhancementFailure(event.preflightCode)) {
                     withSuppressedPersistence(() => {
                         adapter.apply(event)
                         recordEnhancementFailure(event)
+                        if (!isCurrentSession) {
+                            const targetSession = useSessionStore
+                                .getState()
+                                .sessions.find((s) => s.id === parsed.sessionId)
+                            if (targetSession?.botId) {
+                                useSessionStore.getState().markUnread(parsed.sessionId!, 'error')
+                            }
+                        }
                     })
                     const activeRun = useSessionRunStore.getState().activeRuns[parsed.sessionId]
                     if (activeRun?.clientId === 'browser-local' && activeRun.runId.startsWith('delegated-')) {
@@ -499,8 +561,100 @@ function bindNativeSync(service: AgentService): void {
                     useUiStore.getState().pushToast(String(i18n.t(`agent.preflight.${event.preflightCode}`, { defaultValue: event.message })))
                     return
                 }
-                const currentSessionId = useSessionStore.getState().currentSessionId
-                const isCurrentSession = currentSessionId === parsed.sessionId
+                if (!isCurrentSession) {
+                    const targetSession = useSessionStore
+                        .getState()
+                        .sessions.find((s) => s.id === parsed.sessionId)
+                    if (targetSession?.botId) {
+                        if (
+                            event.type === 'assistant-end' &&
+                            hasVisibleBotAssistantTextOrError(event.entry)
+                        ) {
+                            provisionalRemoteUnreadTools.delete(parsed.sessionId)
+                            const isVisibleError =
+                                event.entry.status === 'error' ||
+                                Boolean(
+                                    typeof event.entry.errorMessage === 'string' &&
+                                        event.entry.errorMessage.trim().length > 0,
+                                )
+                            if (isVisibleError) {
+                                withSuppressedPersistence(() => {
+                                    useSessionStore.getState().markUnread(parsed.sessionId!, 'error')
+                                })
+                            } else if (targetSession.unread !== 'error') {
+                                withSuppressedPersistence(() => {
+                                    useSessionStore.getState().markUnread(parsed.sessionId!, true)
+                                })
+                            }
+                        } else if (
+                            event.type === 'tool-start' &&
+                            isBotInteractiveVisibleToolName(event.toolName) &&
+                            hasRenderableVisibleBotToolArgs(event.toolName, event.args) &&
+                            targetSession.unread !== 'error'
+                        ) {
+                            if (!targetSession.unread && event.toolCallId) {
+                                let pending = provisionalRemoteUnreadTools.get(parsed.sessionId)
+                                if (!pending) {
+                                    pending = new Set()
+                                    provisionalRemoteUnreadTools.set(parsed.sessionId, pending)
+                                }
+                                pending.add(event.toolCallId)
+                            }
+                            withSuppressedPersistence(() => {
+                                useSessionStore.getState().markUnread(parsed.sessionId!, true)
+                            })
+                        } else if (event.type === 'tool-end') {
+                            const failed = Boolean(
+                                event.isError ||
+                                    event.result?.isError ||
+                                    event.entry?.isError,
+                            )
+                            const pending = provisionalRemoteUnreadTools.get(parsed.sessionId)
+                            if (failed) {
+                                if (pending && event.toolCallId && pending.delete(event.toolCallId)) {
+                                    if (pending.size === 0) {
+                                        provisionalRemoteUnreadTools.delete(parsed.sessionId)
+                                        const manuallyUnread = useSessionStore
+                                            .getState()
+                                            .manuallyMarkedUnreadSessionIds.includes(parsed.sessionId)
+                                        if (targetSession.unread === true && !manuallyUnread) {
+                                            withSuppressedPersistence(() => {
+                                                useSessionStore.getState().markRead(parsed.sessionId!)
+                                            })
+                                        }
+                                    }
+                                }
+                            } else {
+                                if (pending && event.toolCallId && pending.has(event.toolCallId)) {
+                                    // Provisional interactive tool succeeded; clear tracking so a later failed call can roll back cleanly.
+                                    provisionalRemoteUnreadTools.delete(parsed.sessionId)
+                                }
+                                const deliveredDetails =
+                                    event.result?.displayMetadata ??
+                                    event.entry?.displayMetadata ??
+                                    event.result?.details
+                                if (
+                                    hasRenderableVisibleBotToolArgs(
+                                        event.toolName,
+                                        undefined,
+                                        deliveredDetails,
+                                    )
+                                ) {
+                                    provisionalRemoteUnreadTools.delete(parsed.sessionId)
+                                    if (targetSession.unread !== 'error') {
+                                        withSuppressedPersistence(() => {
+                                            useSessionStore.getState().markUnread(parsed.sessionId!, true)
+                                        })
+                                    }
+                                }
+                            }
+                        } else if (event.type === 'agent-end') {
+                            provisionalRemoteUnreadTools.delete(parsed.sessionId)
+                        }
+                    }
+                } else {
+                    provisionalRemoteUnreadTools.delete(parsed.sessionId)
+                }
                 const isKnownSubAgent = useSubAgentStore
                     .getState()
                     .agents.some(
@@ -536,12 +690,23 @@ function bindNativeSync(service: AgentService): void {
                     if (rt.deletedSessionIds.has(sessionItem.id)) {
                         return
                     }
+                    const isViewingUnreadBot = Boolean(
+                        sessionItem.botId &&
+                            sessionItem.unread &&
+                            isActivelyViewingSession(sessionItem.id) &&
+                            !useSessionStore
+                                .getState()
+                                .manuallyMarkedUnreadSessionIds.includes(sessionItem.id),
+                    )
                     if (!hasPendingSessionMetadata(sessionItem.id)) {
                         withSuppressedPersistence(() => {
                             useSessionStore.getState().upsertRemoteSession(sessionItem)
                         })
                     } else {
                         recordDeferredRemoteSessionMetadata(sessionItem)
+                    }
+                    if (isViewingUnreadBot) {
+                        syncBotSessionUnreadMeta(sessionItem.id, false)
                     }
                 }
             } catch {
@@ -5427,6 +5592,14 @@ export function useAgentStream(
                 }
 
                 const isSilentInternalTurn = payload.turnVisibility === 'internal'
+                const isBotRunSession = Boolean(
+                    payload.botId ||
+                        useSessionStore.getState().sessions.find((s) => s.id === boundSessionId)?.botId,
+                )
+                const botReplyTracker =
+                    isBotRunSession && !isSilentInternalTurn
+                        ? createBotReplyBaselineTracker(boundSessionId!)
+                        : null
 
                 // Background lifecycle — callers may navigate immediately after accept.
                 void (async () => {
@@ -5531,6 +5704,7 @@ export function useAgentStream(
                                 )
                             }
                             const applyResult = adapter.apply(event)
+                            botReplyTracker?.refreshIfViewing()
                             scheduleFromUrgency(applyResult.urgency)
                             const currentFlight = rt.runs.get(boundSessionId!)
                             if (currentFlight && currentFlight.flightToken === token) {
@@ -5587,6 +5761,9 @@ export function useAgentStream(
                                 schedulePersist(true)
                                 if (boundSessionId !== useSessionStore.getState().currentSessionId && typeof window !== 'undefined' && getHashRoutePathname() !== `/chat/${boundSessionId}`) {
                                     useSessionStore.getState().markUnread(boundSessionId!, 'error')
+                                    if (isBotRunSession) {
+                                        syncBotSessionUnreadMeta(boundSessionId!, 'error')
+                                    }
                                 }
                                 const errorToast =
                                     error instanceof AgentPreflightError
@@ -5615,6 +5792,7 @@ export function useAgentStream(
                                 runId: boundRunId,
                             })
                         }
+                        botReplyTracker?.dispose()
                         if (
                             !isSilentInternalTurn &&
                             !isDeleted &&
@@ -5623,8 +5801,27 @@ export function useAgentStream(
                             getHashRoutePathname() !== `/chat/${boundSessionId}`
                         ) {
                             const session = useSessionStore.getState().sessions.find((s) => s.id === boundSessionId)
-                            if (session && session.unread !== 'error') {
-                                useSessionStore.getState().markUnread(boundSessionId!, true)
+                            const isBotTarget = isBotRunSession || Boolean(session?.botId)
+                            const hasNewBotDialogContent =
+                                !isBotTarget ||
+                                (botReplyTracker
+                                    ? botReplyTracker.hasUnreadReply(
+                                          useMessageStore.getState().getEntries(boundSessionId!),
+                                      )
+                                    : hasNewVisibleBotReply(
+                                          new Map(),
+                                          useMessageStore.getState().getEntries(boundSessionId!),
+                                      ))
+                            if (session && hasNewBotDialogContent) {
+                                if (isBotTarget && hasError) {
+                                    useSessionStore.getState().markUnread(boundSessionId!, 'error')
+                                    syncBotSessionUnreadMeta(boundSessionId!, 'error')
+                                } else if (session.unread !== 'error') {
+                                    useSessionStore.getState().markUnread(boundSessionId!, true)
+                                    if (isBotTarget) {
+                                        syncBotSessionUnreadMeta(boundSessionId!, true)
+                                    }
+                                }
                             }
                         }
                         void getHostBridge()?.SessionBroadcastRunStatus(
@@ -6514,6 +6711,15 @@ export function useAgentStream(
             const adapter = createAgentEventAdapter(useMessageStore)
             const boundSessionId = sessionId
             const boundRunId = runId
+            const isBotResumeSession = Boolean(
+                runPolicy?.botId ||
+                    session.botId ||
+                    useSessionStore.getState().sessions.find((s) => s.id === boundSessionId)?.botId,
+            )
+            const botReplyTracker =
+                isBotResumeSession && !isSilentInternalTurn
+                    ? createBotReplyBaselineTracker(boundSessionId)
+                    : null
             streamStarted = true
 
             void getHostBridge()?.SessionBroadcastRunStatus(
@@ -6617,6 +6823,7 @@ export function useAgentStream(
                             )
                         }
                         const applyResult = adapter.apply(event)
+                        botReplyTracker?.refreshIfViewing()
                         scheduleFromUrgency(applyResult.urgency)
                         const currentFlight = rt.runs.get(boundSessionId)
                         if (currentFlight && currentFlight.flightToken === token) {
@@ -6666,6 +6873,9 @@ export function useAgentStream(
                             schedulePersist(true)
                             if (boundSessionId !== useSessionStore.getState().currentSessionId && typeof window !== 'undefined' && getHashRoutePathname() !== `/chat/${boundSessionId}`) {
                                 useSessionStore.getState().markUnread(boundSessionId, 'error')
+                                if (isBotResumeSession) {
+                                    syncBotSessionUnreadMeta(boundSessionId, 'error')
+                                }
                             }
                             const errorToast =
                                 error instanceof AgentPreflightError
@@ -6695,10 +6905,30 @@ export function useAgentStream(
                             runId: boundRunId,
                         })
                     }
+                    botReplyTracker?.dispose()
                     if (!isSilentInternalTurn && !isDeleted && boundSessionId !== useSessionStore.getState().currentSessionId && typeof window !== 'undefined' && getHashRoutePathname() !== `/chat/${boundSessionId}`) {
                         const session = useSessionStore.getState().sessions.find((s) => s.id === boundSessionId)
-                        if (session && session.unread !== 'error') {
-                            useSessionStore.getState().markUnread(boundSessionId, true)
+                        const isBotTarget = isBotResumeSession || Boolean(session?.botId)
+                        const hasNewBotDialogContent =
+                            !isBotTarget ||
+                            (botReplyTracker
+                                ? botReplyTracker.hasUnreadReply(
+                                      useMessageStore.getState().getEntries(boundSessionId),
+                                  )
+                                : hasNewVisibleBotReply(
+                                      new Map(),
+                                      useMessageStore.getState().getEntries(boundSessionId),
+                                  ))
+                        if (session && hasNewBotDialogContent) {
+                            if (isBotTarget && hasError) {
+                                useSessionStore.getState().markUnread(boundSessionId, 'error')
+                                syncBotSessionUnreadMeta(boundSessionId, 'error')
+                            } else if (session.unread !== 'error') {
+                                useSessionStore.getState().markUnread(boundSessionId, true)
+                                if (isBotTarget) {
+                                    syncBotSessionUnreadMeta(boundSessionId, true)
+                                }
+                            }
                         }
                     }
                     void getHostBridge()?.SessionBroadcastRunStatus(

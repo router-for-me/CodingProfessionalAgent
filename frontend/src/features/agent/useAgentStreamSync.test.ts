@@ -7961,4 +7961,345 @@ describe('useAgentStreamSync', () => {
 
         desktopHook.unmount()
     })
+
+    it('Mirror mode marks a background Bot session unread only on user-visible Bot stream events (ignoring silent internal runs)', async () => {
+        const botSessionId = 'remote-bot-sess-1'
+        const otherSessionId = 'remote-other-sess-1'
+
+        useSessionStore.setState({
+            sessions: [
+                {
+                    id: botSessionId,
+                    title: 'Remote Bot',
+                    botId: 'bot-remote-1',
+                    pinned: false,
+                    createdAt: Date.now(),
+                    updatedAt: Date.now(),
+                },
+                {
+                    id: otherSessionId,
+                    title: 'Current Chat',
+                    pinned: false,
+                    createdAt: Date.now(),
+                    updatedAt: Date.now(),
+                },
+            ],
+            currentSessionId: otherSessionId,
+        })
+
+        const hook = renderHook(() => useAgentStream(), {
+            wrapper: createWrapper(service),
+        })
+        const emitNative = nativeEventListeners[nativeEventListeners.length - 1]!
+
+        // 1. Silent internal assistant-end (no bot_notify_user / ask) -> MUST NOT mark unread
+        act(() => {
+            emitNative({
+                kind: 'session:stream-event',
+                data: JSON.stringify({
+                    sessionId: botSessionId,
+                    runId: 'remote-bot-run-1',
+                    event: {
+                        type: 'assistant-end',
+                        sessionId: botSessionId,
+                        runId: 'remote-bot-run-1',
+                        entry: {
+                            id: 'a-remote-internal',
+                            sessionId: botSessionId,
+                            createdAt: 1000,
+                            kind: 'assistant',
+                            visibility: 'internal',
+                            content: [{ type: 'text', text: 'Silent check ok' }],
+                            stopReason: 'stop',
+                            status: 'done',
+                        },
+                    },
+                }),
+            })
+        })
+        expect(useSessionStore.getState().sessions.find((s) => s.id === botSessionId)?.unread).toBeUndefined()
+
+        // 1b. Silent internal error (assistant-end visibility=internal + error event) -> MUST NOT mark unread
+        act(() => {
+            emitNative({
+                kind: 'session:stream-event',
+                data: JSON.stringify({
+                    sessionId: botSessionId,
+                    runId: 'remote-bot-run-1b',
+                    event: {
+                        type: 'assistant-end',
+                        sessionId: botSessionId,
+                        runId: 'remote-bot-run-1b',
+                        entry: {
+                            id: 'a-remote-internal-err',
+                            sessionId: botSessionId,
+                            createdAt: 1050,
+                            kind: 'assistant',
+                            visibility: 'internal',
+                            content: [],
+                            stopReason: 'error',
+                            status: 'error',
+                            errorMessage: '503 Service Unavailable',
+                        },
+                    },
+                }),
+            })
+            emitNative({
+                kind: 'session:stream-event',
+                data: JSON.stringify({
+                    sessionId: botSessionId,
+                    runId: 'remote-bot-run-1b',
+                    event: {
+                        type: 'error',
+                        sessionId: botSessionId,
+                        runId: 'remote-bot-run-1b',
+                        message: '503 Service Unavailable',
+                    },
+                }),
+            })
+        })
+        expect(useSessionStore.getState().sessions.find((s) => s.id === botSessionId)?.unread).toBeUndefined()
+
+        // 2. Hidden internal tool-start -> MUST NOT mark unread
+        act(() => {
+            emitNative({
+                kind: 'session:stream-event',
+                data: JSON.stringify({
+                    sessionId: botSessionId,
+                    runId: 'remote-bot-run-1',
+                    event: {
+                        type: 'tool-start',
+                        sessionId: botSessionId,
+                        runId: 'remote-bot-run-1',
+                        toolCallId: 'tc-timer-1',
+                        toolName: 'bot_set_timer',
+                        args: { delay_seconds: 300 },
+                    },
+                }),
+            })
+        })
+        expect(useSessionStore.getState().sessions.find((s) => s.id === botSessionId)?.unread).toBeUndefined()
+
+        // 3. bot_notify_user tool-start or failed tool-end MUST NOT mark unread; only successful tool-end with displayMetadata marks unread
+        act(() => {
+            emitNative({
+                kind: 'session:stream-event',
+                data: JSON.stringify({
+                    sessionId: botSessionId,
+                    runId: 'remote-bot-run-2',
+                    event: {
+                        type: 'tool-start',
+                        sessionId: botSessionId,
+                        runId: 'remote-bot-run-2',
+                        toolCallId: 'tc-notify-fail',
+                        toolName: 'bot_notify_user',
+                        args: { message: 'Failed delivery' },
+                    },
+                }),
+            })
+            emitNative({
+                kind: 'session:stream-event',
+                data: JSON.stringify({
+                    sessionId: botSessionId,
+                    runId: 'remote-bot-run-2',
+                    event: {
+                        type: 'tool-end',
+                        sessionId: botSessionId,
+                        runId: 'remote-bot-run-2',
+                        toolCallId: 'tc-notify-fail',
+                        toolName: 'bot_notify_user',
+                        isError: true,
+                        result: { content: [{ type: 'text', text: 'aborted' }], isError: true },
+                    },
+                }),
+            })
+        })
+        expect(useSessionStore.getState().sessions.find((s) => s.id === botSessionId)?.unread).toBeUndefined()
+
+        act(() => {
+            emitNative({
+                kind: 'session:stream-event',
+                data: JSON.stringify({
+                    sessionId: botSessionId,
+                    runId: 'remote-bot-run-2',
+                    event: {
+                        type: 'tool-end',
+                        sessionId: botSessionId,
+                        runId: 'remote-bot-run-2',
+                        toolCallId: 'tc-notify-1',
+                        toolName: 'bot_notify_user',
+                        isError: false,
+                        result: {
+                            content: [{ type: 'text', text: 'Notification delivered to the user.' }],
+                            displayMetadata: {
+                                kind: 'bot_user_notification',
+                                message: 'Disk usage above 90%',
+                                notifySystem: true,
+                            },
+                            isError: false,
+                        },
+                    },
+                }),
+            })
+        })
+        expect(useSessionStore.getState().sessions.find((s) => s.id === botSessionId)?.unread).toBe(true)
+
+        // 3b. Successful interactive ask clears provisional tracking so a subsequent failed ask still rolls back cleanly
+        useSessionStore.getState().markRead(botSessionId)
+        act(() => {
+            emitNative({
+                kind: 'session:stream-event',
+                data: JSON.stringify({
+                    sessionId: botSessionId,
+                    runId: 'remote-bot-run-2a',
+                    event: {
+                        type: 'tool-start',
+                        sessionId: botSessionId,
+                        runId: 'remote-bot-run-2a',
+                        toolCallId: 'tc-ask-ok',
+                        toolName: 'ask',
+                        args: { question: 'Approve?' },
+                    },
+                }),
+            })
+            emitNative({
+                kind: 'session:stream-event',
+                data: JSON.stringify({
+                    sessionId: botSessionId,
+                    runId: 'remote-bot-run-2a',
+                    event: {
+                        type: 'tool-end',
+                        sessionId: botSessionId,
+                        runId: 'remote-bot-run-2a',
+                        toolCallId: 'tc-ask-ok',
+                        toolName: 'ask',
+                        isError: false,
+                        result: { content: [{ type: 'text', text: 'Yes' }], details: 'Yes', isError: false },
+                    },
+                }),
+            })
+        })
+        expect(useSessionStore.getState().sessions.find((s) => s.id === botSessionId)?.unread).toBe(true)
+
+        // Interactive ask marks unread on tool-start, and rolls back if tool-end fails immediately
+        useSessionStore.getState().markRead(botSessionId)
+        act(() => {
+            emitNative({
+                kind: 'session:stream-event',
+                data: JSON.stringify({
+                    sessionId: botSessionId,
+                    runId: 'remote-bot-run-2b',
+                    event: {
+                        type: 'tool-start',
+                        sessionId: botSessionId,
+                        runId: 'remote-bot-run-2b',
+                        toolCallId: 'tc-ask-fail',
+                        toolName: 'ask',
+                        args: { question: 'Proceed?' },
+                    },
+                }),
+            })
+        })
+        expect(useSessionStore.getState().sessions.find((s) => s.id === botSessionId)?.unread).toBe(true)
+        act(() => {
+            emitNative({
+                kind: 'session:stream-event',
+                data: JSON.stringify({
+                    sessionId: botSessionId,
+                    runId: 'remote-bot-run-2b',
+                    event: {
+                        type: 'tool-end',
+                        sessionId: botSessionId,
+                        runId: 'remote-bot-run-2b',
+                        toolCallId: 'tc-ask-fail',
+                        toolName: 'ask',
+                        isError: true,
+                        result: { content: [{ type: 'text', text: 'Invalid options' }], isError: true },
+                    },
+                }),
+            })
+        })
+        expect(useSessionStore.getState().sessions.find((s) => s.id === botSessionId)?.unread).toBeUndefined()
+
+        // Reset unread and verify visible Bot text reply marks unread
+        useSessionStore.getState().markRead(botSessionId)
+        expect(useSessionStore.getState().sessions.find((s) => s.id === botSessionId)?.unread).toBeUndefined()
+
+        act(() => {
+            emitNative({
+                kind: 'session:stream-event',
+                data: JSON.stringify({
+                    sessionId: botSessionId,
+                    runId: 'remote-bot-run-3',
+                    event: {
+                        type: 'assistant-end',
+                        sessionId: botSessionId,
+                        runId: 'remote-bot-run-3',
+                        entry: {
+                            id: 'a-remote-visible',
+                            sessionId: botSessionId,
+                            createdAt: 2000,
+                            kind: 'assistant',
+                            visibility: 'visible',
+                            content: [{ type: 'text', text: 'Here is your requested summary.' }],
+                            stopReason: 'stop',
+                            status: 'done',
+                        },
+                    },
+                }),
+            })
+        })
+        expect(useSessionStore.getState().sessions.find((s) => s.id === botSessionId)?.unread).toBe(true)
+
+        // Visible Bot error marks unread as 'error'
+        useSessionStore.getState().markRead(botSessionId)
+        act(() => {
+            emitNative({
+                kind: 'session:stream-event',
+                data: JSON.stringify({
+                    sessionId: botSessionId,
+                    runId: 'remote-bot-run-4',
+                    event: {
+                        type: 'assistant-end',
+                        sessionId: botSessionId,
+                        runId: 'remote-bot-run-4',
+                        entry: {
+                            id: 'a-remote-visible-err',
+                            sessionId: botSessionId,
+                            createdAt: 3000,
+                            kind: 'assistant',
+                            visibility: 'visible',
+                            content: [],
+                            stopReason: 'error',
+                            status: 'error',
+                            errorMessage: 'Provider timeout',
+                        },
+                    },
+                }),
+            })
+        })
+        expect(useSessionStore.getState().sessions.find((s) => s.id === botSessionId)?.unread).toBe('error')
+
+        // Cross-client read persistence: when actively viewing the Bot and receiving remote session:meta-updated with unread=true, sync unread: false back via SessionSetMeta
+        const setMetaSpy = vi.fn().mockResolvedValue(true)
+        setHostBridge({ ...(getHostBridge() as any), SessionSetMeta: setMetaSpy })
+        useSessionStore.getState().setCurrentSession(botSessionId)
+        act(() => {
+            emitNative({
+                kind: 'session:meta-updated',
+                data: JSON.stringify({
+                    id: botSessionId,
+                    title: 'Remote Bot',
+                    botId: 'bot-remote-1',
+                    unread: true,
+                    updatedAt: 4000,
+                    createdAt: 100,
+                    modelId: 'm1',
+                }),
+            })
+        })
+        expect(useSessionStore.getState().sessions.find((s) => s.id === botSessionId)?.unread).toBeUndefined()
+        expect(setMetaSpy).toHaveBeenCalledWith({ id: botSessionId, unread: false })
+        hook.unmount()
+    })
 })

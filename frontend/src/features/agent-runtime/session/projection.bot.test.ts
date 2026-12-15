@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { projectConversation } from './projection'
+import {
+    hasNewVisibleBotReply,
+    hasRenderableVisibleBotToolArgs,
+    hasVisibleBotAssistantEntryContent,
+    projectConversation,
+    snapshotVisibleBotReplies,
+} from './projection'
 import type { ConversationEntry } from './types'
 import { groupCompactActivityParts } from '../../../../../plugins/bundled/cpa.core.chat/renderer/utils/toolActivity'
 
@@ -515,5 +521,222 @@ describe('projectConversation (bot internal visibility)', () => {
             'u-visible-quote',
             'a-visible-answer',
         ])
+    })
+
+    it('detects whether a Bot run sent new user-visible dialog content vs silent background execution', () => {
+        const baseEntries: ConversationEntry[] = [
+            {
+                id: 'u-1',
+                sessionId: 'bot-sess-1',
+                createdAt: 1000,
+                kind: 'user',
+                visibility: 'visible',
+                content: [{ type: 'text', text: 'Check service health' }],
+            },
+            {
+                id: 'a-1',
+                sessionId: 'bot-sess-1',
+                createdAt: 1001,
+                kind: 'assistant',
+                visibility: 'visible',
+                status: 'done',
+                stopReason: 'stop',
+                content: [{ type: 'text', text: 'Checking now.' }],
+            },
+        ]
+        const baseline = snapshotVisibleBotReplies(baseEntries)
+
+        // Silent internal wakeup with internal text + internal tools produces no new visible Bot reply
+        const afterSilentRun: ConversationEntry[] = [
+            ...baseEntries,
+            {
+                id: 'u-wake',
+                sessionId: 'bot-sess-1',
+                createdAt: 2000,
+                kind: 'user',
+                visibility: 'internal',
+                content: [{ type: 'text', text: '[CPA Bot Self-Trigger Wakeup]' }],
+            },
+            {
+                id: 'a-wake',
+                sessionId: 'bot-sess-1',
+                createdAt: 2001,
+                kind: 'assistant',
+                visibility: 'internal',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [
+                    { type: 'text', text: 'Everything looks fine internally.' },
+                    { type: 'toolCall', id: 'tc-timer', name: 'bot_set_timer', arguments: { delay_seconds: 300 } },
+                ],
+            },
+        ]
+        expect(hasNewVisibleBotReply(baseline, afterSilentRun)).toBe(false)
+        expect(hasVisibleBotAssistantEntryContent(afterSilentRun[3] as any)).toBe(false)
+
+        // Visible turn that only calls hidden internal tools (no visible text or user notification) produces no new visible reply
+        const afterHiddenToolOnlyVisibleTurn: ConversationEntry[] = [
+            ...baseEntries,
+            {
+                id: 'a-hidden-tools',
+                sessionId: 'bot-sess-1',
+                createdAt: 2100,
+                kind: 'assistant',
+                visibility: 'visible',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [
+                    { type: 'thinking', thinking: 'Checking background tasks' },
+                    { type: 'toolCall', id: 'tc-list', name: 'bot_list_subagents', arguments: {} },
+                ],
+            },
+        ]
+        expect(hasNewVisibleBotReply(baseline, afterHiddenToolOnlyVisibleTurn)).toBe(false)
+        expect(hasVisibleBotAssistantEntryContent(afterHiddenToolOnlyVisibleTurn[2] as any)).toBe(false)
+
+        // Internal turn that calls bot_notify_user with non-empty message produces visible content
+        const afterNotify: ConversationEntry[] = [
+            ...afterSilentRun,
+            {
+                id: 'a-notify',
+                sessionId: 'bot-sess-1',
+                createdAt: 2200,
+                kind: 'assistant',
+                visibility: 'internal',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [
+                    {
+                        type: 'toolCall',
+                        id: 'tc-notify',
+                        name: 'bot_notify_user',
+                        arguments: { message: 'Latency exceeded 1s' },
+                    },
+                ],
+            },
+        ]
+        expect(hasNewVisibleBotReply(baseline, afterNotify)).toBe(true)
+        expect(hasVisibleBotAssistantEntryContent(afterNotify[4] as any)).toBe(true)
+
+        // Visible turn with actual reply text produces visible content
+        const afterVisibleReply: ConversationEntry[] = [
+            ...baseEntries,
+            {
+                id: 'a-reply-2',
+                sessionId: 'bot-sess-1',
+                createdAt: 2300,
+                kind: 'assistant',
+                visibility: 'visible',
+                status: 'done',
+                stopReason: 'stop',
+                content: [{ type: 'text', text: 'Health check complete: all services healthy.' }],
+            },
+        ]
+        expect(hasNewVisibleBotReply(baseline, afterVisibleReply)).toBe(true)
+        expect(hasVisibleBotAssistantEntryContent(afterVisibleReply[2] as any)).toBe(true)
+
+        // Tool argument renderability guard (rejects missing/blank required fields & aborted/errored calls)
+        expect(hasRenderableVisibleBotToolArgs('bot_notify_user', { message: '   ' })).toBe(false)
+        expect(hasRenderableVisibleBotToolArgs('bot_notify_user', { notify_system: true })).toBe(false)
+        expect(hasRenderableVisibleBotToolArgs('bot_notify_user', { message: 'Alert!' })).toBe(true)
+        expect(hasRenderableVisibleBotToolArgs('ask', { question: '   ' })).toBe(false)
+        expect(hasRenderableVisibleBotToolArgs('ask', { question: 'Proceed?' })).toBe(true)
+        expect(hasRenderableVisibleBotToolArgs('bot_set_timer', { delay_seconds: 60 })).toBe(false)
+
+        // Aborted internal entry with unexecuted bot_notify_user MUST NOT count as sent content
+        expect(
+            hasVisibleBotAssistantEntryContent({
+                id: 'a-aborted-notify',
+                sessionId: 'bot-sess-1',
+                createdAt: 2400,
+                kind: 'assistant',
+                visibility: 'internal',
+                status: 'aborted',
+                stopReason: 'aborted',
+                content: [
+                    {
+                        type: 'toolCall',
+                        id: 'tc-aborted',
+                        name: 'bot_notify_user',
+                        arguments: { message: 'Interrupted' },
+                    },
+                ],
+            }),
+        ).toBe(false)
+
+        // Errored bot_notify_user toolResult MUST NOT count as delivered visible content
+        const afterErroredNotify: ConversationEntry[] = [
+            ...afterSilentRun,
+            {
+                id: 'a-err-notify',
+                sessionId: 'bot-sess-1',
+                createdAt: 2500,
+                kind: 'assistant',
+                visibility: 'internal',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [
+                    {
+                        type: 'toolCall',
+                        id: 'tc-err-notify',
+                        name: 'bot_notify_user',
+                        arguments: { message: 'Failed delivery' },
+                    },
+                ],
+            },
+            {
+                id: 'tr-err-notify',
+                sessionId: 'bot-sess-1',
+                createdAt: 2501,
+                kind: 'toolResult',
+                toolCallId: 'tc-err-notify',
+                toolName: 'bot_notify_user',
+                isError: true,
+                content: [{ type: 'text', text: 'Validation failed' }],
+            },
+        ]
+        expect(hasNewVisibleBotReply(baseline, afterErroredNotify)).toBe(false)
+
+        // Appending displayMetadata after mid-run viewing must NOT change the visible signature for the same message
+        const notifyBeforeResult: ConversationEntry[] = [
+            ...afterSilentRun,
+            {
+                id: 'a-notify-midrun',
+                sessionId: 'bot-sess-1',
+                createdAt: 2600,
+                kind: 'assistant',
+                visibility: 'internal',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [
+                    {
+                        type: 'toolCall',
+                        id: 'tc-notify-stable',
+                        name: 'bot_notify_user',
+                        arguments: { message: 'Deploy completed', notify_system: true },
+                    },
+                ],
+            },
+        ]
+        const notifyAfterResult: ConversationEntry[] = [
+            ...notifyBeforeResult,
+            {
+                id: 'tr-notify-midrun',
+                sessionId: 'bot-sess-1',
+                createdAt: 2601,
+                kind: 'toolResult',
+                toolCallId: 'tc-notify-stable',
+                toolName: 'bot_notify_user',
+                isError: false,
+                content: [{ type: 'text', text: 'Notification delivered to the user.' }],
+                displayMetadata: {
+                    kind: 'bot_user_notification',
+                    message: 'Deploy completed',
+                    notifySystem: true,
+                },
+            },
+        ]
+        const midrunSnapshot = snapshotVisibleBotReplies(notifyBeforeResult)
+        expect(hasNewVisibleBotReply(midrunSnapshot, notifyAfterResult)).toBe(false)
     })
 })

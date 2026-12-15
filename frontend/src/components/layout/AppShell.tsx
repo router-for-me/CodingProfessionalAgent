@@ -11,6 +11,7 @@ import { isMobileBrowser } from '@/lib/platform'
 import { useUiStore } from '@/stores/uiStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useSessionStore } from '@/stores/sessionStore'
+import { selectSessionAndSyncBotRead } from '@/application/services/persistenceService'
 import { useModelCatalogStore } from '@/stores/modelCatalogStore'
 import { useWorktreeSetupStore } from '@/stores/worktreeSetupStore'
 import { SubAgentPanel } from '@/components/subagent/SubAgentPanel'
@@ -72,7 +73,7 @@ export function AppShell() {
     useEffect(() => {
         const currentSessionId = useSessionStore.getState().currentSessionId
         if (chatSessionId !== currentSessionId) {
-            useSessionStore.getState().setCurrentSession(chatSessionId)
+            selectSessionAndSyncBotRead(chatSessionId)
         }
         const targetSession = useSessionStore
             .getState()

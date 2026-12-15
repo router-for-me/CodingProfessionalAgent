@@ -701,4 +701,44 @@ describe('cpa.core.ask agent entry', () => {
         expect(settled).toBe(true)
         expect((res.content[0] as any).text).toBe('User selected: Yes')
     })
+
+    it('marks a background Bot session unread when ask requests user input', async () => {
+        const markSessionUnread = vi.fn()
+        const tool = createAskTool({
+            isBotSession: (sid) => sid === 'bot-sess-bg-ask',
+            getCurrentSessionId: () => 'other-session',
+            markSessionUnread,
+        })
+
+        const pending = tool.execute(
+            'bot-ask-unread-1',
+            { question: 'Should I restart the worker?' },
+            { sessionId: 'bot-sess-bg-ask' } as any,
+        )
+        expect(markSessionUnread).toHaveBeenCalledWith('bot-sess-bg-ask', true)
+
+        useAskStore.getState().submitAnswer('bot-sess-bg-ask', 'bot-ask-unread-1', {
+            type: 'custom',
+            text: 'Yes',
+        })
+        await pending
+
+        // When the user is already viewing the Bot session, do not mark it unread
+        markSessionUnread.mockClear()
+        const viewingTool = createAskTool({
+            isBotSession: (sid) => sid === 'bot-sess-bg-ask',
+            getCurrentSessionId: () => 'bot-sess-bg-ask',
+            markSessionUnread,
+        })
+        const pendingViewing = viewingTool.execute(
+            'bot-ask-unread-2',
+            { question: 'Confirm?' },
+            { sessionId: 'bot-sess-bg-ask' } as any,
+        )
+        expect(markSessionUnread).not.toHaveBeenCalled()
+        useAskStore.getState().submitAnswer('bot-sess-bg-ask', 'bot-ask-unread-2', {
+            type: 'skipped',
+        })
+        await pendingViewing
+    })
 })

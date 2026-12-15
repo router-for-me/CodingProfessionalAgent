@@ -21,11 +21,16 @@ export const useSessionRunStore = create<SessionRunStoreState>((set, get) => ({
     activeRuns: {},
     setRun: (sessionId, runState) => {
         const previousRun = get().activeRuns[sessionId]
-        const currentSessionId = useSessionStore.getState().currentSessionId
-        const isViewing = isViewingSession(sessionId, currentSessionId)
+        const sessionState = useSessionStore.getState()
+        const isViewing = isViewingSession(sessionId, sessionState.currentSessionId)
+        // Bot sessions only become unread when the Bot sends new user-visible content,
+        // never merely because a background run transitioned to idle or errored silently.
+        const isBotSession = Boolean(
+            sessionState.sessions.find((session) => session.id === sessionId)?.botId,
+        )
 
         if (runState.status === 'idle') {
-            if (!isViewing && previousRun && previousRun.status !== 'idle') {
+            if (!isBotSession && !isViewing && previousRun && previousRun.status !== 'idle') {
                 if (previousRun.status === 'error' || runState.error) {
                     useSessionStore.getState().markUnread(sessionId, 'error')
                 } else {
@@ -38,7 +43,7 @@ export const useSessionRunStore = create<SessionRunStoreState>((set, get) => ({
                 return { activeRuns: next, lastRemoval: { sessionId } }
             })
         } else if (runState.status === 'error') {
-            if (!isViewing) {
+            if (!isBotSession && !isViewing) {
                 useSessionStore.getState().markUnread(sessionId, 'error')
             }
             set((state) => ({

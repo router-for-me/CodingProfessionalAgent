@@ -11,7 +11,10 @@ import { getLastUsedProjectWorktreeSettings } from '@/lib/projectWorktreeSetting
 import { getOrderedSessions } from '@/lib/sessionOrdering'
 import { useMessageStore } from '@/stores/messageStore'
 import { useModelCatalogStore } from '@/stores/modelCatalogStore'
-import { schedulePersist } from '@/application/services/persistenceService'
+import {
+    schedulePersist,
+    selectSessionAndSyncBotRead,
+} from '@/application/services/persistenceService'
 import { useProjectStore } from '@/stores/projectStore'
 import { useSessionRunStore } from '@/stores/sessionRunStore'
 import { useSessionStore } from '@/stores/sessionStore'
@@ -52,7 +55,7 @@ export function executeNewChatAction(navigate?: NavigateFn): void {
 
     if (isValidProject && activeProjectId) {
         const lastSettings = getLastUsedProjectWorktreeSettings(activeProjectId)
-        useSessionStore.getState().setCurrentSession(null)
+        selectSessionAndSyncBotRead(null)
         useUiStore.getState().setPendingSessionContext({
             projectId: activeProjectId,
             branch: activeBranch,
@@ -60,7 +63,7 @@ export function executeNewChatAction(navigate?: NavigateFn): void {
             ...(lastSettings.environmentId !== undefined ? { environmentId: lastSettings.environmentId } : {}),
         })
     } else {
-        useSessionStore.getState().setCurrentSession(null)
+        selectSessionAndSyncBotRead(null)
         useUiStore.getState().setPendingSessionContext({
             projectId: null,
             branch: null,
@@ -95,7 +98,7 @@ export function executeNewChatAction(navigate?: NavigateFn): void {
  * Always creates an empty unbound session (projectId: null, branch: null).
  */
 export function executeNewStandaloneChatAction(navigate?: NavigateFn): void {
-    useSessionStore.getState().setCurrentSession(null)
+    selectSessionAndSyncBotRead(null)
     useUiStore.getState().setPendingSessionContext({
         projectId: null,
         branch: null,
@@ -146,7 +149,7 @@ export function executeNextChatAction(navigate?: NavigateFn): void {
     const targetSession = orderedSessions[nextIndex]
     if (!targetSession) return
 
-    useSessionStore.getState().setCurrentSession(targetSession.id)
+    selectSessionAndSyncBotRead(targetSession.id)
     useUiStore.getState().restoreForSession(targetSession.rightSidebar ?? null)
 
     if (useUiStore.getState().settingsOpen) {
@@ -189,7 +192,7 @@ export function executePreviousChatAction(navigate?: NavigateFn): void {
     const targetSession = orderedSessions[prevIndex]
     if (!targetSession) return
 
-    useSessionStore.getState().setCurrentSession(targetSession.id)
+    selectSessionAndSyncBotRead(targetSession.id)
     useUiStore.getState().restoreForSession(targetSession.rightSidebar ?? null)
 
     if (useUiStore.getState().settingsOpen) {

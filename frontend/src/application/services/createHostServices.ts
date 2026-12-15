@@ -99,6 +99,8 @@ import {
     registerPendingSettingsSave,
     ensureSessionLoaded,
     captureSessionMetadataAcknowledgement,
+    selectSessionAndSyncBotRead,
+    syncBotSessionUnreadMeta,
     schedulePersist,
     setSessionDeletionHook,
 } from './persistenceService'
@@ -222,7 +224,7 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
         },
 
         setCurrentSessionId(id: string | null): void {
-            useSessionStore.getState().setCurrentSession(id)
+            selectSessionAndSyncBotRead(id)
         },
 
         create(input?: any): string {
@@ -262,14 +264,27 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
 
         markUnread(sessionId: string, unread: SessionUnreadState): void {
             useSessionStore.getState().markUnread(sessionId, unread)
+            const target = useSessionStore.getState().sessions.find((s) => s.id === sessionId)
+            if (target?.botId) {
+                syncBotSessionUnreadMeta(sessionId, unread)
+            }
         },
 
         markRead(sessionId: string): void {
+            const before = useSessionStore.getState().sessions.find((s) => s.id === sessionId)
+            const wasBotUnread = Boolean(before?.botId && before.unread)
             useSessionStore.getState().markRead(sessionId)
+            if (wasBotUnread) {
+                syncBotSessionUnreadMeta(sessionId, false)
+            }
         },
 
         markUnreadManually(sessionId: string): void {
             useSessionStore.getState().markUnreadManually(sessionId)
+            const target = useSessionStore.getState().sessions.find((s) => s.id === sessionId)
+            if (target?.botId) {
+                syncBotSessionUnreadMeta(sessionId, true)
+            }
         },
 
         isManuallyMarkedUnread(sessionId: string): boolean {

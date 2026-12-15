@@ -37,7 +37,10 @@ vi.mock('@/lib/platform', async (importOriginal) => ({
     isMobileBrowser: () => false,
 }))
 import { setHostBridge } from '@/application/services/hostTransport'
-import { registerPendingSettingsSave } from '@/application/services/persistenceService'
+import {
+    registerPendingSettingsSave,
+    selectSessionAndSyncBotRead,
+} from '@/application/services/persistenceService'
 
 const model: ModelCatalogEntry = {
     id: 'bot-model',
@@ -3863,5 +3866,207 @@ describe('useAgentStream bot execution policies', () => {
             readOnlyPolicy: false,
         })
         desktopHook.unmount()
+    })
+
+    it('only marks a background Bot session unread when it actually sends new visible dialog content to the user', async () => {
+        const setMetaSpy = vi.fn(async () => {})
+        const broadcastRunStatusSpy = vi.fn(async (sessionId: string, status: any, runId: string, clientId: string) => {
+            // Simulate main process echoing session:run-status back to clients
+            useSessionRunStore.getState().setRun(sessionId, {
+                sessionId,
+                status,
+                runId,
+                clientId: clientId || 'desktop-main',
+                updatedAt: Date.now(),
+            })
+        })
+        setHostBridge({
+            SessionBroadcastRunStatus: broadcastRunStatusSpy,
+            SessionBroadcastStreamEvent: vi.fn(async () => {}),
+            SessionSetMeta: setMetaSpy,
+        } as any)
+
+        useSessionStore.setState({
+            sessions: [
+                { id: 'bot-sess-unread', title: 'Monitor Bot', botId: 'bot-u1', pinned: false, createdAt: 1, updatedAt: 1 },
+                { id: 'other-sess', title: 'Other Chat', pinned: false, createdAt: 2, updatedAt: 2 },
+            ],
+            currentSessionId: 'other-sess',
+        })
+        window.location.hash = '#/chat/other-sess'
+
+        const service = new FakeAgentService()
+        const hook = renderHook(() => useAgentStream('bot-sess-unread'), {
+            wrapper: wrapWithService(service),
+        })
+
+        // 1. Silent internal background wakeup without bot_notify_user / ask -> MUST NOT mark unread
+        service.streamImpl = async function* (input) {
+            yield { type: 'agent-start', runId: input.runId, sessionId: input.sessionId }
+            const internalAssistant = {
+                id: 'a-internal-silent',
+                sessionId: input.sessionId,
+                createdAt: Date.now(),
+                kind: 'assistant' as const,
+                visibility: 'internal' as const,
+                status: 'done' as const,
+                stopReason: 'stop' as const,
+                content: [{ type: 'text' as const, text: 'Internal status check ok' }],
+            }
+            yield { type: 'assistant-start', runId: input.runId, sessionId: input.sessionId, entry: internalAssistant }
+            yield { type: 'assistant-end', runId: input.runId, sessionId: input.sessionId, entry: internalAssistant }
+            yield { type: 'agent-end', runId: input.runId, sessionId: input.sessionId }
+        }
+        await act(async () => {
+            await hook.result.current.send({
+                sessionId: 'bot-sess-unread',
+                botId: 'bot-u1',
+                text: '[CPA Bot Self-Trigger Wakeup]',
+                turnVisibility: 'internal',
+            })
+        })
+        await waitFor(() => {
+            expect(broadcastRunStatusSpy).toHaveBeenCalledWith('bot-sess-unread', 'idle', expect.any(String), '')
+        })
+        expect(useSessionStore.getState().sessions.find((s) => s.id === 'bot-sess-unread')?.unread).toBeUndefined()
+        expect(setMetaSpy).not.toHaveBeenCalled()
+
+        // 2. Visible turn that only invokes hidden internal tools and emits no visible reply text -> MUST NOT mark unread
+        service.streamImpl = async function* (input) {
+            yield { type: 'agent-start', runId: input.runId, sessionId: input.sessionId }
+            const hiddenToolAssistant = {
+                id: 'a-visible-tool-only',
+                sessionId: input.sessionId,
+                createdAt: Date.now(),
+                kind: 'assistant' as const,
+                visibility: 'visible' as const,
+                status: 'done' as const,
+                stopReason: 'toolUse' as const,
+                content: [{ type: 'toolCall' as const, id: 'tc-1', name: 'bot_set_timer', arguments: { delay_seconds: 60 } }],
+            }
+            yield { type: 'assistant-start', runId: input.runId, sessionId: input.sessionId, entry: hiddenToolAssistant }
+            yield { type: 'assistant-end', runId: input.runId, sessionId: input.sessionId, entry: hiddenToolAssistant }
+            yield { type: 'agent-end', runId: input.runId, sessionId: input.sessionId }
+        }
+        await act(async () => {
+            await hook.result.current.send({
+                sessionId: 'bot-sess-unread',
+                botId: 'bot-u1',
+                text: 'User check',
+                turnVisibility: 'visible',
+            })
+        })
+        await waitFor(() => {
+            expect(useMessageStore.getState().getEntries('bot-sess-unread').some((e) => e.id === 'a-visible-tool-only')).toBe(true)
+        })
+        expect(useSessionStore.getState().sessions.find((s) => s.id === 'bot-sess-unread')?.unread).toBeUndefined()
+        expect(setMetaSpy).not.toHaveBeenCalled()
+
+        // 3. Visible turn that actually replies to the user -> MUST mark unread and sync metadata via SessionSetMeta
+        service.streamImpl = async function* (input) {
+            yield { type: 'agent-start', runId: input.runId, sessionId: input.sessionId }
+            const visibleReply = {
+                id: 'a-visible-reply',
+                sessionId: input.sessionId,
+                createdAt: Date.now(),
+                kind: 'assistant' as const,
+                visibility: 'visible' as const,
+                status: 'done' as const,
+                stopReason: 'stop' as const,
+                content: [{ type: 'text' as const, text: 'I finished checking and found 2 alerts.' }],
+            }
+            yield { type: 'assistant-start', runId: input.runId, sessionId: input.sessionId, entry: visibleReply }
+            yield { type: 'assistant-end', runId: input.runId, sessionId: input.sessionId, entry: visibleReply }
+            yield { type: 'agent-end', runId: input.runId, sessionId: input.sessionId }
+        }
+        await act(async () => {
+            await hook.result.current.send({
+                sessionId: 'bot-sess-unread',
+                botId: 'bot-u1',
+                text: 'Please summarize alerts',
+                turnVisibility: 'visible',
+            })
+        })
+        await waitFor(() => {
+            expect(useSessionStore.getState().sessions.find((s) => s.id === 'bot-sess-unread')?.unread).toBe(true)
+        })
+        expect(setMetaSpy).toHaveBeenCalledWith({ id: 'bot-sess-unread', unread: true })
+
+        // 4. Selecting the unread Bot session preserves pending unread reveal and persists unread: false via SessionSetMeta
+        setMetaSpy.mockClear()
+        act(() => {
+            selectSessionAndSyncBotRead('bot-sess-unread')
+        })
+        expect(useSessionStore.getState().sessions.find((s) => s.id === 'bot-sess-unread')?.unread).toBeUndefined()
+        expect(useSessionStore.getState().pendingUnreadRevealBySession['bot-sess-unread']).toBeDefined()
+        expect(setMetaSpy).toHaveBeenCalledWith({ id: 'bot-sess-unread', unread: false })
+
+        // 5. Mid-run viewing advances the baseline: viewing visible content mid-run, leaving, then finishing with hidden tool only MUST NOT re-mark unread
+        setMetaSpy.mockClear()
+        useSessionStore.getState().setCurrentSession('other-sess')
+        window.location.hash = '#/chat/other-sess'
+        let releaseAfterView!: () => void
+        const gateAfterView = new Promise<void>((resolve) => {
+            releaseAfterView = resolve
+        })
+        service.streamImpl = async function* (input) {
+            yield { type: 'agent-start', runId: input.runId, sessionId: input.sessionId }
+            const firstMsg = {
+                id: 'a-midrun-seen',
+                sessionId: input.sessionId,
+                createdAt: Date.now(),
+                kind: 'assistant' as const,
+                visibility: 'visible' as const,
+                status: 'done' as const,
+                stopReason: 'toolUse' as const,
+                content: [{ type: 'text' as const, text: 'Please confirm before I schedule the timer.' }],
+            }
+            yield { type: 'assistant-start', runId: input.runId, sessionId: input.sessionId, entry: firstMsg }
+            yield { type: 'assistant-end', runId: input.runId, sessionId: input.sessionId, entry: firstMsg }
+            await gateAfterView
+            const trailingHiddenTool = {
+                id: 'a-midrun-hidden-tail',
+                sessionId: input.sessionId,
+                createdAt: Date.now() + 1,
+                kind: 'assistant' as const,
+                visibility: 'visible' as const,
+                status: 'done' as const,
+                stopReason: 'toolUse' as const,
+                content: [{ type: 'toolCall' as const, id: 'tc-tail', name: 'bot_set_timer', arguments: { delay_seconds: 120 } }],
+            }
+            yield { type: 'assistant-start', runId: input.runId, sessionId: input.sessionId, entry: trailingHiddenTool }
+            yield { type: 'assistant-end', runId: input.runId, sessionId: input.sessionId, entry: trailingHiddenTool }
+            yield { type: 'agent-end', runId: input.runId, sessionId: input.sessionId }
+        }
+        await act(async () => {
+            await hook.result.current.send({
+                sessionId: 'bot-sess-unread',
+                botId: 'bot-u1',
+                text: 'Run two-step check',
+                turnVisibility: 'visible',
+            })
+        })
+        await waitFor(() => {
+            expect(useMessageStore.getState().getEntries('bot-sess-unread').some((e) => e.id === 'a-midrun-seen')).toBe(true)
+        })
+        // User enters Bot session, views a-midrun-seen, then switches back away before trailing hidden tool finishes
+        act(() => {
+            selectSessionAndSyncBotRead('bot-sess-unread')
+            window.location.hash = '#/chat/bot-sess-unread'
+        })
+        act(() => {
+            selectSessionAndSyncBotRead('other-sess')
+            window.location.hash = '#/chat/other-sess'
+        })
+        releaseAfterView()
+        await waitFor(() => {
+            expect(useMessageStore.getState().getEntries('bot-sess-unread').some((e) => e.id === 'a-midrun-hidden-tail')).toBe(true)
+        })
+        await waitFor(() => {
+            expect(useSessionRunStore.getState().activeRuns['bot-sess-unread']).toBeUndefined()
+        })
+        expect(useSessionStore.getState().sessions.find((s) => s.id === 'bot-sess-unread')?.unread).toBeUndefined()
+        expect(setMetaSpy).not.toHaveBeenCalled()
+        hook.unmount()
     })
 })

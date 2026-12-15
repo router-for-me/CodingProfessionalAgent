@@ -5,6 +5,7 @@ import {
     useMemo,
     useRef,
     useState,
+    useSyncExternalStore,
     type MouseEvent as ReactMouseEvent,
 } from 'react'
 import { createPortal } from 'react-dom'
@@ -106,7 +107,14 @@ function BotSidebarSectionContent({ capabilityClient }: BotSidebarSectionProps) 
     const menuRef = useRef<HTMLDivElement | null>(null)
     const [menuPosition, setMenuPosition] = useState<{ left: number; top: number } | null>(null)
 
-    const currentSessionId = services?.sessions?.getCurrentSessionId?.() ?? null
+    const currentSessionId = useSyncExternalStore(
+        useCallback(
+            (callback: () => void) => services?.sessions?.subscribe?.(callback) ?? (() => {}),
+            [services?.sessions],
+        ),
+        () => services?.sessions?.getCurrentSessionId?.() ?? null,
+        () => null,
+    )
 
     const sessionById = useMemo(() => {
         const map = new Map<string, (typeof sessions)[number]>()
@@ -279,6 +287,10 @@ function BotSidebarSectionContent({ capabilityClient }: BotSidebarSectionProps) 
                             const isSelected = currentSessionId === bot.sessionId
                             const session = sessionById.get(bot.sessionId)
                             const unread = session?.unread
+                            const isManuallyMarkedUnread =
+                                services?.sessions?.isManuallyMarkedUnread?.(bot.sessionId) ?? false
+                            const showUnread = Boolean(unread && (!isSelected || isManuallyMarkedUnread))
+                            const isMenuOpen = menuState?.bot.id === bot.id
 
                             return (
                                 <div
@@ -287,7 +299,7 @@ function BotSidebarSectionContent({ capabilityClient }: BotSidebarSectionProps) 
                                     title={formatTriggerTooltip(bot, isRunning, t)}
                                     onContextMenu={(e) => handleContextMenu(bot, e)}
                                     className={cn(
-                                        'group relative flex h-8 select-none items-center gap-2 rounded-md px-2 py-1 text-[13px] transition-colors cursor-pointer',
+                                        'group relative flex h-8 select-none items-center gap-2 rounded-md py-1 pl-2 pr-1 text-[13px] transition-colors cursor-pointer',
                                         isSelected
                                             ? 'bg-[var(--bg-sidebar-hover)] font-medium text-[var(--text-primary)]'
                                             : 'text-[var(--text-secondary)] hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)]',
@@ -295,34 +307,49 @@ function BotSidebarSectionContent({ capabilityClient }: BotSidebarSectionProps) 
                                     onClick={() => handleOpenBot(bot)}
                                 >
                                     {renderStatusIndicator(bot, isRunning)}
-                                    <span className="min-w-0 flex-1 truncate">{bot.name}</span>
-                                    {unread ? (
+                                    <span className={cn('min-w-0 flex-1 truncate', !showUnread && 'pr-1')}>
+                                        {bot.name}
+                                    </span>
+                                    {showUnread ? (
                                         <span
-                                            data-testid={`bot-unread-${bot.id}`}
-                                            aria-label={
-                                                unread === 'error'
-                                                    ? t('session.unreadError', { defaultValue: 'Unread (Error)' })
-                                                    : t('session.unread', { defaultValue: 'Unread' })
-                                            }
-                                            title={
-                                                unread === 'error'
-                                                    ? t('session.unreadError', { defaultValue: 'Unread (Error)' })
-                                                    : t('session.unread', { defaultValue: 'Unread' })
-                                            }
+                                            data-testid={`bot-unread-slot-${bot.id}`}
                                             className={cn(
-                                                'size-2 shrink-0 rounded-full',
-                                                unread === 'error'
-                                                    ? 'bg-amber-500'
-                                                    : 'bg-[var(--accent-blue)]',
+                                                'flex size-6 shrink-0 items-center justify-center transition-opacity',
+                                                isMenuOpen ? 'opacity-0' : 'group-hover:opacity-0',
                                             )}
-                                        />
+                                        >
+                                            <span
+                                                data-testid={`bot-unread-${bot.id}`}
+                                                aria-label={
+                                                    unread === 'error'
+                                                        ? t('session.unreadError', { defaultValue: 'Unread (Error)' })
+                                                        : t('session.unread', { defaultValue: 'Unread' })
+                                                }
+                                                title={
+                                                    unread === 'error'
+                                                        ? t('session.unreadError', { defaultValue: 'Unread (Error)' })
+                                                        : t('session.unread', { defaultValue: 'Unread' })
+                                                }
+                                                className={cn(
+                                                    'size-2 shrink-0 rounded-full',
+                                                    unread === 'error'
+                                                        ? 'bg-[var(--accent-red,#ef4444)]'
+                                                        : 'bg-[var(--accent-blue,#3b82f6)]',
+                                                )}
+                                            />
+                                        </span>
                                     ) : null}
                                     <button
                                         type="button"
                                         data-testid={`bot-menu-trigger-${bot.id}`}
                                         aria-label={t('bot.actions.more', { defaultValue: 'Bot actions' })}
                                         onClick={(e) => handleOpenMenu(bot, e)}
-                                        className="flex size-6 shrink-0 items-center justify-center rounded text-[var(--text-muted)] opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100 hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                                        className={cn(
+                                            'pointer-events-none absolute right-1 top-1/2 flex size-6 -translate-y-1/2 items-center justify-center rounded bg-[var(--bg-sidebar-hover)] text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] focus-visible:pointer-events-auto focus-visible:opacity-100',
+                                            isMenuOpen
+                                                ? 'pointer-events-auto opacity-100'
+                                                : 'group-hover:pointer-events-auto group-hover:opacity-100',
+                                        )}
                                     >
                                         <MoreHorizontal className="size-3.5" aria-hidden />
                                     </button>

@@ -285,4 +285,49 @@ describe('sessionRunStore', () => {
         const viewingSession = useSessionStore.getState().sessions.find((s) => s.id === 'sess-viewing')
         expect(viewingSession?.unread).toBeUndefined()
     })
+
+    it('does NOT mark background Bot sessions unread merely when run status transitions to idle or error', () => {
+        useSessionStore.setState({
+            sessions: [
+                { id: 'sess-active', title: 'Active Chat', pinned: false, createdAt: 1, updatedAt: 1 },
+                { id: 'bot-sess-bg', title: 'Monitor Bot', botId: 'bot-1', pinned: false, createdAt: 1, updatedAt: 1 },
+            ],
+            currentSessionId: 'sess-active',
+        })
+
+        // Background Bot wakeup runs and completes silently
+        useSessionRunStore.getState().setRun('bot-sess-bg', {
+            sessionId: 'bot-sess-bg',
+            runId: 'bot-run-1',
+            status: 'running',
+            clientId: 'desktop-main',
+            updatedAt: 1000,
+        })
+        useSessionRunStore.getState().setRun('bot-sess-bg', {
+            sessionId: 'bot-sess-bg',
+            runId: 'bot-run-1',
+            status: 'idle',
+            clientId: 'desktop-main',
+            updatedAt: 2000,
+        })
+        expect(useSessionStore.getState().sessions.find((s) => s.id === 'bot-sess-bg')?.unread).toBeUndefined()
+
+        // Background Bot run encounters an internal error without sending visible user content
+        useSessionRunStore.getState().setRun('bot-sess-bg', {
+            sessionId: 'bot-sess-bg',
+            runId: 'bot-run-2',
+            status: 'error',
+            error: 'Transient retryable failure',
+            clientId: 'desktop-main',
+            updatedAt: 3000,
+        })
+        useSessionRunStore.getState().setRun('bot-sess-bg', {
+            sessionId: 'bot-sess-bg',
+            runId: 'bot-run-2',
+            status: 'idle',
+            clientId: 'desktop-main',
+            updatedAt: 4000,
+        })
+        expect(useSessionStore.getState().sessions.find((s) => s.id === 'bot-sess-bg')?.unread).toBeUndefined()
+    })
 })

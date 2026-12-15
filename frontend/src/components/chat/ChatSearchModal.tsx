@@ -22,6 +22,7 @@ import {
 import { useMessageStore } from '@/stores/messageStore'
 import { useProjectStore } from '@/stores/projectStore'
 import { useSessionStore } from '@/stores/sessionStore'
+import { selectSessionAndSyncBotRead } from '@/application/services/persistenceService'
 import { useUiStore } from '@/stores/uiStore'
 
 interface QuickActionItem {
@@ -44,7 +45,6 @@ export function ChatSearchModal() {
   const pushToast = useUiStore((s) => s.pushToast)
 
   const sessions = useSessionStore((s) => s.sessions)
-  const setCurrentSession = useSessionStore((s) => s.setCurrentSession)
   const projects = useProjectStore((s) => s.projects)
   const entriesBySession = useMessageStore((s) => s.entriesBySession)
 
@@ -194,7 +194,7 @@ export function ChatSearchModal() {
   const selectSession = useCallback(
     (sessionId: string) => {
       setSearchOpen(false)
-      setCurrentSession(sessionId)
+      selectSessionAndSyncBotRead(sessionId)
       const targetSession = sessions.find((s) => s.id === sessionId)
       if (targetSession?.rightSidebar) {
         useUiStore.getState().restoreForSession(targetSession.rightSidebar)
@@ -204,7 +204,7 @@ export function ChatSearchModal() {
         params: { sessionId },
       } as any)
     },
-    [navigate, setCurrentSession, setSearchOpen, sessions],
+    [navigate, setSearchOpen, sessions],
   )
 
   // Handle keyboard navigation and shortcuts

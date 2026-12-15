@@ -250,6 +250,47 @@ export function captureSessionMetadataAcknowledgement(sessionId: string): () => 
   }
 }
 
+/**
+ * Persists and broadcasts Bot session unread state via SessionSetMeta so read/unread
+ * transitions survive reloads (SessionSet preserves existing unread in SQLite) and
+ * stay synchronized across Desktop and Web clients.
+ */
+export function syncBotSessionUnreadMeta(
+  sessionId: string,
+  unread: SessionUnreadState | false,
+): void {
+  if (!sessionId || deletedRemoteSessionIds.has(sessionId)) return
+  const bridge = getHostBridge()
+  if (typeof bridge?.SessionSetMeta !== 'function') return
+  // Do not acknowledge unrelated pending metadata/title edit generations here;
+  // this call only updates the unread flag.
+  const normalizedUnread = unread === 'error' ? 'error' : unread === true
+  void bridge
+    .SessionSetMeta({ id: sessionId, unread: normalizedUnread })
+    .catch(() => {})
+}
+
+/**
+ * Selects a session via sessionStore.setCurrentSession (preserving unread reveal creation)
+ * and persists unread: false for any Bot session whose unread flag was cleared.
+ */
+export function selectSessionAndSyncBotRead(id: string | null): void {
+  const before = useSessionStore.getState()
+  const botUnreadBefore = new Set(
+    before.sessions
+      .filter((session) => Boolean(session.botId && session.unread))
+      .map((session) => session.id),
+  )
+  before.setCurrentSession(id)
+  if (botUnreadBefore.size === 0) return
+  const after = useSessionStore.getState()
+  for (const session of after.sessions) {
+    if (botUnreadBefore.has(session.id) && !session.unread) {
+      syncBotSessionUnreadMeta(session.id, false)
+    }
+  }
+}
+
 export function allowPreRunSessionFlush(sessionId: string): void {
   if (!sessionId || deletedRemoteSessionIds.has(sessionId)) return
   preRunFlushAllowed.set(sessionId, {

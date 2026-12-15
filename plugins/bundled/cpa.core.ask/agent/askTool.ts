@@ -128,6 +128,8 @@ export interface CreateAskToolOptions {
     capabilityClient?: PluginCapabilityClient
     getSessionTitle?: (sessionId: string) => string | undefined
     isBotSession?: (sessionId: string) => boolean
+    getCurrentSessionId?: () => string | null
+    markSessionUnread?: (sessionId: string, unread: boolean) => void
 }
 
 export function createAskTool(toolOptions?: CreateAskToolOptions): AgentTool {
@@ -202,6 +204,16 @@ export function createAskTool(toolOptions?: CreateAskToolOptions): AgentTool {
 
             // Register active request in store so UI renders overlay
             useAskStore.getState().setRequest(sessionId, request)
+            if (isBot && sessionId && sessionId !== 'default') {
+                const currentId = toolOptions?.getCurrentSessionId?.() ?? null
+                if (currentId !== sessionId) {
+                    try {
+                        toolOptions?.markSessionUnread?.(sessionId, true)
+                    } catch {
+                        // Best-effort unread flag for background Bot questions
+                    }
+                }
+            }
             const effectiveCapClient =
                 toolOptions?.capabilityClient ??
                 ((toolContext as unknown as { capabilityClient?: PluginCapabilityClient })

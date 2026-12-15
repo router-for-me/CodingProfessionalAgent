@@ -45,6 +45,8 @@ function makeBot(overrides: Partial<BotItem> = {}): BotItem {
 
 function makeMockServices(options?: {
     sessions?: Array<Record<string, unknown>>
+    currentSessionId?: string | null
+    manuallyMarkedUnreadIds?: string[]
     navigate?: ReturnType<typeof vi.fn>
 }): HostServices {
     const sessions = options?.sessions ?? [
@@ -113,8 +115,11 @@ function makeMockServices(options?: {
         sessions: {
             getSnapshot: () => sessions,
             subscribe: () => () => {},
-            getCurrentSessionId: () => 'bot-sess-1',
+            getCurrentSessionId: () =>
+                options && 'currentSessionId' in options ? (options.currentSessionId ?? null) : 'other-session',
             setCurrentSessionId: vi.fn(),
+            isManuallyMarkedUnread: (id: string) =>
+                Boolean(options?.manuallyMarkedUnreadIds?.includes(id)),
         },
         projects: {
             getSnapshot: () => projects,
@@ -213,6 +218,16 @@ describe('cpa.core.bot UI components & Composer convergence', () => {
         expect(screen.queryByTestId('bot-unread-bot-2')).not.toBeInTheDocument()
         expect(screen.getByTestId('bot-unread-bot-3')).toBeInTheDocument()
 
+        // Unread dot sits in the right-most three-dots slot and swaps with the menu trigger on row hover / open menu
+        const unreadSlot = screen.getByTestId('bot-unread-slot-bot-1')
+        const menuTrigger = screen.getByTestId('bot-menu-trigger-bot-1')
+        expect(unreadSlot.className).toContain('size-6')
+        expect(unreadSlot.className).toContain('group-hover:opacity-0')
+        expect(menuTrigger.className).toContain('absolute')
+        expect(menuTrigger.className).toContain('right-1')
+        expect(menuTrigger.className).toContain('size-6')
+        expect(menuTrigger.className).toContain('group-hover:opacity-100')
+
         // Click row -> selects session and navigates to bot session
         fireEvent.click(screen.getByText('API Monitor'))
         expect(services.sessions.setCurrentSessionId).toHaveBeenCalledWith('bot-sess-1')
@@ -223,10 +238,12 @@ describe('cpa.core.bot UI components & Composer convergence', () => {
         expect(useBotStore.getState().modalOpen).toBe(true)
         expect(useBotStore.getState().editingBot).toBeNull()
 
-        // Open portal menu for active bot-1 -> Pause visible and Trigger Now removed
+        // Open portal menu for active bot-1 -> Pause visible, Trigger Now removed, and unread dot stays hidden while menu is open
         fireEvent.click(screen.getByTestId('bot-menu-trigger-bot-1'))
         const menu = screen.getByRole('menu')
         expect(menu.className).toContain('z-[70]')
+        expect(screen.getByTestId('bot-unread-slot-bot-1').className).toContain('opacity-0')
+        expect(screen.getByTestId('bot-menu-trigger-bot-1').className).toContain('opacity-100')
         expect(screen.queryByTestId('bot-menu-trigger-now')).not.toBeInTheDocument()
         fireEvent.click(screen.getByTestId('bot-menu-pause'))
         await waitFor(() => {
@@ -240,6 +257,48 @@ describe('cpa.core.bot UI components & Composer convergence', () => {
         await waitFor(() => {
             expect(invoke).toHaveBeenCalledWith('bot:resume', ['bot-2'])
         })
+        // Closing the menu without viewing bot-1 restores the unread blue dot (no forced opacity-0)
+        expect(screen.getByTestId('bot-unread-slot-bot-1').className).not.toMatch(/(^|\s)opacity-0(\s|$)/)
+        expect(screen.getByTestId('bot-unread-slot-bot-1').className).toContain('group-hover:opacity-0')
+    })
+
+    it('matches normal session unread visibility: hides activity unread dot while viewing the Bot unless manually marked unread', () => {
+        const bots = [
+            makeBot({ id: 'bot-1', sessionId: 'bot-sess-1', name: 'API Monitor', status: 'active' }),
+        ]
+        useBotStore.getState().setBots(bots)
+        const capClient: PluginCapabilityClient = {
+            has: () => true,
+            invoke: vi.fn(async () => null),
+            subscribe: () => () => {},
+        }
+
+        const viewingServices = makeMockServices({
+            currentSessionId: 'bot-sess-1',
+            sessions: [
+                { id: 'bot-sess-1', title: 'API Monitor', botId: 'bot-1', unread: true, createdAt: 1, updatedAt: 1 },
+            ],
+        })
+        const { rerender } = render(
+            <HostServicesProvider services={viewingServices}>
+                <BotSidebarSection capabilityClient={capClient} />
+            </HostServicesProvider>,
+        )
+        expect(screen.queryByTestId('bot-unread-bot-1')).not.toBeInTheDocument()
+
+        const manualUnreadServices = makeMockServices({
+            currentSessionId: 'bot-sess-1',
+            manuallyMarkedUnreadIds: ['bot-sess-1'],
+            sessions: [
+                { id: 'bot-sess-1', title: 'API Monitor', botId: 'bot-1', unread: true, createdAt: 1, updatedAt: 1 },
+            ],
+        })
+        rerender(
+            <HostServicesProvider services={manualUnreadServices}>
+                <BotSidebarSection capabilityClient={capClient} />
+            </HostServicesProvider>,
+        )
+        expect(screen.getByTestId('bot-unread-bot-1')).toBeInTheDocument()
     })
 
     it('renders BotFormModal with zero native select and zero project/directory fields, and submits bot:create & bot:update', async () => {
