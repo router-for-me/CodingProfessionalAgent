@@ -493,4 +493,40 @@ describe('ChatView', () => {
             )
         })
     })
+
+    it('keeps Bot session compaction completely hidden in the background during an active user turn', () => {
+        mockAgentRunState = { isStreaming: true, activeRunId: 'run-bot-compact' }
+        mockSessions = [
+            {
+                id: 'bot-session-compact',
+                botId: 'bot-compact-1',
+                title: 'Ops Bot',
+                pinned: false,
+                createdAt: 100,
+                updatedAt: 200,
+            },
+        ]
+        mockMessages = [
+            {
+                kind: 'message',
+                id: 'u-bot-compact-1',
+                sessionId: 'bot-session-compact',
+                role: 'user',
+                content: 'Inspect long logs',
+                parts: [{ type: 'text', text: 'Inspect long logs' }],
+                createdAt: 110,
+            },
+        ]
+        mockServices.chatMessages.isCompacting = () => true
+
+        render(
+            <HostServicesProvider services={mockServices as any}>
+                <ChatView sessionId="bot-session-compact" />
+            </HostServicesProvider>,
+        )
+
+        expect(screen.queryByTestId('compaction-progress')).not.toBeInTheDocument()
+        expect(screen.queryByTestId('compaction-divider')).not.toBeInTheDocument()
+        expect(screen.getByTestId('bot-processing-indicator')).toBeInTheDocument()
+    })
 })

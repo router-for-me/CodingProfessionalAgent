@@ -153,6 +153,7 @@ export function ComposerContainer() {
 
     const handleCompact = useCallback(
         async (focus: string): Promise<void> => {
+            if (isBotSession) return
             if (services?.chatMessages?.compact) {
                 await services.chatMessages.compact(focus, chatSessionId)
             } else if (chatSessionId && services?.chatMessages?.send) {
@@ -162,7 +163,7 @@ export function ComposerContainer() {
                 })
             }
         },
-        [services, chatSessionId],
+        [services, chatSessionId, isBotSession],
     )
 
     const handleStop = useCallback(() => {
@@ -213,7 +214,7 @@ export function ComposerContainer() {
             onResume={handleResume}
             canResume={isBotSession ? false : canResume}
             isTurnComplete={isTurnComplete}
-            onCompact={handleCompact}
+            onCompact={isBotSession ? undefined : handleCompact}
             supportsImages={supportsImages}
             skills={skills}
             prompts={prompts}

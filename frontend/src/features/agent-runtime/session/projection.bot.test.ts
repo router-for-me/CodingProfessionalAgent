@@ -263,6 +263,10 @@ describe('projectConversation (bot internal visibility)', () => {
         if (projected[0].kind === 'compaction') {
             expect(projected[0].id).toBe('cmp-visible')
         }
+
+        // In Bot sessions, all compaction entries (internal, visible, or legacy unmarked) stay hidden.
+        const botProjected = projectConversation(entries, { isBotSession: true })
+        expect(botProjected).toEqual([])
     })
 
     it('emits standalone segment in compact activity mode for bot_notify_user renderers with groupKey=standalone', () => {

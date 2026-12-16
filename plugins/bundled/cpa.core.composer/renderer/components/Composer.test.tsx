@@ -3384,4 +3384,70 @@ describe('Composer cross-session draft isolation and unmount attachment cleanup'
         expect(screen.queryByRole('button', { name: 'Resume' })).not.toBeInTheDocument()
         expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
     })
+
+    it('hides context usage ring, omits /compact from slash menu, and ignores manual /compact submission in Bot sessions', async () => {
+        const user = userEvent.setup()
+        const onSend = vi.fn()
+        const onCompact = vi.fn()
+
+        settingsState = {
+            ...settingsState,
+            editor: { showContextUsage: true, sendShortcut: 'enter', followUpMode: 'steer' },
+        }
+        sessionsState = [
+            {
+                id: 'bot-sess-no-compact',
+                botId: 'bot-no-compact-1',
+                title: 'Silent Compaction Bot',
+                pinned: false,
+                createdAt: 1,
+                updatedAt: 1,
+            },
+        ]
+        notifySettings()
+        notifySessions()
+
+        render(
+            <Composer
+                sessionId="bot-sess-no-compact"
+                onSend={onSend}
+                onCompact={onCompact}
+                prompts={[
+                    {
+                        name: 'status-check',
+                        description: 'Check cluster status',
+                        content: 'Check cluster status',
+                        filePath: '/prompts/status-check.md',
+                    },
+                ]}
+            />,
+        )
+
+        // 1. Context usage ring is hidden in Bot sessions even when showContextUsage=true
+        expect(screen.queryByTestId('context-usage-ring')).not.toBeInTheDocument()
+
+        // 2. Typing "/" shows templates but never shows /compact (or /model)
+        const textarea = screen.getByTestId('composer-input')
+        await user.type(textarea, '/')
+        const menu = screen.getByRole('listbox')
+        expect(within(menu).getByText('/status-check')).toBeInTheDocument()
+        expect(within(menu).queryByText('/compact')).not.toBeInTheDocument()
+        expect(within(menu).queryByText('/压缩')).not.toBeInTheDocument()
+        expect(within(menu).queryByText('/model')).not.toBeInTheDocument()
+
+        // 3. Typing "/compact" manually does not open a compact suggestion and does not call onCompact
+        await user.type(textarea, 'compact')
+        expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
+        await user.keyboard('{Enter}')
+
+        await waitFor(() => {
+            expect(onSend).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    text: '/compact',
+                    followUpMode: 'queue',
+                }),
+            )
+        })
+        expect(onCompact).not.toHaveBeenCalled()
+    })
 })

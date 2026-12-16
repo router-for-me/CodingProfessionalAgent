@@ -3742,6 +3742,12 @@ describe('useAgentStream bot execution policies', () => {
         })
 
         expect(observedHooks[0]).toEqual({ trigger: 'compact', readOnlyPolicy: true })
+        expect(compactSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+                sessionId: 'bot-sess-1',
+                compactionVisibility: 'internal',
+            }),
+        )
         expect(service.prepareCalls).toHaveLength(1)
         expect(service.prepareCalls[0]?.customSystemPrompt).toBe('BOT_COMPACT_PROTOCOL_PROMPT')
         expect(service.prepareCalls[0]?.expectedPromptRevision).toBe(4)

@@ -432,6 +432,7 @@ function resetServices() {
             abort: vi.fn((sessionId?: string | null) => {
                 mockServices.chatMessages.stop(sessionId)
             }),
+            compact: vi.fn(async () => undefined),
             resumeSession: vi.fn(async (sessionId: string) => {
                 return sessionId
             }),
@@ -1032,10 +1033,19 @@ describe('ComposerContainer Integration', () => {
         expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
         expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
 
+        // Context usage ring is hidden in Bot sessions
+        expect(screen.queryByTestId('context-usage-ring')).not.toBeInTheDocument()
+
         // Emitting composer:stop (e.g. ESC shortcut) must NOT stop the running Bot
         rendererEventBus.emit('composer:stop')
         expect(mockServices.chatMessages.stop).not.toHaveBeenCalled()
         expect(mockAgent.abortCalls).toHaveLength(0)
+
+        // Typing "/" in a Bot session must not show /compact or trigger compact()
+        await user.type(textarea, '/compact')
+        expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
+        await user.keyboard('{Enter}')
+        expect(mockServices.chatMessages.compact).not.toHaveBeenCalled()
 
         releaseHold()
     })

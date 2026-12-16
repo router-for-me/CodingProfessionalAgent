@@ -12,6 +12,7 @@ import { setHostBridge } from './hostTransport'
 import { useSessionStore } from '@/stores/sessionStore'
 import { useProjectStore } from '@/stores/projectStore'
 import { useSessionRunStore } from '@/stores/sessionRunStore'
+import { useCompactionOverlayStore } from '@/stores/compactionOverlayStore'
 import { useMessageStore } from '@/stores/messageStore'
 import { useUiStore } from '@/stores/uiStore'
 import { useSkillUsageStore } from '@/stores/skillUsageStore'
@@ -1087,5 +1088,58 @@ describe('createHostServices', () => {
         expect(hostWebConfigure).not.toHaveBeenCalled()
 
         await host.reset()
+    })
+
+    it('suppresses chatMessages.isCompacting for Bot sessions while preserving it for normal sessions', () => {
+        useSessionStore.setState({
+            sessions: [
+                {
+                    id: 'sess-normal-compact',
+                    title: 'Normal Session',
+                    pinned: false,
+                    createdAt: 1,
+                    updatedAt: 1,
+                },
+                {
+                    id: 'sess-bot-compact',
+                    botId: 'bot-silent-1',
+                    title: 'Silent Bot',
+                    pinned: false,
+                    createdAt: 1,
+                    updatedAt: 1,
+                },
+            ],
+            currentSessionId: 'sess-bot-compact',
+        })
+        useCompactionOverlayStore.getState().setCompacting('sess-normal-compact', true)
+        useCompactionOverlayStore.getState().setCompacting('sess-bot-compact', true)
+
+        const services = createHostServices()
+        const chatMessages = services.chatMessages!
+        expect(chatMessages.isCompacting?.('sess-normal-compact')).toBe(true)
+        expect(chatMessages.isCompacting?.('sess-bot-compact')).toBe(false)
+
+        // Subscribing reacts if a session later hydrates its botId while compacting
+        useCompactionOverlayStore.getState().setCompacting('sess-hydrating-bot', true)
+        expect(chatMessages.isCompacting?.('sess-hydrating-bot')).toBe(true)
+        const listener = vi.fn()
+        const unsubscribe = chatMessages.subscribeCompaction?.('sess-hydrating-bot', listener)
+        useSessionStore.setState({
+            sessions: [
+                ...useSessionStore.getState().sessions,
+                {
+                    id: 'sess-hydrating-bot',
+                    botId: 'bot-hydrated-1',
+                    title: 'Hydrated Bot',
+                    pinned: false,
+                    createdAt: 2,
+                    updatedAt: 2,
+                },
+            ],
+        })
+        expect(listener).toHaveBeenCalled()
+        expect(chatMessages.isCompacting?.('sess-hydrating-bot')).toBe(false)
+        unsubscribe?.()
+        useCompactionOverlayStore.getState().clearAll()
     })
 })

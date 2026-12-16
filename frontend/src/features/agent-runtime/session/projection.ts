@@ -318,7 +318,9 @@ export function projectConversation(
         }
 
         if (entry.kind === 'compaction') {
+            // Bot session compaction runs strictly in the background with no frontend divider.
             const isInternalCompaction =
+                isBotSession ||
                 entry.visibility === 'internal' ||
                 (entry.visibility === undefined && inLegacyInternalBotTurn)
             if (!isInternalCompaction) {

@@ -2068,12 +2068,24 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
             })
         },
         isCompacting(sessionId: string): boolean {
+            if (isBotSessionId(sessionId)) return false
             return Boolean(useCompactionOverlayStore.getState().bySession[sessionId])
         },
-        subscribeCompaction(_sessionId: string, listener: () => void): () => void {
-            return useCompactionOverlayStore.subscribe(() => {
+        subscribeCompaction(sessionId: string, listener: () => void): () => void {
+            let previousIsBotSession = isBotSessionId(sessionId)
+            const unsubscribeOverlay = useCompactionOverlayStore.subscribe(() => {
                 listener()
             })
+            const unsubscribeSessions = useSessionStore.subscribe(() => {
+                const nextIsBotSession = isBotSessionId(sessionId)
+                if (nextIsBotSession === previousIsBotSession) return
+                previousIsBotSession = nextIsBotSession
+                listener()
+            })
+            return () => {
+                unsubscribeOverlay()
+                unsubscribeSessions()
+            }
         },
         isBuildingSystemPrompt(sessionId: string): boolean {
             const local = useSystemPromptBuildStore.getState().bySession.get(sessionId)

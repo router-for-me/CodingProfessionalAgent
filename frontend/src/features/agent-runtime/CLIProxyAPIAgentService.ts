@@ -2219,6 +2219,9 @@ export class CLIProxyAPIAgentService implements AgentService {
                 ...(prepared.retryDelaysMs ? { retryDelaysMs: prepared.retryDelaysMs } : {}),
                 ...(prepared.retryOnAllErrors ? { retryOnAllErrors: true } : {}),
                 ...(input.turnVisibility ? { turnVisibility: input.turnVisibility } : {}),
+                ...(input.compactionVisibility
+                    ? { compactionVisibility: input.compactionVisibility }
+                    : {}),
                 ...(prepared.claimToken ? { claimToken: prepared.claimToken } : {}),
                 initialCachedContext: prepared.fastContextCompaction
                     ? undefined
@@ -2493,9 +2496,17 @@ export class CLIProxyAPIAgentService implements AgentService {
                     }
                 }
 
-                const entry = result.entry
-                const authoritative: readonly ConversationEntry[] =
-                    result.entries ?? [...input.entries, entry]
+                const entry =
+                    result.entry && input.compactionVisibility
+                        ? { ...result.entry, visibility: input.compactionVisibility }
+                        : result.entry
+                const authoritative: readonly ConversationEntry[] = result.entries
+                    ? result.entries.map((item) =>
+                          entry && item.kind === 'compaction' && item.id === entry.id
+                              ? entry
+                              : item,
+                      )
+                    : [...input.entries, entry]
 
                 if (entry) {
                     await HookProvider.execute(

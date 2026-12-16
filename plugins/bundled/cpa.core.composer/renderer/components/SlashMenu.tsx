@@ -40,6 +40,7 @@ export interface BuildSlashSuggestionsInput {
     actions?: readonly ActionContribution[]
     includeSkills?: boolean
     skillsOnly?: boolean
+    hideCompactCommand?: boolean
     hideModelCommand?: boolean
     usageCounts?: SkillUsageCountsInput
     pinnedSkills?: PinnedSkillsInput
@@ -115,6 +116,9 @@ export function buildSlashSuggestionsWithDiagnostics(
                   : rawName
 
         if (commandBody === 'compact') {
+            if (input.hideCompactCommand) {
+                continue
+            }
             hasCompact = true
         } else if (commandBody === 'model') {
             if (input.hideModelCommand) {
@@ -154,7 +158,7 @@ export function buildSlashSuggestionsWithDiagnostics(
     }
 
     // 1. Register builtin Compact command if not already registered via actions
-    if (!hasCompact && !input.skillsOnly) {
+    if (!hasCompact && !input.skillsOnly && !input.hideCompactCommand) {
         const compactName = (input.compactName || 'compact').trim()
         const compactDesc =
             input.compactDescription ?? 'Compact conversation context'

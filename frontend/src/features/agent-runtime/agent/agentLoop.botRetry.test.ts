@@ -468,4 +468,89 @@ describe('AgentLoop bot single-retry & internal visibility policy', () => {
         expect(asyncRollback).toHaveBeenCalledTimes(1)
         expect(asyncRollback).toHaveBeenCalledWith(false, 'Aborted before session run', { aborted: true })
     })
+
+    it('stamps compactionVisibility=internal onto auto-compaction entries even during visible Bot user turns', async () => {
+        const client = new ScriptedClient([{ kind: 'done', text: 'Visible Bot reply after background compaction' }])
+        const compactFn = vi.fn(async (entries: readonly any[]) => {
+            const compactionEntry = {
+                id: 'cmp-bot-bg-1',
+                sessionId: 'bot-sess-1',
+                createdAt: 10,
+                kind: 'compaction' as const,
+                summary: 'Background Bot summary',
+                firstKeptEntryId: entries[0]?.id ?? 'u-bot-visible',
+                tokensBefore: 120_000,
+            }
+            return {
+                entry: compactionEntry,
+                entries: [...entries, compactionEntry],
+            }
+        })
+        const loop = new AgentLoop({
+            client,
+            compact: compactFn as any,
+        })
+
+        const events = await collectEvents(
+            loop.run({
+                runId: 'run-bot-visible-compact',
+                sessionId: 'bot-sess-1',
+                entries: [
+                    {
+                        id: 'u-old-1',
+                        sessionId: 'bot-sess-1',
+                        createdAt: 1,
+                        kind: 'user',
+                        content: [{ type: 'text', text: 'x'.repeat(20_000) }],
+                    },
+                    {
+                        id: 'a-old-1',
+                        sessionId: 'bot-sess-1',
+                        createdAt: 2,
+                        kind: 'assistant',
+                        model: model.id,
+                        status: 'done',
+                        stopReason: 'stop',
+                        content: [{ type: 'text', text: 'Old reply' }],
+                        usage: {
+                            input: 110_000,
+                            output: 5_000,
+                            cacheRead: 0,
+                            cacheWrite: 0,
+                            totalTokens: 115_000,
+                            cost: {
+                                input: 0,
+                                output: 0,
+                                cacheRead: 0,
+                                cacheWrite: 0,
+                                total: 0,
+                            },
+                        },
+                    },
+                ],
+                userEntry: makeUserEntry('u-bot-visible', 'Check latest status'),
+                model,
+                systemPrompt: 'Bot system prompt',
+                tools: [],
+                compactionSettings: { enabled: true, thresholdRatio: 0.8 },
+                turnVisibility: 'visible',
+                compactionVisibility: 'internal',
+            }),
+        )
+
+        expect(compactFn).toHaveBeenCalledTimes(1)
+        const compactionEnd = events.find((e) => e.type === 'compaction-end')
+        expect(compactionEnd).toBeDefined()
+        if (compactionEnd?.type === 'compaction-end') {
+            expect(compactionEnd.entry?.visibility).toBe('internal')
+        }
+        const agentEnd = events.find((e) => e.type === 'agent-end')
+        expect(agentEnd).toBeDefined()
+        if (agentEnd?.type === 'agent-end') {
+            const storedCompaction = agentEnd.entries?.find((e) => e.kind === 'compaction')
+            expect(storedCompaction?.visibility).toBe('internal')
+            const storedAssistant = agentEnd.entries?.find((e) => e.id !== 'a-old-1' && e.kind === 'assistant')
+            expect(storedAssistant?.visibility).toBe('visible')
+        }
+    })
 })

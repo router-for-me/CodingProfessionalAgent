@@ -228,6 +228,8 @@ export interface AgentStreamChatInput {
     isNewSession?: boolean
     /** Optional entry visibility marker ('visible' | 'internal') for entries created in this turn. */
     turnVisibility?: EntryVisibility
+    /** Optional visibility override stamped onto newly created compaction entries in this run. */
+    compactionVisibility?: EntryVisibility
     signal?: AbortSignal
     /** Reports when this run starts or finishes building a new enhanced system prompt. */
     onSystemPromptBuildChange?: (active: boolean) => void
@@ -251,6 +253,8 @@ export interface AgentCompactInput {
     runId: string
     entries: readonly ConversationEntry[]
     customInstructions?: string
+    /** Optional visibility marker stamped onto the resulting compaction entry. */
+    compactionVisibility?: EntryVisibility
     signal?: AbortSignal
     onSystemPromptBuildChange?: (active: boolean) => void
 }

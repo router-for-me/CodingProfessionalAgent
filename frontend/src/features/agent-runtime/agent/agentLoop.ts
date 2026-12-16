@@ -151,6 +151,8 @@ export interface AgentRunInput {
     retryOnAllErrors?: boolean
     /** Optional entry visibility marker ('visible' | 'internal') stamped onto newly created entries in this run. */
     turnVisibility?: EntryVisibility
+    /** Optional entry visibility override stamped onto newly created compaction entries in this run. */
+    compactionVisibility?: EntryVisibility
     /** Optional active execution lease token forwarded into ToolExecutionContext. */
     claimToken?: string
 }
@@ -607,6 +609,7 @@ export class AgentLoop {
         baseReasoningEffort: string | undefined
     } | null = null
     private activeTurnVisibility: EntryVisibility | undefined = undefined
+    private activeCompactionVisibility: EntryVisibility | undefined = undefined
     private activeClaimToken: string | undefined = undefined
 
     private activeRunId: string | null = null
@@ -1007,6 +1010,7 @@ export class AgentLoop {
         const effectiveRetryDelaysMs = input.retryDelaysMs
         const retryOnAllErrors = input.retryOnAllErrors === true
         this.activeTurnVisibility = turnVisibility
+        this.activeCompactionVisibility = input.compactionVisibility
         this.activeClaimToken = input.claimToken
 
         // Append userEntry at most once (dedupe by id).
@@ -1469,6 +1473,7 @@ export class AgentLoop {
             if (this.activeRunCacheState?.token === token) {
                 this.activeRunCacheState = null
                 this.activeTurnVisibility = undefined
+                this.activeCompactionVisibility = undefined
                 this.activeClaimToken = undefined
             }
         }
@@ -1577,9 +1582,12 @@ export class AgentLoop {
                 return { did: false, aborted: true }
             }
 
+            const effectiveCompactionVisibility =
+                this.activeCompactionVisibility ??
+                (this.activeTurnVisibility === 'internal' ? 'internal' : undefined)
             const stampedCompactionEntry: CompactionEntry | undefined =
-                result.entry && this.activeTurnVisibility === 'internal'
-                    ? { ...result.entry, visibility: 'internal' }
+                result.entry && effectiveCompactionVisibility
+                    ? { ...result.entry, visibility: effectiveCompactionVisibility }
                     : result.entry
 
             // Replace stable entries with compacted result (defensive copies).

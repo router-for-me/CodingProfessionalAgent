@@ -471,7 +471,7 @@ export function ChatView(props: ChatViewProps) {
                     isRunActive={(isRunActive && !isSilentInternalTurn) || isRestartingWorktree}
                     suppressPendingPlaceholder={isSilentInternalTurn}
                     activeTurnStartedAt={worktreeRestart?.startedAt}
-                    isCompacting={isCompacting && !isSilentInternalTurn}
+                    isCompacting={isCompacting && !isSilentInternalTurn && !isBotSession}
                     isBuildingSystemPrompt={isBuildingSystemPrompt && !isSilentInternalTurn}
                     contentTestId="message-list-content"
                 />

@@ -4600,12 +4600,18 @@ export function useAgentStream(
                     '',
                 )
 
+                const isBotCompactSession = Boolean(
+                    session?.botId || compactPolicy?.botId,
+                )
                 const result = await service.compact({
                     prepared,
                     sessionId,
                     runId,
                     entries,
                     customInstructions: focus?.trim() || undefined,
+                    ...(isBotCompactSession
+                        ? { compactionVisibility: 'internal' as const }
+                        : {}),
                     signal: ac.signal,
                     onSystemPromptBuildChange: reportSystemPromptBuild(rt, sessionId, runId, token),
                 })
@@ -4615,17 +4621,31 @@ export function useAgentStream(
                     if (event.type === 'error' || event.type === 'aborted') {
                         terminalEventBroadcasted = true
                     }
-                    const outgoingEvent =
-                        event.type === 'error' && isEnhancementFailure(event.preflightCode)
+                    const normalizedEvent =
+                        isBotCompactSession &&
+                        event.type === 'compaction-end' &&
+                        event.entry &&
+                        event.entry.visibility !== 'internal'
                             ? {
                                   ...event,
+                                  entry: {
+                                      ...event.entry,
+                                      visibility: 'internal' as const,
+                                  },
+                              }
+                            : event
+                    const outgoingEvent =
+                        normalizedEvent.type === 'error' &&
+                        isEnhancementFailure(normalizedEvent.preflightCode)
+                            ? {
+                                  ...normalizedEvent,
                                   message: String(
-                                      i18n.t(`agent.preflight.${event.preflightCode}`, {
-                                          defaultValue: event.message,
+                                      i18n.t(`agent.preflight.${normalizedEvent.preflightCode}`, {
+                                          defaultValue: normalizedEvent.message,
                                       }),
                                   ),
                               }
-                            : event
+                            : normalizedEvent
                     void getHostBridge()?.SessionBroadcastStreamEvent(
                         sessionId,
                         runId,
@@ -5617,6 +5637,9 @@ export function useAgentStream(
                             userEntry,
                             isNewSession: isFreshMainSession,
                             turnVisibility: payload.turnVisibility,
+                            ...(isBotRunSession
+                                ? { compactionVisibility: 'internal' as const }
+                                : {}),
                             signal: ac.signal,
                             onSystemPromptBuildChange: reportSystemPromptBuild(rt, boundSessionId!, boundRunId!, token),
                             getRuntimeSettings: createRuntimeSettingsResolver(boundSessionId!),
@@ -6742,6 +6765,9 @@ export function useAgentStream(
                         entries,
                         isNewSession: false,
                         ...(resumedTurnVisibility ? { turnVisibility: resumedTurnVisibility } : {}),
+                        ...(isBotResumeSession
+                            ? { compactionVisibility: 'internal' as const }
+                            : {}),
                         signal: ac.signal,
                         onSystemPromptBuildChange: reportSystemPromptBuild(rt, boundSessionId, boundRunId, token),
                         getRuntimeSettings: createRuntimeSettingsResolver(boundSessionId),

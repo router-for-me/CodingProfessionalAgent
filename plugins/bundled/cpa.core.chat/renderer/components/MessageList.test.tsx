@@ -1168,7 +1168,7 @@ describe('MessageList stick-to-bottom', () => {
     expect(screen.queryByTestId('assistant-message-actions')).not.toBeInTheDocument()
   })
 
-  it('wraps non-compact Bot compaction dividers and buildStatus inside bot-message-bubble', () => {
+  it('hides compaction dividers and pending compaction progress in non-compact Bot sessions while keeping buildStatus inside bot-message-bubble', () => {
     const now = Date.now()
     const messages: DisplayMessage[] = [
       {
@@ -1191,11 +1191,11 @@ describe('MessageList stick-to-bottom', () => {
       />,
     )
 
+    expect(screen.queryByTestId('compaction-divider')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('compaction-progress')).not.toBeInTheDocument()
     const botBubbles = screen.getAllByTestId('bot-message-bubble')
-    expect(botBubbles).toHaveLength(3)
-    expect(botBubbles[0]).toContainElement(screen.getByTestId('compaction-divider'))
-    expect(botBubbles[1]).toContainElement(screen.getByTestId('compaction-progress'))
-    expect(botBubbles[2]).toContainElement(screen.getByTestId('system-prompt-build-status'))
+    expect(botBubbles).toHaveLength(1)
+    expect(botBubbles[0]).toContainElement(screen.getByTestId('system-prompt-build-status'))
   })
 
   it('renders three-dot background processing indicator after sending a message in a Bot session and hides top TurnHeader while streaming', () => {
@@ -1301,8 +1301,9 @@ describe('MessageList stick-to-bottom', () => {
     )
 
     const liveBubble = screen.getByTestId('bot-message-bubble')
-    expect(liveBubble).toContainElement(screen.getByTestId('compaction-divider'))
-    expect(liveBubble).toContainElement(screen.getByTestId('bot-processing-indicator'))
+    expect(liveBubble).toHaveTextContent('Scanning logs')
+    expect(screen.queryByTestId('compaction-divider')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('compaction-progress')).not.toBeInTheDocument()
     expect(screen.queryByTestId('turn-header')).not.toBeInTheDocument()
 
     rerender(
@@ -1711,6 +1712,7 @@ describe('MessageList stick-to-bottom', () => {
         compactActivity
         isBotSession
         isRunActive
+        isCompacting
         messages={messages}
         onApproveTool={() => undefined}
         onRejectTool={() => undefined}
@@ -1718,7 +1720,8 @@ describe('MessageList stick-to-bottom', () => {
     )
 
     const bubble = screen.getByTestId('bot-message-bubble')
-    expect(bubble).toContainElement(screen.getByTestId('compaction-divider'))
+    expect(screen.queryByTestId('compaction-divider')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('compaction-progress')).not.toBeInTheDocument()
     expect(bubble).toContainElement(screen.getByTestId('bot-processing-indicator'))
     expect(screen.getAllByTestId('bot-processing-dot')).toHaveLength(3)
     expect(screen.queryByTestId('tool-activity-stack')).not.toBeInTheDocument()
@@ -1792,6 +1795,7 @@ describe('MessageList stick-to-bottom', () => {
       />,
     )
 
+    expect(screen.queryByTestId('compaction-divider')).not.toBeInTheDocument()
     expect(screen.getByTestId('user-message-timestamp')).toHaveTextContent('2026-12-09 23:01:05')
     expect(screen.getByTestId('bot-message-timestamp')).toHaveTextContent('2026-12-09 23:02:23')
   })

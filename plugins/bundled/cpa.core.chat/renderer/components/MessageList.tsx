@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { SessionUnreadRevealRequest } from '@cpa/plugin-api'
 import { cn, useChatRenderers, useTranslation } from '@cpa/plugin-ui'
 import type {
@@ -168,13 +168,23 @@ export function MessageList({
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const flashRafRef = useRef<number | null>(null)
   const handledRevealNonceRef = useRef<number | null>(null)
-  const lastUserMessage = findLastUserMessage(messages)
+  // Bot session compaction runs silently in the background with no visible UI trace.
+  const effectiveMessages = useMemo(
+    () =>
+      isBotSession
+        ? messages.filter((message) => message.kind !== 'compaction')
+        : messages,
+    [isBotSession, messages],
+  )
+  const effectiveIsCompacting = isBotSession ? false : isCompacting
+
+  const lastUserMessage = findLastUserMessage(effectiveMessages)
   const lastUserMessageKey = lastUserMessage
     ? `${lastUserMessage.id}:${lastUserMessage.content}`
     : ''
   const lastUserMessageKeyRef = useRef(lastUserMessageKey)
 
-  const scrollKey = computeScrollFingerprint(messages, isCompacting, sessionKey)
+  const scrollKey = computeScrollFingerprint(effectiveMessages, effectiveIsCompacting, sessionKey)
   const buildStatus = isBuildingSystemPrompt ? <SystemPromptBuildStatus key="system-prompt-build-status" /> : null
 
   useEffect(() => {
@@ -271,13 +281,13 @@ export function MessageList({
 
     const targetInfo = compactActivity
       ? resolveUnreadBotRevealTargets(
-          groupChatTurns(messages),
+          groupChatTurns(effectiveMessages),
           unreadRevealRequest.afterMessageId,
           toolOverlays,
           chatRenderers,
         )
       : resolveNonCompactUnreadBotRevealTargets(
-          messages,
+          effectiveMessages,
           unreadRevealRequest.afterMessageId,
           toolOverlays,
           chatRenderers,
@@ -295,7 +305,7 @@ export function MessageList({
       return
     }
 
-    const totalItems = compactActivity ? groupChatTurns(messages).length : messages.length
+    const totalItems = compactActivity ? groupChatTurns(effectiveMessages).length : effectiveMessages.length
     const maxVisible = compactActivity ? maxInitialTurns : DEFAULT_WINDOWED_MESSAGES
     const hiddenCount = !expandedAllHistory && totalItems > maxVisible ? totalItems - maxVisible : 0
     if (targetInfo.firstIndex < hiddenCount) {
@@ -357,7 +367,7 @@ export function MessageList({
     unreadRevealRequest,
     isSessionReady,
     compactActivity,
-    messages,
+    effectiveMessages,
     toolOverlays,
     chatRenderers,
     expandedAllHistory,
@@ -411,10 +421,10 @@ export function MessageList({
           >
           {compactActivity
             ? renderCompactTurns(
-                messages,
+                effectiveMessages,
                 isRunActive,
                 activeTurnStartedAt,
-                isCompacting,
+                effectiveIsCompacting,
                 buildStatus,
                 {
                   onApproveTool,
@@ -442,13 +452,13 @@ export function MessageList({
               )
             : (() => {
                 const shouldWindowMessages =
-                  !expandedAllHistory && messages.length > DEFAULT_WINDOWED_MESSAGES
+                  !expandedAllHistory && effectiveMessages.length > DEFAULT_WINDOWED_MESSAGES
                 const hiddenCount = shouldWindowMessages
-                  ? messages.length - DEFAULT_WINDOWED_MESSAGES
+                  ? effectiveMessages.length - DEFAULT_WINDOWED_MESSAGES
                   : 0
                 const visibleMessages = shouldWindowMessages
-                  ? messages.slice(hiddenCount)
-                  : messages
+                  ? effectiveMessages.slice(hiddenCount)
+                  : effectiveMessages
 
                 return (
                   <>
@@ -471,13 +481,7 @@ export function MessageList({
                     )}
                     {visibleMessages.map((message) => {
                       if (message.kind === 'compaction') {
-                        return isBotSession ? (
-                          <BotStatusBubble key={message.id}>
-                            <CompactionDivider />
-                          </BotStatusBubble>
-                        ) : (
-                          <CompactionDivider key={message.id} />
-                        )
+                        return <CompactionDivider key={message.id} />
                       }
                       // User message edit menus must escape the row's paint bounds.
                       const isUser = message.role === 'user'
@@ -524,14 +528,8 @@ export function MessageList({
                   </>
                 )
               })()}
-          {!compactActivity && isCompacting ? (
-            isBotSession ? (
-              <BotStatusBubble>
-                <CompactionDivider pending />
-              </BotStatusBubble>
-            ) : (
-              <CompactionDivider pending />
-            )
+          {!compactActivity && effectiveIsCompacting ? (
+            <CompactionDivider pending />
           ) : null}
           {!compactActivity && buildStatus ? (
             isBotSession ? (
@@ -1210,7 +1208,6 @@ function isVisibleBotAssistantTurn(
   _toolOverlays?: Readonly<Record<string, ToolLiveOverlay>>,
   chatRenderers?: readonly any[],
 ): boolean {
-  if (turn.items.some((item) => item.type === 'compaction')) return true
   const messages = assistantTurnMessages(turn)
   if (messages.length === 0) return false
   const merged = mergeAssistantTurn(messages, turn.startedAt, false, turn.pausedMs)

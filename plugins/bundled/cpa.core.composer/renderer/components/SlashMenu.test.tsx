@@ -231,6 +231,45 @@ describe('buildSlashSuggestions', () => {
         expect(matchEnModPrefixInZh.map((item) => item.command)).toEqual(['/模型'])
     })
 
+    it('hides /compact (including localized names and slash actions) when hideCompactCommand is true', () => {
+        const items = buildSlashSuggestions({
+            query: '',
+            skills: [],
+            prompts: [{ name: 'ship', description: 'Deploy release' }],
+            compactName: '压缩',
+            compactDescription: '压缩对话上下文',
+            modelName: '模型',
+            modelDescription: '打开模型选择器',
+            hideCompactCommand: true,
+            actions: [
+                {
+                    id: 'compact',
+                    title: 'Compact',
+                    description: 'Compact context',
+                    handler: () => undefined,
+                } as any,
+                {
+                    id: 'open-model-selector',
+                    title: 'Model',
+                    description: 'Open model selector',
+                    handler: () => undefined,
+                } as any,
+            ],
+        })
+        expect(items.map((item) => item.command)).toEqual(['/model', '/ship'])
+
+        const hiddenBoth = buildSlashSuggestions({
+            query: 'comp',
+            skills: [],
+            prompts: [{ name: 'ship', description: 'Deploy release' }],
+            compactName: '压缩',
+            compactDescription: '压缩对话上下文',
+            hideCompactCommand: true,
+            hideModelCommand: true,
+        })
+        expect(hiddenBoth).toEqual([])
+    })
+
     it('pins skills to the top of the slash skill list and sorts pinned skills by usage frequency descending', () => {
         const items = buildSlashSuggestions({
             query: '',

@@ -930,6 +930,15 @@ const BaseComposer = memo(function BaseComposer({
     const compactDescription = t('slash.compact.description', { defaultValue: 'Compact conversation context' })
     const modelName = t('slash.model.name', { defaultValue: 'model' })
     const modelDescription = t('slash.model.description', { defaultValue: 'Open model selector' })
+    const reservedSlashNames = useMemo(
+        () => [
+            ...(isBotSession
+                ? []
+                : [...COMPACT_COMMAND_ALIASES, ...MODEL_COMMAND_ALIASES, compactName, modelName]),
+            ...prompts.map((prompt) => prompt.name),
+        ],
+        [isBotSession, compactName, modelName, prompts],
+    )
 
     const previewResources = slashFrozenRef.current ?? { skills: activeSkills, prompts }
     const previewBuild =
@@ -945,6 +954,7 @@ const BaseComposer = memo(function BaseComposer({
                   compactDescription,
                   modelName,
                   modelDescription,
+                  hideCompactCommand: isBotSession,
                   hideModelCommand: isBotSession,
                   usageCounts: effectiveUsageCounts,
                   pinnedSkills,
@@ -980,6 +990,7 @@ const BaseComposer = memo(function BaseComposer({
                       compactDescription,
                       modelName,
                       modelDescription,
+                      hideCompactCommand: isBotSession,
                       hideModelCommand: isBotSession,
                       usageCounts: effectiveUsageCounts,
                       pinnedSkills,
@@ -1165,28 +1176,30 @@ const BaseComposer = memo(function BaseComposer({
         const trimmedReferences = references.map((ref) => ({
             ...ref, start: ref.start - leadingWhitespace,
         })).filter((ref) => ref.start >= 0 && trimmed.startsWith(`$${ref.name}`, ref.start))
-        const parsed = parseSlashCommand(trimmed, {
-            compact: [compactName],
-            model: [modelName],
-        })
+        if (!isBotSession) {
+            const parsed = parseSlashCommand(trimmed, {
+                compact: [compactName],
+                model: [modelName],
+            })
 
-        if (parsed.type === 'compact') {
-            return {
-                text: trimmed,
-                references: trimmedReferences,
-                isCompact: true,
-                focus: parsed.focus,
-                isModel: false,
+            if (parsed.type === 'compact') {
+                return {
+                    text: trimmed,
+                    references: trimmedReferences,
+                    isCompact: true,
+                    focus: parsed.focus,
+                    isModel: false,
+                }
             }
-        }
 
-        if (parsed.type === 'model') {
-            return {
-                text: trimmed,
-                references: trimmedReferences,
-                isCompact: false,
-                focus: '',
-                isModel: true,
+            if (parsed.type === 'model') {
+                return {
+                    text: trimmed,
+                    references: trimmedReferences,
+                    isCompact: false,
+                    focus: '',
+                    isModel: true,
+                }
             }
         }
 
@@ -1223,7 +1236,7 @@ const BaseComposer = memo(function BaseComposer({
 
         const normalized = normalizeSkillDraft(
             readSkillDraftParts(textareaRef.current), activeSkills, skillTrigger,
-            [...COMPACT_COMMAND_ALIASES, ...MODEL_COMMAND_ALIASES, compactName, modelName, ...prompts.map((prompt) => prompt.name)],
+            reservedSlashNames,
         )
         const raw = normalized.text
         const trimmed = raw.trim()
@@ -1240,7 +1253,7 @@ const BaseComposer = memo(function BaseComposer({
             handleOpenModelSelector()
             return
         }
-        if (expanded.isCompact) {
+        if (expanded.isCompact && !isBotSession) {
             if (isRunning) return
             if (!onCompact) {
                 const message = t('composer.compactUnavailable', { defaultValue: 'Compact is unavailable' })
@@ -1511,6 +1524,10 @@ const BaseComposer = memo(function BaseComposer({
     const applySlashSuggestion = (item: SlashSuggestion) => {
         if (item.group === 'skill') {
             insertSelectedSkill(item.command.slice(1))
+            setSlashOpen(false)
+            return
+        }
+        if (item.action === 'compact' && isBotSession) {
             setSlashOpen(false)
             return
         }
@@ -2197,7 +2214,7 @@ const BaseComposer = memo(function BaseComposer({
                             skills={activeSkills}
                             trigger={skillTrigger}
                             references={quickModelPickerOpen ? [] : draftReferences}
-                            reservedSlashNames={[...COMPACT_COMMAND_ALIASES, ...MODEL_COMMAND_ALIASES, compactName, modelName, ...prompts.map((prompt) => prompt.name)]}
+                            reservedSlashNames={reservedSlashNames}
                             disabled={sending || isWorktreeBlocked || anyPeriodicPickerOpen}
                             maxHeight={TEXTAREA_MAX_HEIGHT}
                             placeholder={
