@@ -92,15 +92,37 @@ export const askAgentEntry = definePluginEntry({
                 riskLevel: 'read',
                 requiresApproval: false,
                 approvalCategory: 'user-interaction',
-                create: (ctx: any) =>
-                    createAskTool({
+                create: (ctx: any) => {
+                    const resolveSessionService = () =>
+                        ctx?.services?.sessions ?? context.getService?.(SessionServiceToken)
+                    const isBotSession = (sessionId: string): boolean => {
+                        try {
+                            const sessionService = resolveSessionService()
+                            const snapshot = sessionService?.getSnapshot?.()
+                            const matched = Array.isArray(snapshot)
+                                ? snapshot.find((item: any) => item?.id === sessionId)
+                                : undefined
+                            return typeof matched?.botId === 'string' && matched.botId.trim().length > 0
+                        } catch {
+                            return false
+                        }
+                    }
+
+                    // Bots must ask users directly inside the conversation instead of using the ask modal tool.
+                    const ctxBotId = typeof ctx?.botId === 'string' ? ctx.botId.trim() : ''
+                    const ctxSessionId = typeof ctx?.sessionId === 'string' ? ctx.sessionId.trim() : ''
+                    if (ctxBotId.length > 0 || (ctxSessionId.length > 0 && isBotSession(ctxSessionId))) {
+                        return null
+                    }
+
+                    return createAskTool({
                         capabilityClient: ctx?.capabilityClient ?? context.capabilityClient,
                         getSessionTitle: (sessionId: string) => {
                             try {
-                                const sessionService = context.getService?.(SessionServiceToken)
+                                const sessionService = resolveSessionService()
                                 const snapshot = sessionService?.getSnapshot?.()
                                 const matched = Array.isArray(snapshot)
-                                    ? snapshot.find((item) => item?.id === sessionId)
+                                    ? snapshot.find((item: any) => item?.id === sessionId)
                                     : undefined
                                 return typeof matched?.title === 'string' && matched.title.trim()
                                     ? matched.title.trim()
@@ -109,35 +131,9 @@ export const askAgentEntry = definePluginEntry({
                                 return undefined
                             }
                         },
-                        isBotSession: (sessionId: string) => {
-                            try {
-                                const sessionService = context.getService?.(SessionServiceToken)
-                                const snapshot = sessionService?.getSnapshot?.()
-                                const matched = Array.isArray(snapshot)
-                                    ? snapshot.find((item) => item?.id === sessionId)
-                                    : undefined
-                                return typeof matched?.botId === 'string' && matched.botId.trim().length > 0
-                            } catch {
-                                return false
-                            }
-                        },
-                        getCurrentSessionId: () => {
-                            try {
-                                const sessionService = context.getService?.(SessionServiceToken)
-                                return sessionService?.getCurrentSessionId?.() ?? null
-                            } catch {
-                                return null
-                            }
-                        },
-                        markSessionUnread: (sessionId: string, unread: boolean) => {
-                            try {
-                                const sessionService = context.getService?.(SessionServiceToken)
-                                sessionService?.markUnread?.(sessionId, unread)
-                            } catch {
-                                // Ignore unread failures in isolated test contexts
-                            }
-                        },
-                    }),
+                        isBotSession,
+                    })
+                },
             },
         })
     },

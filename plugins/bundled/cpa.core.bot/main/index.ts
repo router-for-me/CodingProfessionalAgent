@@ -74,21 +74,6 @@ export const botMainEntry = definePluginEntry({
             return runs.some((run) => run.sessionId === sessionId && run.status !== 'idle')
         }
 
-        const isSessionAwaitingAsk = async (sessionId: string): Promise<boolean> => {
-            if (typeof context.capabilityClient?.invoke !== 'function') {
-                return true
-            }
-            try {
-                const res = (await context.capabilityClient.invoke('ask:getRequests', [
-                    { sessionId },
-                ])) as { request?: unknown } | null
-                return Boolean(res?.request)
-            } catch {
-                // Fail safe: preserve claim if ask status cannot be verified
-                return true
-            }
-        }
-
         const getLocale = async (): Promise<string | undefined> => {
             try {
                 const kvStoreService = unwrapService(
@@ -158,7 +143,6 @@ export const botMainEntry = definePluginEntry({
             emitEvent,
             notifySystemAlert,
             isSessionActive,
-            isSessionAwaitingAsk,
             getLocale,
             isGloballyEnabled: () => botGloballyEnabled,
             enableWatchdog: true,

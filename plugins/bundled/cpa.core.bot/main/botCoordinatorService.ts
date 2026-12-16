@@ -53,7 +53,6 @@ export interface BotCoordinatorOptions {
     emitEvent?: (event: any, rpcCtx?: any) => void
     notifySystemAlert?: (payload: SystemAlertNotificationPayload) => void | Promise<void>
     isSessionActive?: (sessionId: string) => boolean
-    isSessionAwaitingAsk?: (sessionId: string) => Promise<boolean> | boolean
     getLocale?: () => Promise<string | undefined> | string | undefined
     isGloballyEnabled?: () => boolean
     zombieClaimTimeoutMs?: number
@@ -120,7 +119,6 @@ export class BotCoordinatorService {
     private readonly emitEvent?: (event: any, rpcCtx?: any) => void
     private readonly notifySystemAlert?: (payload: SystemAlertNotificationPayload) => void | Promise<void>
     private readonly isSessionActive?: (sessionId: string) => boolean
-    private readonly isSessionAwaitingAsk?: (sessionId: string) => Promise<boolean> | boolean
     private readonly getLocale?: () => Promise<string | undefined> | string | undefined
     private readonly isGloballyEnabled: () => boolean
     private readonly zombieClaimTimeoutMs: number
@@ -138,7 +136,6 @@ export class BotCoordinatorService {
         this.emitEvent = options.emitEvent
         this.notifySystemAlert = options.notifySystemAlert
         this.isSessionActive = options.isSessionActive
-        this.isSessionAwaitingAsk = options.isSessionAwaitingAsk
         this.getLocale = options.getLocale
         this.isGloballyEnabled = options.isGloballyEnabled ?? (() => true)
         this.zombieClaimTimeoutMs =
@@ -1194,7 +1191,7 @@ export class BotCoordinatorService {
 
     /**
      * Reaps genuinely orphaned runtime claims that exceeded zombieClaimTimeoutMs,
-     * explicitly exempting runs still active in SessionRunRegistry or awaiting user ask input.
+     * explicitly exempting runs still active in SessionRunRegistry.
      */
     async reapStaleClaims(nowOverride?: number): Promise<number> {
         const now =
@@ -1216,17 +1213,6 @@ export class BotCoordinatorService {
         for (const row of candidates) {
             if (this.isSessionActive?.(row.session_id)) {
                 continue
-            }
-            if (this.isSessionAwaitingAsk) {
-                try {
-                    const awaiting = await Promise.resolve(this.isSessionAwaitingAsk(row.session_id))
-                    if (awaiting) {
-                        continue
-                    }
-                } catch {
-                    // Fail safe: keep claim if ask status cannot be verified
-                    continue
-                }
             }
 
             const updated = this.db

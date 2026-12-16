@@ -128,8 +128,6 @@ export interface CreateAskToolOptions {
     capabilityClient?: PluginCapabilityClient
     getSessionTitle?: (sessionId: string) => string | undefined
     isBotSession?: (sessionId: string) => boolean
-    getCurrentSessionId?: () => string | null
-    markSessionUnread?: (sessionId: string, unread: boolean) => void
 }
 
 export function createAskTool(toolOptions?: CreateAskToolOptions): AgentTool {
@@ -186,8 +184,19 @@ export function createAskTool(toolOptions?: CreateAskToolOptions): AgentTool {
                     ? (toolContext as { toolCallId: string }).toolCallId
                     : `ask_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`)
 
-            const isBot = Boolean(toolOptions?.isBotSession?.(sessionId))
-            const enableAutoCountdown = options.length > 0 && !isBot
+            if (toolOptions?.isBotSession?.(sessionId)) {
+                return {
+                    content: [
+                        {
+                            type: 'text',
+                            text: 'The ask tool is not available in Bot sessions. Ask the user directly in the conversation instead.',
+                        },
+                    ],
+                    isError: true,
+                }
+            }
+
+            const enableAutoCountdown = options.length > 0
 
             const request: AskRequest = {
                 id: `ask_req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -204,16 +213,6 @@ export function createAskTool(toolOptions?: CreateAskToolOptions): AgentTool {
 
             // Register active request in store so UI renders overlay
             useAskStore.getState().setRequest(sessionId, request)
-            if (isBot && sessionId && sessionId !== 'default') {
-                const currentId = toolOptions?.getCurrentSessionId?.() ?? null
-                if (currentId !== sessionId) {
-                    try {
-                        toolOptions?.markSessionUnread?.(sessionId, true)
-                    } catch {
-                        // Best-effort unread flag for background Bot questions
-                    }
-                }
-            }
             const effectiveCapClient =
                 toolOptions?.capabilityClient ??
                 ((toolContext as unknown as { capabilityClient?: PluginCapabilityClient })

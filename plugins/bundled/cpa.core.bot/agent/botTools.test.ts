@@ -30,6 +30,7 @@ import {
 } from '../shared/botTypes.js'
 import {
     buildBotCoreSystemPrompt,
+    buildBotTriggerPrompt,
     resolveEffectiveBotSubagentRoles,
 } from '../shared/botPrompt.js'
 
@@ -431,6 +432,7 @@ describe('cpa.core.bot agent tools (bot_set_timer & bot_notify_user)', () => {
         expect(validTokenRes.sessionRunPolicy?.allowedToolNames).not.toContain('bash')
         expect(validTokenRes.sessionRunPolicy?.allowedToolNames).not.toContain('web_search')
         expect(validTokenRes.sessionRunPolicy?.allowedToolNames).not.toContain('edit')
+        expect(validTokenRes.sessionRunPolicy?.allowedToolNames).not.toContain('ask')
         expect(validTokenRes.sessionRunPolicy?.subagentExecutionMode).toBe('async')
         expect(validTokenRes.sessionRunPolicy?.ensureSubagentsEnabled).toBe(true)
 
@@ -546,6 +548,8 @@ describe('cpa.core.bot agent tools (bot_set_timer & bot_notify_user)', () => {
             expect(BOT_ALLOWED_TOOLS).toContain(name)
             expect(BOT_PAUSED_USER_TURN_ALLOWED_TOOLS).toContain(name)
         }
+        expect(BOT_ALLOWED_TOOLS).not.toContain('ask')
+        expect(BOT_PAUSED_USER_TURN_ALLOWED_TOOLS).not.toContain('ask')
 
         const invoke = vi.fn(async (method: string) => {
             if (method === 'bot:get') {
@@ -583,6 +587,7 @@ describe('cpa.core.bot agent tools (bot_set_timer & bot_notify_user)', () => {
             expect(pausedRes.sessionRunPolicy?.allowedToolNames).toContain(name)
         }
         expect(pausedRes.sessionRunPolicy?.allowedToolNames).not.toContain(BOT_SET_TIMER_TOOL_NAME)
+        expect(pausedRes.sessionRunPolicy?.allowedToolNames).not.toContain('ask')
 
         const prompt = buildBotCoreSystemPrompt('Monitor GitHub issues')
         for (const name of expectedTools) {
@@ -596,8 +601,16 @@ describe('cpa.core.bot agent tools (bot_set_timer & bot_notify_user)', () => {
         expect(prompt).toContain('[Sub-agent Completed]')
         expect(prompt).toContain('Invisible Delegation & First-Person User Communication')
         expect(prompt).toContain('NEVER mention sub-agents or internal delegation')
+        expect(prompt).toContain('Ask Questions Only in the Conversation')
+        expect(prompt).toContain('do NOT have an interactive `ask` modal tool')
+        expect(prompt).not.toContain('call `ask` ONLY')
+        expect(prompt).not.toContain('`bot_notify_user`, `ask`')
         expect(prompt).not.toContain('what you dispatched and that you will report back')
+        expect(buildBotTriggerPrompt('self')).not.toContain('or ask')
+        expect(buildBotTriggerPrompt('self')).toContain('bot_notify_user')
         expect(BOT_NOTIFY_USER_DESCRIPTION).toContain('never mention sub-agents')
+        expect(BOT_NOTIFY_USER_DESCRIPTION).toContain('questions')
+        expect(BOT_NOTIFY_USER_DESCRIPTION).not.toContain('without needing a reply')
         expect(BOT_LIST_SUBAGENTS_DESCRIPTION).toContain('never reveal sub-agents')
     })
 

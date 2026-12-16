@@ -664,81 +664,58 @@ describe('cpa.core.ask agent entry', () => {
         await askMainEntry.deactivate?.()
     })
 
-    it('disables the 180-second auto-countdown for sessions owned by a bot', async () => {
-        vi.useFakeTimers()
-        const tool = createAskTool({
-            isBotSession: (sid) => sid === 'bot-sess-ask',
-        })
-        let settled = false
-        const pending = tool
-            .execute(
-                'bot-ask-call-1',
-                {
-                    question: 'Approve action?',
-                    options: ['Yes', { title: 'No', recommended: true }],
-                },
-                { sessionId: 'bot-sess-ask' } as any,
-            )
-            .then((res) => {
-                settled = true
-                return res
-            })
+    it('omits the ask tool for Bot sessions in factory.create while keeping it for ordinary sessions', async () => {
+        let factory: any
+        await askAgentEntry.activate({
+            manifest,
+            generation: 1,
+            capabilities: new Set(['ui.overlay']),
+            events: eventBus,
+            register: vi.fn((reg: any) => {
+                if (reg.kind === 'tool-factory') {
+                    factory = reg.value
+                }
+                return () => {}
+            }),
+            getService: vi.fn(() => ({
+                getSnapshot: () => [
+                    { id: 'ordinary-sess', title: 'Normal Session' },
+                    { id: 'bot-sess-1', title: 'Monitor Bot', botId: 'bot-1' },
+                ],
+            })),
+        } as any)
 
-        const req = useAskStore.getState().getRequest('bot-sess-ask')
-        expect(req).toBeDefined()
-        expect(req?.countdownDeadline).toBeUndefined()
-        expect(vi.getTimerCount()).toBe(0)
+        expect(factory.create({ sessionId: 'bot-sess-1' })).toBeNull()
+        expect(factory.create({ sessionId: 'ordinary-sess', botId: 'bot-1' })).toBeNull()
+        expect(factory.create({ sessionId: 'ordinary-sess' })).not.toBeNull()
 
-        await vi.advanceTimersByTimeAsync(200_000)
-        expect(settled).toBe(false)
-
-        useAskStore.getState().submitAnswer('bot-sess-ask', 'bot-ask-call-1', {
-            type: 'selected',
-            option: { title: 'Yes' },
-            index: 0,
-        })
-        const res = await pending
-        expect(settled).toBe(true)
-        expect((res.content[0] as any).text).toBe('User selected: Yes')
+        await askAgentEntry.deactivate?.()
     })
 
-    it('marks a background Bot session unread when ask requests user input', async () => {
-        const markSessionUnread = vi.fn()
+    it('rejects ask tool execution for Bot sessions without creating a request or calling RPCs', async () => {
+        const invokeSpy = vi.fn().mockResolvedValue(undefined)
         const tool = createAskTool({
-            isBotSession: (sid) => sid === 'bot-sess-bg-ask',
-            getCurrentSessionId: () => 'other-session',
-            markSessionUnread,
+            capabilityClient: {
+                has: () => true,
+                invoke: invokeSpy,
+                subscribe: () => () => {},
+            },
+            isBotSession: (sid) => sid === 'bot-sess-ask',
         })
 
-        const pending = tool.execute(
-            'bot-ask-unread-1',
-            { question: 'Should I restart the worker?' },
-            { sessionId: 'bot-sess-bg-ask' } as any,
+        const res = await tool.execute(
+            'bot-ask-call-1',
+            {
+                question: 'Approve action?',
+                options: ['Yes', { title: 'No', recommended: true }],
+            },
+            { sessionId: 'bot-sess-ask' } as any,
         )
-        expect(markSessionUnread).toHaveBeenCalledWith('bot-sess-bg-ask', true)
 
-        useAskStore.getState().submitAnswer('bot-sess-bg-ask', 'bot-ask-unread-1', {
-            type: 'custom',
-            text: 'Yes',
-        })
-        await pending
-
-        // When the user is already viewing the Bot session, do not mark it unread
-        markSessionUnread.mockClear()
-        const viewingTool = createAskTool({
-            isBotSession: (sid) => sid === 'bot-sess-bg-ask',
-            getCurrentSessionId: () => 'bot-sess-bg-ask',
-            markSessionUnread,
-        })
-        const pendingViewing = viewingTool.execute(
-            'bot-ask-unread-2',
-            { question: 'Confirm?' },
-            { sessionId: 'bot-sess-bg-ask' } as any,
-        )
-        expect(markSessionUnread).not.toHaveBeenCalled()
-        useAskStore.getState().submitAnswer('bot-sess-bg-ask', 'bot-ask-unread-2', {
-            type: 'skipped',
-        })
-        await pendingViewing
+        expect(res.isError).toBe(true)
+        expect((res.content[0] as any).text).toContain('not available in Bot sessions')
+        expect((res.content[0] as any).text).toContain('directly in the conversation')
+        expect(useAskStore.getState().getRequest('bot-sess-ask')).toBeUndefined()
+        expect(invokeSpy).not.toHaveBeenCalled()
     })
 })

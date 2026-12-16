@@ -211,7 +211,7 @@ describe('CLIProxyAPIAgentService bot policies', () => {
                 expect(toolPreview.nestedTools.map((t) => t.name)).toContain(botToolName)
             }
 
-            for (const forbidden of ['read', 'bash', 'web_search', 'edit', 'write', 'todo', 'title', 'memories_add', 'session_create']) {
+            for (const forbidden of ['read', 'bash', 'web_search', 'edit', 'write', 'todo', 'title', 'memories_add', 'session_create', 'ask']) {
                 expect(allExposedNames.has(forbidden)).toBe(false)
             }
 
@@ -508,6 +508,7 @@ describe('CLIProxyAPIAgentService bot policies', () => {
             expect(childToolNames).toContain('write')
             expect(childToolNames).not.toContain('bot_set_timer')
             expect(childToolNames).not.toContain('bot_notify_user')
+            expect(childToolNames).not.toContain('ask')
         } finally {
             await service.dispose()
         }

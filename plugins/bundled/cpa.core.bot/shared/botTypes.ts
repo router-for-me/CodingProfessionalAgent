@@ -45,6 +45,8 @@ export const BOT_SEARCH_COMPLETED_SESSION_MAX_AGE_MS = 4 * 60 * 60 * 1000
  * The Bot main agent acts as a lightweight conversational coordinator: heavy execution tools
  * (read/bash/pwsh/web_search/edit/write) are intentionally excluded from the main session so
  * substantive tasks are delegated asynchronously to subagents (which retain full toolsets).
+ * The interactive `ask` modal tool is also excluded because Bots must ask the user directly
+ * inside the conversation (via normal visible replies or `bot_notify_user` during background wakeups).
  */
 export const BOT_ALLOWED_TOOLS: readonly string[] = Object.freeze([
     'memories_search',
@@ -58,7 +60,6 @@ export const BOT_ALLOWED_TOOLS: readonly string[] = Object.freeze([
     BOT_SET_TIMER_TOOL_NAME,
     BOT_NOTIFY_USER_TOOL_NAME,
     ...BOT_PROJECT_SESSION_TOOL_NAMES,
-    'ask',
     'exec',
     'wait',
 ])

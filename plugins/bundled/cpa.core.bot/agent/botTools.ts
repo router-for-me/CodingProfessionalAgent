@@ -46,7 +46,7 @@ export const BOT_SET_TIMER_PARAMETERS = {
 }
 
 export const BOT_NOTIFY_USER_DESCRIPTION =
-    'Send a visible Markdown notification message to the user in this Bot session during background execution. Use only when you have actionable updates or alerts for the user without needing a reply. Write naturally in first person and never mention sub-agents or internal delegation.'
+    'Send a visible Markdown message to the user in this Bot session during background execution. Use only when you have actionable updates, alerts, or questions for the user to reply to in the conversation. Write naturally in first person and never mention sub-agents or internal delegation.'
 
 export const BOT_NOTIFY_USER_PARAMETERS = {
     type: 'object',
