@@ -4,6 +4,7 @@ import type { HostServices, SessionItem, ToolExecutionContext } from '@cpa/plugi
 import { sessionManagerAgentEntry } from './index.js'
 import {
     createSetSessionTitleTool,
+    hasPriorTitleToolCall,
     validateSetSessionTitleArgs,
     SET_SESSION_TITLE_TOOL_NAME,
     SET_SESSION_TITLE_DESCRIPTION,
@@ -218,6 +219,340 @@ describe('cpa.core.session-manager agent entry', () => {
             expect(onRename).not.toHaveBeenCalled()
             expect(renameSession).not.toHaveBeenCalled()
             expect(update).not.toHaveBeenCalled()
+        })
+
+        it('applies title only once per session on the same tool instance and isolates across sessions', async () => {
+            const onRename = vi.fn()
+            const invoke = vi.fn().mockResolvedValue(true)
+            const mockCapClient = {
+                has: () => true,
+                invoke,
+                subscribe: () => () => {},
+            }
+
+            const tool = createSetSessionTitleTool({
+                onRename,
+                capabilityClient: mockCapClient as any,
+            })
+
+            const first = await tool.execute('call_a1', { title: 'First Title' }, {
+                sessionId: 'sess_once_a',
+            } as ToolExecutionContext)
+            expect(first.isError).toBe(false)
+            expect(first.details).toEqual({ title: 'First Title' })
+            expect(onRename).toHaveBeenCalledTimes(1)
+            expect(onRename).toHaveBeenCalledWith('sess_once_a', 'First Title')
+            expect(invoke).toHaveBeenCalledTimes(1)
+
+            const second = await tool.execute('call_a2', { title: 'Second Title' }, {
+                sessionId: 'sess_once_a',
+            } as ToolExecutionContext)
+            expect(second.isError).toBe(false)
+            expect(second.details).toEqual({ title: 'Second Title', alreadySet: true })
+            expect(second.content[0]).toEqual({
+                type: 'text',
+                text: 'Session title has already been set for this session and was not changed.',
+            })
+            expect(onRename).toHaveBeenCalledTimes(1)
+            expect(invoke).toHaveBeenCalledTimes(1)
+
+            // A different session can still set its title once
+            const otherFirst = await tool.execute('call_b1', { title: 'Other Session' }, {
+                sessionId: 'sess_once_b',
+            } as ToolExecutionContext)
+            expect(otherFirst.isError).toBe(false)
+            expect(otherFirst.details).toEqual({ title: 'Other Session' })
+            expect(onRename).toHaveBeenCalledTimes(2)
+            expect(onRename).toHaveBeenLastCalledWith('sess_once_b', 'Other Session')
+            expect(invoke).toHaveBeenCalledTimes(2)
+        })
+
+        it('serializes concurrent title calls in the same session so only the first takes effect', async () => {
+            let releaseFirst!: () => void
+            const firstGate = new Promise<void>((resolve) => {
+                releaseFirst = resolve
+            })
+            const update = vi.fn().mockImplementation(async () => {
+                await firstGate
+            })
+            const renameSession = vi.fn()
+            const mockServices = {
+                sessions: { renameSession, update },
+            } as unknown as HostServices
+
+            const tool = createSetSessionTitleTool({ services: mockServices })
+
+            const p1 = tool.execute('call_par_1', { title: 'Winner Title' }, {
+                sessionId: 'sess_parallel',
+            } as ToolExecutionContext)
+            const p2 = tool.execute('call_par_2', { title: 'Loser Title' }, {
+                sessionId: 'sess_parallel',
+            } as ToolExecutionContext)
+
+            releaseFirst()
+            const [r1, r2] = await Promise.all([p1, p2])
+
+            expect(r1.isError).toBe(false)
+            expect(r1.details).toEqual({ title: 'Winner Title' })
+            expect(r2.isError).toBe(false)
+            expect(r2.details).toEqual({ title: 'Loser Title', alreadySet: true })
+            expect(renameSession).toHaveBeenCalledTimes(1)
+            expect(renameSession).toHaveBeenCalledWith('sess_parallel', 'Winner Title')
+            expect(update).toHaveBeenCalledTimes(1)
+            expect(update).toHaveBeenCalledWith('sess_parallel', { title: 'Winner Title' })
+        })
+
+        it('ignores a second call across separate turn tool instances created by sessionManagerAgentEntry', async () => {
+            const renameSession = vi.fn()
+            const update = vi.fn().mockResolvedValue(undefined)
+            const mockServices = {
+                sessions: { renameSession, update },
+            } as unknown as HostServices
+
+            const harness = createPluginTestHarness(sessionManagerAgentEntry, { manifest })
+            await harness.activate()
+            const setTitleFactory = harness
+                .getRegistered('tool-factory')
+                .find((t) => t.id === 'title')?.value as any
+
+            const turn1Tool = await setTitleFactory.create({
+                sessionId: 'sess_multi_turn',
+                services: mockServices,
+            })
+            const turn2Tool = await setTitleFactory.create({
+                sessionId: 'sess_multi_turn',
+                services: mockServices,
+            })
+
+            const r1 = await turn1Tool.execute('call_t1', { title: 'Turn One Title' }, {
+                sessionId: 'sess_multi_turn',
+            } as ToolExecutionContext)
+            const r2 = await turn2Tool.execute('call_t2', { title: 'Turn Two Title' }, {
+                sessionId: 'sess_multi_turn',
+            } as ToolExecutionContext)
+
+            expect(r1.isError).toBe(false)
+            expect(r1.details).toEqual({ title: 'Turn One Title' })
+            expect(r2.isError).toBe(false)
+            expect(r2.details).toEqual({ title: 'Turn Two Title', alreadySet: true })
+            expect(renameSession).toHaveBeenCalledTimes(1)
+            expect(update).toHaveBeenCalledTimes(1)
+
+            await harness.deactivate()
+        })
+
+        it('ignores title call after restart when in-memory session entries contain a prior direct or nested title call', async () => {
+            const renameSession = vi.fn()
+            const update = vi.fn().mockResolvedValue(undefined)
+            const loadSessionEntries = vi.fn().mockResolvedValue([])
+
+            // Direct toolResult (including legacy set_session_title)
+            const directServices = {
+                sessions: {
+                    renameSession,
+                    update,
+                    getEntriesBySession: () => ({
+                        sess_reloaded_direct: [
+                            { kind: 'user', id: 'u1', content: [{ type: 'text', text: 'hi' }] },
+                            {
+                                kind: 'toolResult',
+                                id: 'tr1',
+                                toolCallId: 'call_prev',
+                                toolName: 'title',
+                                isError: false,
+                                content: [{ type: 'text', text: 'Session title successfully set to "Old".' }],
+                            },
+                        ],
+                        sess_reloaded_legacy: [
+                            {
+                                kind: 'toolResult',
+                                id: 'tr_legacy',
+                                toolCallId: 'call_legacy',
+                                toolName: 'set_session_title',
+                                isError: false,
+                                content: [{ type: 'text', text: 'ok' }],
+                            },
+                        ],
+                        sess_reloaded_nested: [
+                            {
+                                kind: 'toolResult',
+                                id: 'tr_exec',
+                                toolCallId: 'call_exec',
+                                toolName: 'exec',
+                                isError: false,
+                                displayMetadata: {
+                                    nestedTools: [
+                                        { id: 'nested_1', name: 'title', status: 'done', result: 'ok' },
+                                    ],
+                                },
+                                content: [{ type: 'text', text: 'done' }],
+                            },
+                        ],
+                    }),
+                },
+            } as unknown as HostServices
+
+            const freshTool = createSetSessionTitleTool({
+                services: directServices,
+                loadSessionEntries,
+            })
+
+            for (const sid of ['sess_reloaded_direct', 'sess_reloaded_legacy', 'sess_reloaded_nested']) {
+                const res = await freshTool.execute(`call_new_${sid}`, { title: 'Overwrite Attempt' }, {
+                    sessionId: sid,
+                } as ToolExecutionContext)
+                expect(res.isError).toBe(false)
+                expect(res.details).toEqual({ title: 'Overwrite Attempt', alreadySet: true })
+            }
+
+            expect(renameSession).not.toHaveBeenCalled()
+            expect(update).not.toHaveBeenCalled()
+            expect(loadSessionEntries).not.toHaveBeenCalled()
+        })
+
+        it('checks persisted session:get entries on cold restart when in-memory entries are absent', async () => {
+            const registeredFactories: any[] = []
+            const invoke = vi.fn(async (method: string, args?: unknown[]) => {
+                if (method === 'session:get' && args?.[0] === 'sess_persisted') {
+                    return {
+                        id: 'sess_persisted',
+                        entries: [
+                            {
+                                kind: 'toolResult',
+                                toolCallId: 'call_persisted_1',
+                                toolName: 'title',
+                                isError: false,
+                                content: [{ type: 'text', text: 'Session title successfully set to "Saved".' }],
+                            },
+                        ],
+                    }
+                }
+                return true
+            })
+            const context: any = {
+                manifest,
+                generation: 1,
+                capabilities: new Set(manifest.capabilities),
+                capabilityClient: { has: () => true, invoke, subscribe: () => () => {} },
+                register: vi.fn((reg: any) => {
+                    if (reg.kind === 'tool-factory') {
+                        registeredFactories.push(reg.value)
+                    }
+                    return () => {}
+                }),
+                getService: vi.fn(() => undefined),
+            }
+
+            await sessionManagerAgentEntry.activate(context)
+            const setTitleFactory = registeredFactories.find((f) => f.id === 'title')
+            const tool = await setTitleFactory.create({ sessionId: 'sess_persisted' })
+
+            const res = await tool.execute('call_persisted_2', { title: 'New Title' }, {
+                sessionId: 'sess_persisted',
+            } as ToolExecutionContext)
+
+            expect(res.isError).toBe(false)
+            expect(res.details).toEqual({ title: 'New Title', alreadySet: true })
+            expect(invoke).toHaveBeenCalledWith('session:get', ['sess_persisted'])
+            expect(invoke).not.toHaveBeenCalledWith('session:setMeta', expect.anything())
+
+            // Subsequent call in the same session hits in-memory cache without re-querying session:get
+            const res2 = await tool.execute('call_persisted_3', { title: 'Another Title' }, {
+                sessionId: 'sess_persisted',
+            } as ToolExecutionContext)
+            expect(res2.details).toEqual({ title: 'Another Title', alreadySet: true })
+            expect(invoke).toHaveBeenCalledTimes(1)
+
+            await sessionManagerAgentEntry.deactivate?.(context)
+        })
+
+        it('allows retry when previous attempt failed or when only the current turn assistant toolCall exists', async () => {
+            const update = vi
+                .fn()
+                .mockRejectedValueOnce(new Error('transient persistence failure'))
+                .mockResolvedValueOnce(undefined)
+            const mockServices = {
+                sessions: {
+                    update,
+                    getEntriesBySession: () => ({
+                        sess_retry: [
+                            // Current turn assistant entry emitted before tool execution finishes
+                            {
+                                kind: 'assistant',
+                                id: 'a1',
+                                content: [{ type: 'toolCall', id: 'call_retry_1', name: 'title', arguments: { title: 'Retry Title' } }],
+                            },
+                            // Prior failed tool result must not block
+                            {
+                                kind: 'toolResult',
+                                id: 'tr_err',
+                                toolCallId: 'call_failed',
+                                toolName: 'title',
+                                isError: true,
+                                content: [{ type: 'text', text: 'title must be a non-empty string' }],
+                            },
+                            // In-flight or failed nested exec title calls must not block
+                            {
+                                kind: 'toolResult',
+                                id: 'tr_exec_err',
+                                toolCallId: 'call_exec_1',
+                                toolName: 'exec',
+                                isError: false,
+                                displayMetadata: {
+                                    nestedTools: [
+                                        { id: 'nested_err', name: 'title', status: 'error' },
+                                        { id: 'nested_run', name: 'title', status: 'running' },
+                                    ],
+                                },
+                            },
+                        ],
+                    }),
+                },
+            } as unknown as HostServices
+
+            const tool = createSetSessionTitleTool({ services: mockServices })
+
+            await expect(
+                tool.execute('call_retry_1', { title: 'Retry Title' }, {
+                    sessionId: 'sess_retry',
+                } as ToolExecutionContext),
+            ).rejects.toThrow('transient persistence failure')
+
+            // Because the first execution threw, a retry must still succeed
+            const succeeded = await tool.execute('call_retry_2', { title: 'Recovered Title' }, {
+                sessionId: 'sess_retry',
+            } as ToolExecutionContext)
+            expect(succeeded.isError).toBe(false)
+            expect(succeeded.details).toEqual({ title: 'Recovered Title' })
+            expect(update).toHaveBeenCalledTimes(2)
+
+            // Once succeeded, a subsequent call must no longer take effect
+            const ignored = await tool.execute('call_retry_3', { title: 'Ignored Title' }, {
+                sessionId: 'sess_retry',
+            } as ToolExecutionContext)
+            expect(ignored.isError).toBe(false)
+            expect(ignored.details).toEqual({ title: 'Ignored Title', alreadySet: true })
+            expect(update).toHaveBeenCalledTimes(2)
+        })
+
+        it('hasPriorTitleToolCall skips matching currentToolCallId and ignores non-title entries', () => {
+            expect(hasPriorTitleToolCall(null)).toBe(false)
+            expect(hasPriorTitleToolCall([])).toBe(false)
+            expect(
+                hasPriorTitleToolCall(
+                    [
+                        { kind: 'toolResult', toolCallId: 'call_cur', toolName: 'title', isError: false },
+                        { kind: 'toolResult', toolCallId: 'call_read', toolName: 'read', isError: false },
+                    ],
+                    'call_cur',
+                ),
+            ).toBe(false)
+            expect(
+                hasPriorTitleToolCall(
+                    [{ kind: 'toolResult', toolCallId: 'call_prev', toolName: 'title', isError: false }],
+                    'call_cur',
+                ),
+            ).toBe(true)
         })
     })
 

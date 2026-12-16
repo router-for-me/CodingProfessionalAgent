@@ -6,6 +6,7 @@ import {
 } from '@cpa/plugin-api'
 import {
     createSetSessionTitleTool,
+    hasPriorTitleToolCall,
     SET_SESSION_TITLE_TOOL_NAME,
 } from './sessionTitle.js'
 import {
@@ -23,6 +24,7 @@ export {
     SESSION_CREATE_TOOL_NAME,
     CREATE_SESSION_TOOL_NAME,
     createSetSessionTitleTool,
+    hasPriorTitleToolCall,
     createSessionSearchTool,
     createSessionCreateTool,
     resolveSessionScheduleId,
@@ -39,9 +41,34 @@ function resolveSessionsService(ctx: any, context: PluginContext) {
     }
 }
 
+const activationCleanups = new WeakMap<PluginContext, () => void>()
+
 export const sessionManagerAgentEntry = definePluginEntry({
     runtime: 'agent',
     activate(context: PluginContext) {
+        const titledSessionIds = new Set<string>()
+        const titleSessionQueues = new Map<string, Promise<unknown>>()
+        activationCleanups.set(context, () => {
+            titledSessionIds.clear()
+            titleSessionQueues.clear()
+        })
+
+        const loadSessionEntries =
+            context.capabilityClient && typeof context.capabilityClient.invoke === 'function'
+                ? async (sessionId: string): Promise<readonly unknown[] | null> => {
+                      try {
+                          const session = await context.capabilityClient!.invoke('session:get', [sessionId])
+                          if (!session || typeof session !== 'object') {
+                              return null
+                          }
+                          const entries = (session as Record<string, unknown>).entries
+                          return Array.isArray(entries) ? entries : null
+                      } catch {
+                          return null
+                      }
+                  }
+                : undefined
+
         context.register<ToolFactoryContribution>({
             kind: 'tool-factory',
             id: SET_SESSION_TITLE_TOOL_NAME,
@@ -71,6 +98,9 @@ export const sessionManagerAgentEntry = definePluginEntry({
                             : ctx?.services,
                         capabilityClient: context.capabilityClient,
                         preserveTitle: ctx?.preserveTitle === true,
+                        titledSessionIds,
+                        sessionQueues: titleSessionQueues,
+                        loadSessionEntries,
                     })
                 },
             },
@@ -152,6 +182,10 @@ export const sessionManagerAgentEntry = definePluginEntry({
                 },
             },
         })
+    },
+    deactivate(context: PluginContext) {
+        activationCleanups.get(context)?.()
+        activationCleanups.delete(context)
     },
 })
 
