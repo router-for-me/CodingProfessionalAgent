@@ -1,7 +1,7 @@
 import type { ActionExecutionContext } from '@cpa/plugin-api'
 import {
     filterCatalogModels,
-    getReasoningOptions,
+    filterReasoningOptionsBySettings,
     normalizeModelPreferences,
 } from './modelMenuOptions.js'
 import { FALLBACK_MODEL_CATALOG } from '../types.js'
@@ -22,7 +22,7 @@ export function executeCycleReasoningEffort(context: ActionExecutionContext): st
     const catalogModels = (services.models?.getModels?.() ?? []) as any[]
     const models = catalogModels.length > 0 ? catalogModels : FALLBACK_MODEL_CATALOG
     const currentModel = models.find((m) => m.id === modelId)
-    const options = getReasoningOptions(currentModel)
+    const options = filterReasoningOptionsBySettings(currentModel, settings?.modelSettings)
 
     if (options.length === 0) return null
 

@@ -1119,6 +1119,50 @@ describe('useAppKeyboardShortcuts and executeNewChatAction', () => {
             expect(useSettingsStore.getState().settings.reasoningLevel).toBe('low')
         })
 
+        it('cycles Shift+Tab through only the enabled session reasoning levels after max', ({ onTestFinished }) => {
+            const modelId = 'gpt-6.3-astra'
+            const enabledReasoningLevels = ['low', 'medium', 'high', 'xhigh', 'max']
+            const settings = useSettingsStore.getState().settings
+            const catalog = useModelCatalogStore.getState()
+            onTestFinished(() => {
+                useSettingsStore.setState({ settings })
+                useModelCatalogStore.setState(catalog)
+            })
+            useModelCatalogStore.setState({
+                models: [{
+                    id: modelId,
+                    label: 'GPT 6.3 Astra',
+                    supportsFast: false,
+                    reasoningLevels: ['off', ...enabledReasoningLevels].map((id) => ({ id, requestValue: id })),
+                    input: ['text'],
+                    contextWindow: 128000,
+                    maxTokens: 4096,
+                }],
+                status: 'ready',
+                error: null,
+            })
+            useSettingsStore.setState({
+                settings: {
+                    ...settings,
+                    modelSettings: {
+                        enableAll: false,
+                        models: { [modelId]: { enabled: true, enabledReasoningLevels } },
+                    },
+                },
+            })
+            useSessionStore.setState({ currentSessionId: 'session-bound' })
+            useSessionStore.getState().setSessionRuntimeSettings('session-bound', { modelId, reasoningEffort: 'max' })
+            renderHook(() => useAppKeyboardShortcuts(mockNavigate))
+
+            for (const expected of enabledReasoningLevels) {
+                window.dispatchEvent(new KeyboardEvent('keydown', {
+                    key: 'Tab', code: 'Tab', shiftKey: true, bubbles: true, cancelable: true,
+                }))
+                expect(useSessionStore.getState().sessions[0].reasoningEffort).toBe(expected)
+                expect(useSettingsStore.getState().settings.reasoningLevel).toBe(expected)
+            }
+        })
+
         it('responds to next-model (Ctrl+P) and previous-model (Ctrl+Shift+P) shortcuts', () => {
             useModelCatalogStore.setState({
                 models: [
