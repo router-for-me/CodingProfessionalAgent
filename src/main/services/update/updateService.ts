@@ -21,6 +21,7 @@ import { AsarHotUpdater } from './asarHotUpdater.js'
 import { FullUpdateProvider } from './fullUpdateProvider.js'
 import { decideUpdateType } from './updateDecision.js'
 import { verifyFileSha256 } from './checksum.js'
+import { relaunchApp } from './appRelauncher.js'
 import { getAppVersion } from '../../utils/version.js'
 
 export interface UpdateServiceOptions {
@@ -34,7 +35,7 @@ export interface UpdateServiceOptions {
     repoName?: string
     manifestUrl?: string
     manifestFetcher?: () => Promise<ReleaseManifest>
-    relaunch?: () => void
+    relaunch?: () => void | Promise<void>
     exit?: (code?: number) => void
     emitEvent?: (event: NativeEvent) => void
     verifySha256?: (filePath: string, expectedSha256: string) => Promise<boolean>
@@ -52,7 +53,7 @@ export class UpdateService {
     private repoName: string
     private manifestUrl?: string
     private manifestFetcher?: () => Promise<ReleaseManifest>
-    private relaunchFn: () => void
+    private relaunchFn: () => void | Promise<void>
     private exitFn: (code?: number) => void
     private emitEvent?: (event: NativeEvent) => void
     private verifySha256Fn: (filePath: string, expectedSha256: string) => Promise<boolean>
@@ -75,6 +76,7 @@ export class UpdateService {
     }
 
     private downloadAbortController: AbortController | null = null
+    private isApplyingUpdate = false
     private downloadSequence = 0
     private currentDownloadId = 0
     private listeners = new Set<(snapshot: UpdateStatusSnapshot) => void>()
@@ -105,7 +107,7 @@ export class UpdateService {
         this.repoName = options?.repoName || 'CodingProfessionalAgent'
         this.manifestUrl = options?.manifestUrl
         this.manifestFetcher = options?.manifestFetcher
-        this.relaunchFn = options?.relaunch || (() => electron.app?.relaunch?.())
+        this.relaunchFn = options?.relaunch || (() => relaunchApp())
         this.exitFn = options?.exit || ((code = 0) => electron.app?.exit?.(code))
         this.emitEvent = options?.emitEvent
         this.verifySha256Fn = options?.verifySha256 || verifyFileSha256
@@ -395,21 +397,24 @@ export class UpdateService {
     }
 
     public async quitAndInstall(): Promise<void> {
-        if (this.phase !== 'ready') return
+        if (this.phase !== 'ready' || this.isApplyingUpdate) return
 
+        this.isApplyingUpdate = true
         const updateType = this.targetUpdateType ?? this.resolvedUpdateType
         if (updateType === 'hot') {
             try {
                 this.storage.activatePendingVersion()
-                this.relaunchFn()
+                await this.relaunchFn()
                 this.exitFn(0)
             } catch (err: any) {
+                this.isApplyingUpdate = false
                 this.phase = 'error'
                 this.errorMessage = err.message || 'Failed to restart and apply update'
                 this.notifyStatus()
             }
         } else if (updateType === 'full') {
             if (!this.stagedInstallerPath) {
+                this.isApplyingUpdate = false
                 this.phase = 'error'
                 this.errorMessage = 'Downloaded installer path is not available'
                 this.notifyStatus()
@@ -419,10 +424,13 @@ export class UpdateService {
                 await this.fullProvider.launchInstaller(this.stagedInstallerPath)
                 this.exitFn(0)
             } catch (err: any) {
+                this.isApplyingUpdate = false
                 this.phase = 'error'
                 this.errorMessage = err.message || 'Failed to launch installer'
                 this.notifyStatus()
             }
+        } else {
+            this.isApplyingUpdate = false
         }
     }
 

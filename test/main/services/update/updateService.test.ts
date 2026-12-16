@@ -351,6 +351,92 @@ describe('UpdateService', () => {
         expect(exitMock).toHaveBeenCalledWith(0)
     })
 
+    it('quitAndInstall awaits async relaunch before calling exit for hot update', async () => {
+        const callOrder: string[] = []
+        const asyncRelaunch = vi.fn().mockImplementation(async () => {
+            callOrder.push('relaunch:start')
+            await new Promise((resolve) => setTimeout(resolve, 10))
+            callOrder.push('relaunch:done')
+        })
+        const orderedExit = vi.fn().mockImplementation(() => {
+            callOrder.push('exit')
+        })
+
+        const customService = new UpdateService({
+            storage,
+            hotUpdater: mockHotUpdater,
+            currentVersion: '1.0.0',
+            manifestFetcher: vi.fn().mockResolvedValue(sampleHotManifest),
+            relaunch: asyncRelaunch,
+            exit: orderedExit,
+        })
+
+        await customService.checkForUpdates()
+        await customService.startDownload()
+        storage.recordPendingVersion('1.2.0', 'versions/1.2.0/app.asar')
+
+        await customService.quitAndInstall()
+
+        expect(callOrder).toEqual(['relaunch:start', 'relaunch:done', 'exit'])
+        expect(orderedExit).toHaveBeenCalledWith(0)
+    })
+
+    it('quitAndInstall sets error phase and skips exit when async relaunch rejects', async () => {
+        const failingRelaunch = vi.fn().mockRejectedValue(new Error('Relaunch boom'))
+        const customService = new UpdateService({
+            storage,
+            hotUpdater: mockHotUpdater,
+            currentVersion: '1.0.0',
+            manifestFetcher: vi.fn().mockResolvedValue(sampleHotManifest),
+            relaunch: failingRelaunch,
+            exit: exitMock,
+        })
+
+        await customService.checkForUpdates()
+        await customService.startDownload()
+        storage.recordPendingVersion('1.2.0', 'versions/1.2.0/app.asar')
+
+        await customService.quitAndInstall()
+
+        expect(failingRelaunch).toHaveBeenCalledTimes(1)
+        expect(exitMock).not.toHaveBeenCalled()
+        expect(customService.getStatusSnapshot().phase).toBe('error')
+        expect(customService.getStatusSnapshot().errorMessage).toBe('Relaunch boom')
+    })
+
+    it('quitAndInstall ignores concurrent invocations while async relaunch is in flight', async () => {
+        let releaseRelaunch!: () => void
+        const deferredRelaunch = vi.fn().mockImplementation(
+            () =>
+                new Promise<void>((resolve) => {
+                    releaseRelaunch = resolve
+                }),
+        )
+
+        const customService = new UpdateService({
+            storage,
+            hotUpdater: mockHotUpdater,
+            currentVersion: '1.0.0',
+            manifestFetcher: vi.fn().mockResolvedValue(sampleHotManifest),
+            relaunch: deferredRelaunch,
+            exit: exitMock,
+        })
+
+        await customService.checkForUpdates()
+        await customService.startDownload()
+        storage.recordPendingVersion('1.2.0', 'versions/1.2.0/app.asar')
+
+        const firstCall = customService.quitAndInstall()
+        const secondCall = customService.quitAndInstall()
+
+        expect(deferredRelaunch).toHaveBeenCalledTimes(1)
+        releaseRelaunch()
+        await Promise.all([firstCall, secondCall])
+
+        expect(deferredRelaunch).toHaveBeenCalledTimes(1)
+        expect(exitMock).toHaveBeenCalledTimes(1)
+    })
+
     it('quitAndInstall launches installer and exits for full update', async () => {
         const customService = new UpdateService({
             storage,
