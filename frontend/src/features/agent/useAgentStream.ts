@@ -719,6 +719,7 @@ function bindNativeSync(service: AgentService): void {
                     agents?: SubAgentRecord[]
                 }
                 if (parsed.agents && Array.isArray(parsed.agents)) {
+                    service.subAgents?.syncClearedFromRemote?.(parsed.agents)
                     withSuppressedPersistence(() => useSubAgentStore.getState().mergeHostAgents(parsed.agents!))
                 }
             } catch {
@@ -7821,6 +7822,13 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
                 },
                 isSubAgentLive: (agentId: string) =>
                     Boolean(service.subAgents?.isLive?.(agentId)),
+                markSubAgentsCleared: (
+                    parentSessionId: string,
+                    agentIds: readonly string[],
+                    clearedAt: number,
+                ) => {
+                    service.subAgents?.markCleared?.(parentSessionId, agentIds, clearedAt)
+                },
                 approveTool,
                 rejectTool,
                 dequeueMessage: (sId: string, mId: string) => {

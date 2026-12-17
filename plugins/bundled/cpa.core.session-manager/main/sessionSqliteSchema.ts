@@ -58,6 +58,7 @@ export interface SubAgentRow {
   icon?: string | null
   last_message?: string | null
   error_message?: string | null
+  cleared_at?: number | null
   created_at: number
   updated_at: number
 }
@@ -184,6 +185,7 @@ CREATE TABLE IF NOT EXISTS subagents (
     execution_mode TEXT,
     trigger_origin TEXT,
     start_hook_state TEXT,
+    cleared_at INTEGER,
     FOREIGN KEY (parent_session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
 `
@@ -483,6 +485,7 @@ export function applySessionSchemaAndMigrations(db: DatabaseType): void {
     'start_hook_state TEXT',
     'completed_at INTEGER',
     'paused_ms INTEGER',
+    'cleared_at INTEGER',
   ]
   for (const col of subagentColumns) {
     try {

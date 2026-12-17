@@ -100,6 +100,7 @@ export const RENDERER_CAPABILITY_DESCRIPTORS: readonly RendererCapabilityDescrip
     { name: 'SessionBroadcastStreamEvent', method: 'session:broadcastStreamEvent', capability: 'sessions.manage' },
     { name: 'SessionBroadcastSubAgentState', method: 'session:broadcastSubAgentState', capability: 'sessions.manage' },
     { name: 'SessionUpdateSubAgent', method: 'session:updateSubAgent', capability: 'sessions.write' },
+    { name: 'SessionClearSubAgents', method: 'session:clearSubAgents', capability: 'sessions.write' },
     { name: 'SessionAbortRun', method: 'session:abortRun', capability: 'sessions.manage' },
     { name: 'SessionGetActiveRuns', method: 'session:getActiveRuns', capability: 'sessions.read' },
     { name: 'SessionGetResumePromptState', method: 'session:getResumePromptState', capability: 'sessions.read' },

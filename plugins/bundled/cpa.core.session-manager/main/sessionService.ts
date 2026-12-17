@@ -85,6 +85,14 @@ export class SessionService {
     return this.dbService.updateSubAgent(subAgent)
   }
 
+  async clearSubAgents(
+    parentSessionId: string,
+    subAgentIds: readonly string[],
+    clearedAt?: number,
+  ): Promise<SubAgentItem[]> {
+    return this.dbService.clearSubAgents(parentSessionId, subAgentIds, clearedAt)
+  }
+
   async queryMetrics(options?: QueryMetricsOptions): Promise<QueryMetricsResult> {
     return this.dbService.queryMetrics(options)
   }

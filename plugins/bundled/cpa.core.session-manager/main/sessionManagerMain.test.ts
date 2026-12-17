@@ -15,7 +15,7 @@ function entriesRevision(payloads: string[]): string {
 }
 
 describe('cpa.core.session-manager main entry', () => {
-    it('registers services and all 24 session RPC methods on activation', async () => {
+    it('registers services and all 25 session RPC methods on activation', async () => {
         const harness = createPluginTestHarness(sessionManagerMainEntry, {
             manifest,
         })
@@ -26,7 +26,7 @@ describe('cpa.core.session-manager main entry', () => {
         expect(services.map((s) => s.id).sort()).toEqual(['sessionRunRegistry', 'sessionService'])
 
         const rpcs = harness.getRegistered('rpc')
-        expect(rpcs).toHaveLength(24)
+        expect(rpcs).toHaveLength(25)
         const rpcMethods = rpcs.map((r) => r.id).sort()
         expect(rpcMethods).toEqual([
             'session:abortRun',
@@ -36,6 +36,7 @@ describe('cpa.core.session-manager main entry', () => {
             'session:broadcastStreamEvent',
             'session:broadcastSubAgentState',
             'session:claimPendingDelegateRuns',
+            'session:clearSubAgents',
             'session:delegateRun',
             'session:delete',
             'session:findUnfinished',
@@ -365,6 +366,96 @@ describe('cpa.core.session-manager main entry', () => {
             expect((service.getDatabaseService() as any).getRawDatabase()).toBe(rawDb)
         } finally {
             service.close()
+        }
+    })
+
+    it('persists subagents.cleared_at via session:clearSubAgents, preserves it across stale writes, resets on reactivation, and broadcasts subagent state', async () => {
+        const registeredRpcs = new Map<string, any>()
+        let sessionService: SessionService | undefined
+        const fakeContext: any = {
+            options: { dbPath: ':memory:' },
+            register(contribution: any) {
+                if (contribution.kind === 'rpc') {
+                    registeredRpcs.set(contribution.id, contribution.value)
+                } else if (contribution.kind === 'service' && contribution.id === 'sessionService') {
+                    sessionService = contribution.value.create()
+                }
+            },
+        }
+        await sessionManagerMainEntry.activate(fakeContext)
+        const clearRpc = registeredRpcs.get('session:clearSubAgents')
+        expect(sessionService).toBeDefined()
+        expect(clearRpc).toBeDefined()
+        try {
+            await sessionService!.set('bot-parent-1', {
+                title: 'Bot',
+                botId: 'bot-1',
+                entries: [],
+                subAgents: [
+                    {
+                        id: 'sa-done',
+                        sessionId: 'sa-done',
+                        parentSessionId: 'bot-parent-1',
+                        name: 'Done Worker',
+                        status: 'completed',
+                        createdAt: 1000,
+                        updatedAt: 2000,
+                    },
+                    {
+                        id: 'sa-running',
+                        sessionId: 'sa-running',
+                        parentSessionId: 'bot-parent-1',
+                        name: 'Running Worker',
+                        status: 'running',
+                        createdAt: 1500,
+                        updatedAt: 2000,
+                    },
+                ],
+            })
+
+            const emitted: any[] = []
+            const updated = await clearRpc.invoke(
+                { clientId: 'web-client-1', emitEvent: (evt: any) => emitted.push(evt) },
+                ['bot-parent-1', ['sa-done', 'sa-running'], 9000],
+            )
+
+            // Running subagents must not be marked cleared; completed ones get clearedAt=9000
+            expect(updated.find((a: any) => a.id === 'sa-done')?.clearedAt).toBe(9000)
+            expect(updated.find((a: any) => a.id === 'sa-running')?.clearedAt).toBeUndefined()
+            expect(emitted).toHaveLength(1)
+            expect(emitted[0].kind).toBe('session:subagent-state')
+            expect(emitted[0].sourceClientId).toBe('web-client-1')
+
+            // Reloading session keeps clearedAt persistently
+            const reloaded = await sessionService!.get('bot-parent-1')
+            expect(reloaded?.subAgents?.find((a: any) => a.id === 'sa-done')?.clearedAt).toBe(9000)
+            expect(reloaded?.subAgents?.find((a: any) => a.id === 'sa-running')?.clearedAt).toBeUndefined()
+
+            // Stale write without clearedAt must not resurrect a cleared terminal subagent
+            await sessionService!.updateSubAgent({
+                id: 'sa-done',
+                sessionId: 'sa-done',
+                parentSessionId: 'bot-parent-1',
+                name: 'Done Worker',
+                status: 'completed',
+                updatedAt: 9500,
+            })
+            const afterStaleUpdate = await sessionService!.get('bot-parent-1')
+            expect(afterStaleUpdate?.subAgents?.find((a: any) => a.id === 'sa-done')?.clearedAt).toBe(9000)
+
+            // Reactivating a subagent to running clears clearedAt so live work becomes visible again
+            await sessionService!.updateSubAgent({
+                id: 'sa-done',
+                sessionId: 'sa-done',
+                parentSessionId: 'bot-parent-1',
+                name: 'Done Worker',
+                status: 'running',
+                updatedAt: 10000,
+            })
+            const afterReactivate = await sessionService!.get('bot-parent-1')
+            expect(afterReactivate?.subAgents?.find((a: any) => a.id === 'sa-done')?.clearedAt).toBeUndefined()
+        } finally {
+            sessionService?.close()
         }
     })
 

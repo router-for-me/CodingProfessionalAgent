@@ -1,4 +1,5 @@
 import { useMemo } from 'react'
+import { isSubAgentCleared } from '@cpa/plugin-api'
 import {
   Bot,
   X,
@@ -18,7 +19,11 @@ export interface SubAgentTabHeadersProps {
 export function SubAgentTabHeaders({ sessionId }: SubAgentTabHeadersProps) {
     const { t } = useTranslation()
     const services = useHostServices()
-    const agents = useSubAgents(sessionId ?? undefined)
+    const rawAgents = useSubAgents(sessionId ?? undefined)
+    const agents = useMemo(
+        () => rawAgents.filter((agent) => !isSubAgentCleared(agent)),
+        [rawAgents],
+    )
     const openTabIds = useSubAgentOpenTabIds(sessionId ?? undefined)
     const focusedId = useSubAgentFocusedId(sessionId ?? undefined)
     const rightPanelActiveTab = useUiState((state: any) => state?.rightPanelActiveTab)

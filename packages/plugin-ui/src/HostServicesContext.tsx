@@ -722,4 +722,27 @@ export function useSubAgentOpenTabIds(parentSessionId?: string): readonly string
     return useSyncExternalStore(subscribe, getSnapshot, () => EMPTY_TAB_IDS)
 }
 
+export function useClearablePreCompactionSubAgentCount(parentSessionId?: string): number {
+    const subAgentService = useSubAgentService()
+    const subscribe = useCallback(
+        (callback: () => void) => {
+            if (!parentSessionId) return () => {}
+            if (subAgentService?.subscribeClearablePreCompaction) {
+                return subAgentService.subscribeClearablePreCompaction(parentSessionId, callback)
+            }
+            if (subAgentService?.subscribe) {
+                return subAgentService.subscribe(callback)
+            }
+            return () => {}
+        },
+        [subAgentService, parentSessionId],
+    )
+    const getSnapshot = useCallback(() => {
+        if (!parentSessionId || !subAgentService?.getClearablePreCompactionCount) return 0
+        return subAgentService.getClearablePreCompactionCount(parentSessionId)
+    }, [subAgentService, parentSessionId])
+
+    return useSyncExternalStore(subscribe, getSnapshot, () => 0)
+}
+
 

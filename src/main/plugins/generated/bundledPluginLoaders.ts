@@ -53,6 +53,7 @@ export const bundledManifests: Readonly<Record<string, PluginManifest>> = Object
                         "session:broadcastStreamEvent",
                         "session:broadcastSubAgentState",
                         "session:updateSubAgent",
+                        "session:clearSubAgents",
                         "session:abortRun",
                         "session:getActiveRuns",
                         "session:getResumePromptState",

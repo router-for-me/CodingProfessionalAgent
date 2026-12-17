@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ChevronUp } from 'lucide-react'
+import { isSubAgentCleared } from '@cpa/plugin-api'
 import {
   useTranslation,
   useHostServices,
@@ -24,7 +25,11 @@ export function PinnedSubAgentsSection({
 }: PinnedSubAgentsSectionProps) {
   const { t } = useTranslation()
   const services = useHostServices()
-  const agents = useSubAgents(sessionId ?? undefined)
+  const rawAgents = useSubAgents(sessionId ?? undefined)
+  const agents = useMemo(
+    () => rawAgents.filter((agent) => !isSubAgentCleared(agent)),
+    [rawAgents],
+  )
   const [agentsOpen, setAgentsOpen] = useState(true)
   const scrollContainerRef = useRef<HTMLDivElement>(null)
 

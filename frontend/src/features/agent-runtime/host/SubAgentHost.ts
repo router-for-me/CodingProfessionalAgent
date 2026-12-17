@@ -1408,11 +1408,15 @@ export class SubAgentHost {
                 this.agents.set(record.id, active)
                 continue
             }
-            this.agents.set(record.id, {
+            const hydratedRecord: SubAgentRecord = {
                 ...record,
                 depth: typeof record.depth === 'number' ? record.depth : (record.parentAgentId ? 2 : 1),
                 status: record.status,
-            })
+            }
+            if (hydratedRecord.status === 'running' || hydratedRecord.status === 'queued') {
+                delete hydratedRecord.clearedAt
+            }
+            this.agents.set(record.id, hydratedRecord)
         }
         for (const [id, active] of activeAgents) {
             if (!this.agents.has(id)) {
@@ -1420,6 +1424,52 @@ export class SubAgentHost {
             }
         }
         this.emitState()
+    }
+
+    markCleared(
+        parentSessionId: string,
+        agentIds: readonly string[],
+        clearedAt: number,
+    ): void {
+        if (!parentSessionId || agentIds.length === 0) return
+        const idSet = new Set(agentIds)
+        for (const [id, current] of this.agents) {
+            if (!idSet.has(id) || current.parentSessionId !== parentSessionId) continue
+            if (
+                this.isLive(id) ||
+                current.status === 'running' ||
+                current.status === 'queued'
+            ) {
+                continue
+            }
+            if (typeof current.clearedAt === 'number') continue
+            this.agents.set(id, {
+                ...current,
+                clearedAt,
+            })
+        }
+    }
+
+    syncClearedFromRemote(records: readonly SubAgentRecord[]): void {
+        if (!Array.isArray(records) || records.length === 0) return
+        for (const remote of records) {
+            if (!remote?.id || typeof remote.clearedAt !== 'number') continue
+            if (remote.status === 'running' || remote.status === 'queued') continue
+            const current = this.agents.get(remote.id)
+            if (!current) continue
+            if (
+                this.isLive(remote.id) ||
+                current.status === 'running' ||
+                current.status === 'queued'
+            ) {
+                continue
+            }
+            if (current.clearedAt === remote.clearedAt) continue
+            this.agents.set(remote.id, {
+                ...current,
+                clearedAt: current.clearedAt ?? remote.clearedAt,
+            })
+        }
     }
 
     removeUnlinkedForParent(
@@ -5593,6 +5643,9 @@ export class SubAgentHost {
         }
         if (patch.lastMessage === undefined && 'lastMessage' in patch) {
             delete next.lastMessage
+        }
+        if (next.status === 'running' || next.status === 'queued') {
+            delete next.clearedAt
         }
         this.agents.set(agentId, next)
         this.emitState()

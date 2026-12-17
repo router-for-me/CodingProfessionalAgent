@@ -131,4 +131,35 @@ describe('subAgentStore', () => {
     expect(state.openTabIdsByParent['p2']).toEqual(['b'])
     expect(state.focusedIdByParent['p2']).toBe('b')
   })
+
+  it('marks terminal subagents cleared, closes their open tabs, preserves clearedAt across stale merges, and clears it if reactivated', () => {
+    const doneA = makeAgent({ id: 'a-done', parentSessionId: 'bot-p1', status: 'completed' })
+    const runningB = makeAgent({ id: 'b-run', parentSessionId: 'bot-p1', status: 'running' })
+    useSubAgentStore.setState({
+      agents: [doneA, runningB],
+      openTabIdsByParent: { 'bot-p1': ['a-done', 'b-run'] },
+      focusedIdByParent: { 'bot-p1': 'a-done' },
+    })
+
+    const updated = useSubAgentStore
+      .getState()
+      .markAgentsCleared('bot-p1', ['a-done', 'b-run'], 5555)
+    expect(updated.map((a) => a.id)).toEqual(['a-done'])
+
+    let state = useSubAgentStore.getState()
+    expect(state.agents.find((a) => a.id === 'a-done')?.clearedAt).toBe(5555)
+    expect(state.agents.find((a) => a.id === 'b-run')?.clearedAt).toBeUndefined()
+    expect(state.openTabIdsByParent['bot-p1']).toEqual(['b-run'])
+    expect(state.focusedIdByParent['bot-p1']).toBe('b-run')
+
+    // Stale host/disk snapshot without clearedAt must not resurrect cleared terminal agent
+    useSubAgentStore.getState().mergeHostAgents([{ ...doneA, updatedAt: 6000 }])
+    state = useSubAgentStore.getState()
+    expect(state.agents.find((a) => a.id === 'a-done')?.clearedAt).toBe(5555)
+
+    // Reactivating agent into running removes clearedAt
+    useSubAgentStore.getState().mergeHostAgents([{ ...doneA, status: 'running', updatedAt: 7000 }])
+    state = useSubAgentStore.getState()
+    expect(state.agents.find((a) => a.id === 'a-done')?.clearedAt).toBeUndefined()
+  })
 })

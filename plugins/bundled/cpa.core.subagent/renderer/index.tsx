@@ -1,12 +1,13 @@
 import React from 'react'
 import { definePluginEntry } from '@cpa/plugin-sdk'
-import type {
-    ActionContribution,
-    ChatRendererContribution,
-    PanelContribution,
-    PluginContext,
-    SettingsSectionContribution,
-    SlotContribution,
+import {
+    isSubAgentCleared,
+    type ActionContribution,
+    type ChatRendererContribution,
+    type PanelContribution,
+    type PluginContext,
+    type SettingsSectionContribution,
+    type SlotContribution,
 } from '@cpa/plugin-api'
 import {
     Bot,
@@ -128,7 +129,7 @@ export const subagentRendererEntry = definePluginEntry({
                     const agents = services?.subAgents?.getAgents
                         ? services.subAgents.getAgents(sessionId)
                         : []
-                    return agents.length > 0
+                    return agents.some((agent: any) => !isSubAgentCleared(agent))
                 },
                 component: SubAgentPanelSlotView,
                 onOpen: (_ctx: any) => {},

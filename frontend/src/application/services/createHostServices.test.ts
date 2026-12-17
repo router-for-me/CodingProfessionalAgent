@@ -12,6 +12,7 @@ import { setHostBridge } from './hostTransport'
 import { useSessionStore } from '@/stores/sessionStore'
 import { useProjectStore } from '@/stores/projectStore'
 import { useSessionRunStore } from '@/stores/sessionRunStore'
+import { useSubAgentStore } from '@/stores/subAgentStore'
 import { useCompactionOverlayStore } from '@/stores/compactionOverlayStore'
 import { useMessageStore } from '@/stores/messageStore'
 import { useUiStore } from '@/stores/uiStore'
@@ -1141,5 +1142,161 @@ describe('createHostServices', () => {
         expect(chatMessages.isCompacting?.('sess-hydrating-bot')).toBe(false)
         unsubscribe?.()
         useCompactionOverlayStore.getState().clearAll()
+    })
+
+    it('filters cleared subagents from subAgents.getAgents and clears pre-compaction completed subagents durably via SessionClearSubAgents', async () => {
+        const sessionClearSubAgents = vi.fn().mockResolvedValue([])
+        const markSubAgentsCleared = vi.fn()
+        setHostBridge({
+            SessionClearSubAgents: sessionClearSubAgents,
+        } as any)
+        const unregister = registerHostAgentController({
+            send: vi.fn(),
+            isSubAgentLive: () => false,
+            markSubAgentsCleared,
+        })
+
+        try {
+            useMessageStore.setState({
+                entriesBySession: {
+                    'bot-clear-1': [
+                        {
+                            id: 'a-pre',
+                            sessionId: 'bot-clear-1',
+                            createdAt: 1000,
+                            kind: 'assistant',
+                            status: 'done',
+                            stopReason: 'toolUse',
+                            content: [
+                                {
+                                    type: 'toolCall',
+                                    id: 'call_pre_1',
+                                    name: 'spawn_agent',
+                                    arguments: { name: 'PreDone', prompt: 'work' },
+                                },
+                                {
+                                    type: 'toolCall',
+                                    id: 'call_pre_run',
+                                    name: 'spawn_agent',
+                                    arguments: { name: 'PreRun', prompt: 'work' },
+                                },
+                            ],
+                        },
+                        {
+                            id: 'cmp-1',
+                            sessionId: 'bot-clear-1',
+                            createdAt: 2000,
+                            kind: 'compaction',
+                            visibility: 'internal',
+                            summary: 'summary',
+                            firstKeptEntryId: '',
+                        },
+                        {
+                            id: 'a-post',
+                            sessionId: 'bot-clear-1',
+                            createdAt: 3000,
+                            kind: 'assistant',
+                            status: 'done',
+                            stopReason: 'toolUse',
+                            content: [
+                                {
+                                    type: 'toolCall',
+                                    id: 'call_post_1',
+                                    name: 'spawn_agent',
+                                    arguments: { name: 'PostDone', prompt: 'work' },
+                                },
+                            ],
+                        },
+                    ],
+                },
+            })
+
+            useSubAgentStore.setState({
+                agents: [
+                    {
+                        id: 'sa-pre-done',
+                        sessionId: 'sa-pre-done',
+                        parentSessionId: 'bot-clear-1',
+                        parentToolCallId: 'call_pre_1',
+                        name: 'PreDone',
+                        color: '#9b7dff',
+                        icon: 'sparkle',
+                        modelId: 'gpt-6.3-astra',
+                        status: 'completed',
+                        createdAt: 1000,
+                        updatedAt: 1500,
+                    },
+                    {
+                        id: 'sa-pre-run',
+                        sessionId: 'sa-pre-run',
+                        parentSessionId: 'bot-clear-1',
+                        parentToolCallId: 'call_pre_run',
+                        name: 'PreRun',
+                        color: '#3dd68c',
+                        icon: 'atom',
+                        modelId: 'gpt-6.3-astra',
+                        status: 'running',
+                        createdAt: 1000,
+                        updatedAt: 1500,
+                    },
+                    {
+                        id: 'sa-post-done',
+                        sessionId: 'sa-post-done',
+                        parentSessionId: 'bot-clear-1',
+                        parentToolCallId: 'call_post_1',
+                        name: 'PostDone',
+                        color: '#f778ba',
+                        icon: 'flower',
+                        modelId: 'gpt-6.3-astra',
+                        status: 'completed',
+                        createdAt: 3000,
+                        updatedAt: 3500,
+                    },
+                ],
+                openTabIdsByParent: { 'bot-clear-1': ['sa-pre-done', 'sa-post-done'] },
+                focusedIdByParent: { 'bot-clear-1': 'sa-pre-done' },
+            })
+
+            const services = createHostServices()
+            const subAgents = services.subAgents!
+
+            expect(subAgents.getAgents('bot-clear-1').map((a) => a.id)).toEqual([
+                'sa-pre-done',
+                'sa-pre-run',
+                'sa-post-done',
+            ])
+            expect(subAgents.getClearablePreCompactionCount?.('bot-clear-1')).toBe(1)
+
+            const clearedIds = await subAgents.clearPreCompactionCompleted?.('bot-clear-1')
+            expect(clearedIds).toEqual(['sa-pre-done'])
+            expect(sessionClearSubAgents).toHaveBeenCalledWith(
+                'bot-clear-1',
+                ['sa-pre-done'],
+                expect.any(Number),
+            )
+            expect(markSubAgentsCleared).toHaveBeenCalledWith(
+                'bot-clear-1',
+                ['sa-pre-done'],
+                expect.any(Number),
+            )
+
+            // Visible list no longer renders the cleared pre-compaction subagent
+            expect(subAgents.getAgents('bot-clear-1').map((a) => a.id)).toEqual([
+                'sa-pre-run',
+                'sa-post-done',
+            ])
+            expect(subAgents.getClearablePreCompactionCount?.('bot-clear-1')).toBe(0)
+            expect(subAgents.getOpenTabIds('bot-clear-1')).toEqual(['sa-post-done'])
+            expect(subAgents.getFocusedId('bot-clear-1')).toBe('sa-post-done')
+        } finally {
+            unregister()
+            setHostBridge(null)
+            useSubAgentStore.setState({
+                agents: [],
+                openTabIdsByParent: {},
+                focusedIdByParent: {},
+            })
+            useMessageStore.setState({ entriesBySession: {} })
+        }
     })
 })

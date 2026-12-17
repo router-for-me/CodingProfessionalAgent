@@ -54,9 +54,11 @@ import type {
 import {
     PluginManagementUnavailableError,
     getAppConfigDirName,
+    isSubAgentCleared,
 } from '@cpa/plugin-api'
 import { setDefaultHostServices } from '@cpa/plugin-ui'
 import { isSessionResumable } from '@/features/agent-runtime/session/unfinished'
+import { selectClearablePreCompactionSubAgents } from '@/features/agent-runtime/host/subAgentClear'
 import { rendererRegistry, type RendererRegistry } from '@/plugins/platform/rendererRegistry'
 import { pluginPlatformCoordinator } from '@/plugins/platform/PluginPlatformCoordinator'
 import { ElectronNativeBridge } from '@/features/agent-runtime/native/electronNativeBridge'
@@ -103,6 +105,7 @@ import {
     syncBotSessionUnreadMeta,
     schedulePersist,
     setSessionDeletionHook,
+    withSuppressedPersistence,
 } from './persistenceService'
 import { createId } from '@/lib/id'
 
@@ -2430,13 +2433,29 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
         },
     }
 
+    const visibleAllSubAgentsCache = new WeakMap<any[], readonly any[]>()
     const subAgentsByParentCache = new WeakMap<any[], Map<string, readonly any[]>>()
     const EMPTY_STRING_LIST: readonly string[] = Object.freeze([])
+
+    const checkSubAgentLive = (agentId: string): boolean => {
+        const controller = options.agentService ?? activeAgentController
+        if (typeof controller?.isSubAgentLive === 'function') {
+            return Boolean(controller.isSubAgentLive(agentId))
+        }
+        return Boolean(controller?.subAgents?.isLive?.(agentId))
+    }
 
     const subAgents: SubAgentService = options.subAgents ?? {
         getAgents(parentSessionId?: string) {
             const all = useSubAgentStore.getState().agents
-            if (!parentSessionId) return all
+            if (!parentSessionId) {
+                let cachedAll = visibleAllSubAgentsCache.get(all)
+                if (!cachedAll) {
+                    cachedAll = Object.freeze(all.filter((agent) => !isSubAgentCleared(agent)))
+                    visibleAllSubAgentsCache.set(all, cachedAll)
+                }
+                return cachedAll
+            }
             let parentMap = subAgentsByParentCache.get(all)
             if (!parentMap) {
                 parentMap = new Map()
@@ -2444,7 +2463,11 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
             }
             let cached = parentMap.get(parentSessionId)
             if (!cached) {
-                cached = Object.freeze(agentsForParent(all, parentSessionId))
+                cached = Object.freeze(
+                    agentsForParent(all, parentSessionId).filter(
+                        (agent) => !isSubAgentCleared(agent),
+                    ),
+                )
                 parentMap.set(parentSessionId, cached)
             }
             return cached
@@ -2453,11 +2476,7 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
             return useSubAgentStore.getState().agents.find((a) => a.id === agentId)
         },
         isLive(agentId: string): boolean {
-            const controller = options.agentService ?? activeAgentController
-            if (typeof controller?.isSubAgentLive === 'function') {
-                return Boolean(controller.isSubAgentLive(agentId))
-            }
-            return Boolean(controller?.subAgents?.isLive?.(agentId))
+            return checkSubAgentLive(agentId)
         },
         subscribe(listener: () => void) {
             return useSubAgentStore.subscribe(listener)
@@ -2476,6 +2495,79 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
         },
         getFocusedId(parentSessionId: string) {
             return useSubAgentStore.getState().focusedIdByParent[parentSessionId] ?? null
+        },
+        getClearablePreCompactionCount(parentSessionId: string): number {
+            if (!parentSessionId) return 0
+            const allAgents = useSubAgentStore.getState().agents
+            const entries = useMessageStore.getState().getEntries(parentSessionId)
+            return selectClearablePreCompactionSubAgents(allAgents, entries, {
+                parentSessionId,
+                isLive: checkSubAgentLive,
+            }).length
+        },
+        subscribeClearablePreCompaction(
+            parentSessionId: string,
+            listener: () => void,
+        ): () => void {
+            if (!parentSessionId) return () => {}
+            let prevEntries = useMessageStore.getState().entriesBySession[parentSessionId]
+            let prevAgents = useSubAgentStore.getState().agents
+            const unsubSubAgents = useSubAgentStore.subscribe((state) => {
+                if (state.agents !== prevAgents) {
+                    prevAgents = state.agents
+                    listener()
+                }
+            })
+            const unsubMessages = useMessageStore.subscribe((state) => {
+                const nextEntries = state.entriesBySession[parentSessionId]
+                if (nextEntries !== prevEntries) {
+                    prevEntries = nextEntries
+                    listener()
+                }
+            })
+            return () => {
+                unsubSubAgents()
+                unsubMessages()
+            }
+        },
+        async clearPreCompactionCompleted(
+            parentSessionId: string,
+        ): Promise<readonly string[]> {
+            if (!parentSessionId) return []
+            let entries = useMessageStore.getState().getEntries(parentSessionId)
+            if (entries.length === 0) {
+                try {
+                    await ensureSessionLoaded(parentSessionId)
+                    entries = useMessageStore.getState().getEntries(parentSessionId)
+                } catch {
+                    // Best-effort load before evaluating compaction boundary.
+                }
+            }
+            const allAgents = useSubAgentStore.getState().agents
+            const targets = selectClearablePreCompactionSubAgents(allAgents, entries, {
+                parentSessionId,
+                isLive: checkSubAgentLive,
+            })
+            if (targets.length === 0) return []
+
+            const targetIds = targets.map((agent) => agent.id)
+            const clearedAt = Date.now()
+            const bridge = getHostBridge()
+            if (bridge?.SessionClearSubAgents) {
+                await bridge.SessionClearSubAgents(parentSessionId, targetIds, clearedAt)
+                withSuppressedPersistence(() => {
+                    useSubAgentStore
+                        .getState()
+                        .markAgentsCleared(parentSessionId, targetIds, clearedAt)
+                })
+            } else {
+                useSubAgentStore
+                    .getState()
+                    .markAgentsCleared(parentSessionId, targetIds, clearedAt)
+            }
+            const controller = options.agentService ?? activeAgentController
+            controller?.markSubAgentsCleared?.(parentSessionId, targetIds, clearedAt)
+            return targetIds
         },
     }
 
@@ -2622,6 +2714,11 @@ export interface HostAgentController {
     getRunState?(sessionId: string): AgentRunState | undefined
     subscribeRunState?(sessionId: string, listener: () => void): () => void
     isSubAgentLive?(agentId: string): boolean
+    markSubAgentsCleared?(
+        parentSessionId: string,
+        agentIds: readonly string[],
+        clearedAt: number,
+    ): void
 }
 
 let activeAgentController: HostAgentController | null = null

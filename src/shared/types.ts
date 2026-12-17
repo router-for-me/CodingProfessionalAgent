@@ -500,6 +500,7 @@ export interface SubAgentItem {
   startHookState?: 'pending' | 'accepted' | 'rejected' | null
   completedAt?: number | null
   pausedMs?: number | null
+  clearedAt?: number | null
   createdAt?: number
   updatedAt?: number
 }
@@ -806,6 +807,11 @@ export interface ElectronBridgeApi {
     agents: unknown[],
   ): Promise<void>
   SessionUpdateSubAgent(subAgent: SubAgentItem): Promise<void>
+  SessionClearSubAgents?(
+    parentSessionId: string,
+    subAgentIds: string[],
+    clearedAt?: number,
+  ): Promise<SubAgentItem[]>
   SessionAbortRun(sessionId: string, reason?: string): Promise<void>
   SessionGetActiveRuns(): Promise<ActiveRunInfo[]>
   SessionGetResumePromptState(): Promise<ResumePromptSyncState>

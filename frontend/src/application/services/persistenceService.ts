@@ -1413,6 +1413,14 @@ export function sanitizeSubAgents(
     if (pausedMs !== undefined && pausedMs > 0) {
       record.pausedMs = pausedMs
     }
+    const clearedAt = asFiniteNumber(item.clearedAt)
+    if (
+      clearedAt !== undefined &&
+      status !== 'running' &&
+      status !== 'queued'
+    ) {
+      record.clearedAt = clearedAt
+    }
     result.push(record)
   }
   return result
@@ -2200,8 +2208,23 @@ function mergeSubAgentsForRebase(
   }
   for (const agent of sanitizeSubAgents(localAgents)) {
     const existing = merged.get(agent.id)
-    if (!existing || (agent.updatedAt ?? 0) >= (existing.updatedAt ?? 0)) {
+    if (!existing) {
       merged.set(agent.id, agent)
+      continue
+    }
+    const winner =
+      (agent.updatedAt ?? 0) >= (existing.updatedAt ?? 0) ? agent : existing
+    const loser = winner === agent ? existing : agent
+    if (winner.status === 'running' || winner.status === 'queued') {
+      const next = { ...winner }
+      delete next.clearedAt
+      merged.set(agent.id, next)
+    } else {
+      const clearedAt = winner.clearedAt ?? loser.clearedAt
+      merged.set(
+        agent.id,
+        clearedAt !== undefined ? { ...winner, clearedAt } : winner,
+      )
     }
   }
   return Array.from(merged.values())

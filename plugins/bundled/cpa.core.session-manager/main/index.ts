@@ -237,6 +237,38 @@ export const sessionManagerMainEntry = definePluginEntry({
                     ),
             },
             {
+                method: 'session:clearSubAgents',
+                aliases: ['SessionClearSubAgents'],
+                ipcChannel: 'session:clearSubAgents',
+                capability: 'sessions.write',
+                invoke: async (rpcCtx, args) => {
+                    const parentSessionId = args[0] as string
+                    const subAgentIds = args[1] as string[]
+                    const clearedAt = args[2] as number | undefined
+                    const updatedAgents = await sessionService.clearSubAgents(
+                        parentSessionId,
+                        subAgentIds,
+                        clearedAt,
+                    )
+                    if (updatedAgents.length > 0) {
+                        emitEvent(
+                            {
+                                operationId: `subagent-state-${parentSessionId}`,
+                                sequence: Date.now(),
+                                kind: 'session:subagent-state',
+                                sourceClientId: rpcCtx.clientId,
+                                data: JSON.stringify({
+                                    parentSessionId,
+                                    agents: updatedAgents,
+                                }),
+                            },
+                            rpcCtx,
+                        )
+                    }
+                    return updatedAgents
+                },
+            },
+            {
                 method: 'session:abortRun',
                 aliases: ['SessionAbortRun'],
                 ipcChannel: 'session:abortRun',

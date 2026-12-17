@@ -292,7 +292,7 @@ export class SessionDatabaseService {
     }
 
     const subAgentRows = this.getStatement(
-        'SELECT id, session_id, parent_session_id, parent_tool_call_id, name, model_id, reasoning_effort, speed, status, color, icon, last_message, error_message, role_id, role_name, role_prompt, depth, parent_agent_id, execution_mode, trigger_origin, start_hook_state, completed_at, paused_ms, created_at, updated_at FROM subagents WHERE parent_session_id = ? ORDER BY created_at ASC',
+        'SELECT id, session_id, parent_session_id, parent_tool_call_id, name, model_id, reasoning_effort, speed, status, color, icon, last_message, error_message, role_id, role_name, role_prompt, depth, parent_agent_id, execution_mode, trigger_origin, start_hook_state, completed_at, paused_ms, cleared_at, created_at, updated_at FROM subagents WHERE parent_session_id = ? ORDER BY created_at ASC',
       ).all(sessionId) as Array<{
         id: string
         session_id: string
@@ -317,6 +317,7 @@ export class SessionDatabaseService {
         start_hook_state: string | null
         completed_at: number | null
         paused_ms: number | null
+        cleared_at: number | null
         created_at: number
         updated_at: number
       }>
@@ -336,6 +337,11 @@ export class SessionDatabaseService {
       updatedAt: row.updated_at,
       ...(typeof row.completed_at === 'number' ? { completedAt: row.completed_at } : {}),
       ...(typeof row.paused_ms === 'number' && row.paused_ms > 0 ? { pausedMs: row.paused_ms } : {}),
+      ...(typeof row.cleared_at === 'number' &&
+      row.status !== 'running' &&
+      row.status !== 'queued'
+        ? { clearedAt: row.cleared_at }
+        : {}),
       ...(row.parent_tool_call_id ? { parentToolCallId: row.parent_tool_call_id } : {}),
       ...(row.last_message ? { lastMessage: row.last_message } : {}),
       ...(row.error_message ? { errorMessage: row.error_message } : {}),
@@ -628,9 +634,9 @@ export class SessionDatabaseService {
 
     const upsertSubAgentStmt = this.getStatement(`
       INSERT INTO subagents (
-        id, session_id, parent_session_id, parent_tool_call_id, name, model_id, reasoning_effort, speed, status, color, icon, last_message, error_message, role_id, role_name, role_prompt, depth, parent_agent_id, execution_mode, trigger_origin, start_hook_state, completed_at, paused_ms, created_at, updated_at
+        id, session_id, parent_session_id, parent_tool_call_id, name, model_id, reasoning_effort, speed, status, color, icon, last_message, error_message, role_id, role_name, role_prompt, depth, parent_agent_id, execution_mode, trigger_origin, start_hook_state, completed_at, paused_ms, cleared_at, created_at, updated_at
       ) VALUES (
-        @id, @session_id, @parent_session_id, @parent_tool_call_id, @name, @model_id, @reasoning_effort, @speed, @status, @color, @icon, @last_message, @error_message, @role_id, @role_name, @role_prompt, @depth, @parent_agent_id, @execution_mode, @trigger_origin, @start_hook_state, @completed_at, @paused_ms, @created_at, @updated_at
+        @id, @session_id, @parent_session_id, @parent_tool_call_id, @name, @model_id, @reasoning_effort, @speed, @status, @color, @icon, @last_message, @error_message, @role_id, @role_name, @role_prompt, @depth, @parent_agent_id, @execution_mode, @trigger_origin, @start_hook_state, @completed_at, @paused_ms, @cleared_at, @created_at, @updated_at
       ) ON CONFLICT(id) DO UPDATE SET
         session_id = excluded.session_id,
         parent_session_id = excluded.parent_session_id,
@@ -654,6 +660,10 @@ export class SessionDatabaseService {
         start_hook_state = COALESCE(excluded.start_hook_state, subagents.start_hook_state),
         completed_at = excluded.completed_at,
         paused_ms = excluded.paused_ms,
+        cleared_at = CASE
+          WHEN excluded.status IN ('running', 'queued') THEN NULL
+          ELSE COALESCE(excluded.cleared_at, subagents.cleared_at)
+        END,
         updated_at = excluded.updated_at
     `)
 
@@ -902,6 +912,14 @@ export class SessionDatabaseService {
                 : typeof sa?.paused_ms === 'number' && Number.isFinite(sa.paused_ms) && sa.paused_ms > 0
                   ? sa.paused_ms
                   : null,
+            clearedAt:
+              sa?.status === 'running' || sa?.status === 'queued'
+                ? null
+                : typeof sa?.clearedAt === 'number' && Number.isFinite(sa.clearedAt)
+                  ? sa.clearedAt
+                  : typeof sa?.cleared_at === 'number' && Number.isFinite(sa.cleared_at)
+                    ? sa.cleared_at
+                    : null,
             createdAt:
               typeof sa?.createdAt === 'number'
                 ? sa.createdAt
@@ -960,6 +978,7 @@ export class SessionDatabaseService {
             start_hook_state: sa.startHookState,
             completed_at: sa.completedAt,
             paused_ms: sa.pausedMs,
+            cleared_at: sa.clearedAt,
             created_at: sa.createdAt,
             updated_at: sa.updatedAt,
           })
@@ -1641,7 +1660,7 @@ export class SessionDatabaseService {
 
     const stmt = this.getStatement(`
       INSERT INTO subagents (
-        id, session_id, parent_session_id, parent_tool_call_id, name, model_id, reasoning_effort, speed, status, color, icon, last_message, error_message, execution_mode, trigger_origin, start_hook_state, completed_at, paused_ms, created_at, updated_at
+        id, session_id, parent_session_id, parent_tool_call_id, name, model_id, reasoning_effort, speed, status, color, icon, last_message, error_message, execution_mode, trigger_origin, start_hook_state, completed_at, paused_ms, cleared_at, created_at, updated_at
       ) VALUES (
         @id,
         COALESCE(@session_id, @id),
@@ -1661,6 +1680,7 @@ export class SessionDatabaseService {
         @start_hook_state,
         @completed_at,
         @paused_ms,
+        @cleared_at,
         COALESCE(@created_at, @now),
         COALESCE(@updated_at, @now)
       ) ON CONFLICT(id) DO UPDATE SET
@@ -1681,6 +1701,10 @@ export class SessionDatabaseService {
         start_hook_state = COALESCE(excluded.start_hook_state, subagents.start_hook_state),
         completed_at = CASE WHEN excluded.completed_at IS NOT NULL THEN excluded.completed_at ELSE subagents.completed_at END,
         paused_ms = CASE WHEN excluded.paused_ms IS NOT NULL THEN excluded.paused_ms ELSE subagents.paused_ms END,
+        cleared_at = CASE
+          WHEN excluded.status IN ('running', 'queued') THEN NULL
+          ELSE COALESCE(excluded.cleared_at, subagents.cleared_at)
+        END,
         updated_at = excluded.updated_at
     `)
 
@@ -1720,10 +1744,135 @@ export class SessionDatabaseService {
         typeof subAgent.pausedMs === 'number' && Number.isFinite(subAgent.pausedMs) && subAgent.pausedMs > 0
           ? subAgent.pausedMs
           : null,
+      cleared_at:
+        subAgent.status === 'running' || subAgent.status === 'queued'
+          ? null
+          : typeof subAgent.clearedAt === 'number' && Number.isFinite(subAgent.clearedAt)
+            ? subAgent.clearedAt
+            : null,
       created_at: typeof subAgent.createdAt === 'number' ? subAgent.createdAt : null,
       updated_at: typeof subAgent.updatedAt === 'number' ? subAgent.updatedAt : now,
       now,
     })
+  }
+
+  async clearSubAgents(
+    parentSessionId: string,
+    subAgentIds: readonly string[],
+    clearedAt?: number,
+  ): Promise<SubAgentItem[]> {
+    if (!parentSessionId || typeof parentSessionId !== 'string') return []
+    const uniqueIds = Array.from(
+      new Set(
+        (Array.isArray(subAgentIds) ? subAgentIds : []).filter(
+          (id): id is string => typeof id === 'string' && id.trim().length > 0,
+        ),
+      ),
+    )
+    if (uniqueIds.length === 0) return []
+
+    const db = this.getDb()
+    this.assertSessionWritable(parentSessionId)
+    const timestamp =
+      typeof clearedAt === 'number' && Number.isFinite(clearedAt) ? clearedAt : Date.now()
+
+    const updateStmt = this.getStatement(`
+      UPDATE subagents
+      SET cleared_at = COALESCE(cleared_at, @cleared_at)
+      WHERE parent_session_id = @parent_session_id
+        AND id = @id
+        AND status NOT IN ('running', 'queued')
+    `)
+    const selectStmt = this.getStatement(`
+      SELECT id, session_id, parent_session_id, parent_tool_call_id, name, model_id, reasoning_effort, speed, status, color, icon, last_message, error_message, role_id, role_name, role_prompt, depth, parent_agent_id, execution_mode, trigger_origin, start_hook_state, completed_at, paused_ms, cleared_at, created_at, updated_at
+      FROM subagents
+      WHERE parent_session_id = ? AND id = ?
+    `)
+
+    const runTx = db.transaction(() => {
+      const updated: SubAgentItem[] = []
+      for (const id of uniqueIds) {
+        updateStmt.run({
+          parent_session_id: parentSessionId,
+          id,
+          cleared_at: timestamp,
+        })
+        const row = selectStmt.get(parentSessionId, id) as
+          | {
+              id: string
+              session_id: string
+              parent_session_id: string
+              parent_tool_call_id: string | null
+              name: string
+              model_id: string | null
+              reasoning_effort: string | null
+              speed: string | null
+              status: string
+              color: string | null
+              icon: string | null
+              last_message: string | null
+              error_message: string | null
+              role_id: string | null
+              role_name: string | null
+              role_prompt: string | null
+              depth: number | null
+              parent_agent_id: string | null
+              execution_mode: string | null
+              trigger_origin: string | null
+              start_hook_state: string | null
+              completed_at: number | null
+              paused_ms: number | null
+              cleared_at: number | null
+              created_at: number
+              updated_at: number
+            }
+          | undefined
+        if (!row) continue
+        updated.push({
+          id: row.id,
+          name: row.name,
+          color: row.color ?? undefined,
+          icon: row.icon ?? undefined,
+          parentSessionId: row.parent_session_id,
+          sessionId: row.session_id,
+          modelId: row.model_id ?? undefined,
+          ...(row.reasoning_effort ? { reasoningEffort: row.reasoning_effort } : {}),
+          ...(row.speed ? { speed: row.speed } : {}),
+          status: row.status,
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+          ...(typeof row.completed_at === 'number' ? { completedAt: row.completed_at } : {}),
+          ...(typeof row.paused_ms === 'number' && row.paused_ms > 0 ? { pausedMs: row.paused_ms } : {}),
+          ...(typeof row.cleared_at === 'number' &&
+          row.status !== 'running' &&
+          row.status !== 'queued'
+            ? { clearedAt: row.cleared_at }
+            : {}),
+          ...(row.parent_tool_call_id ? { parentToolCallId: row.parent_tool_call_id } : {}),
+          ...(row.last_message ? { lastMessage: row.last_message } : {}),
+          ...(row.error_message ? { errorMessage: row.error_message } : {}),
+          ...(row.role_id ? { roleId: row.role_id } : {}),
+          ...(row.role_name ? { roleName: row.role_name } : {}),
+          ...(row.role_prompt ? { rolePrompt: row.role_prompt } : {}),
+          ...(typeof row.depth === 'number' ? { depth: row.depth } : {}),
+          ...(row.parent_agent_id ? { parentAgentId: row.parent_agent_id } : {}),
+          ...(row.execution_mode === 'async' || row.execution_mode === 'sync'
+            ? { executionMode: row.execution_mode }
+            : {}),
+          ...(row.trigger_origin === 'user' || row.trigger_origin === 'internal'
+            ? { triggerOrigin: row.trigger_origin }
+            : {}),
+          ...(row.start_hook_state === 'pending' ||
+          row.start_hook_state === 'accepted' ||
+          row.start_hook_state === 'rejected'
+            ? { startHookState: row.start_hook_state }
+            : {}),
+        })
+      }
+      return updated
+    })
+
+    return runTx()
   }
 
   async queryMetrics(options: QueryMetricsOptions = {}): Promise<QueryMetricsResult> {

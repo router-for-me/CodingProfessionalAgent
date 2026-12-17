@@ -1616,6 +1616,19 @@ export interface SubAgentRecord {
     triggerOrigin?: 'user' | 'internal'
     /** Durable SubagentStart admission state so restarts never bypass pending or rejected start hooks. */
     startHookState?: 'pending' | 'accepted' | 'rejected'
+    /** Timestamp (ms) when this subagent was permanently cleared from the session subagent list UI. */
+    clearedAt?: number
+}
+
+/**
+ * Returns true when a subagent has been cleared from UI lists and is not actively running/queued.
+ */
+export function isSubAgentCleared(
+    agent: Pick<SubAgentRecord, 'status' | 'clearedAt'> | undefined | null,
+): boolean {
+    if (!agent) return false
+    if (agent.status === 'running' || agent.status === 'queued') return false
+    return typeof agent.clearedAt === 'number' && Number.isFinite(agent.clearedAt)
 }
 
 export interface SubAgentService {
@@ -1628,6 +1641,9 @@ export interface SubAgentService {
     focusTab(parentSessionId: string, agentId: string | null): void
     getOpenTabIds(parentSessionId: string): readonly string[]
     getFocusedId(parentSessionId: string): string | null
+    getClearablePreCompactionCount?(parentSessionId: string): number
+    subscribeClearablePreCompaction?(parentSessionId: string, listener: () => void): () => void
+    clearPreCompactionCompleted?(parentSessionId: string): Promise<readonly string[]>
     spawn?(prompt: string, options?: any): Promise<any>
     sendMessage?(agentId: string, message: string): Promise<any>
     stopAgent?(agentId: string): Promise<any>
