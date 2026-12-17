@@ -21,6 +21,7 @@ import { bootstrapPluginGraph } from './plugins/catalog/bootstrapPluginGraph.js'
 import { MainPluginRuntimeHost } from './plugins/runtime/MainPluginRuntimeHost.js'
 import { MainPluginActivationCoordinator } from './plugins/runtime/MainPluginActivationCoordinator.js'
 import { rotateNativeImage45 } from './utils/imageRotate.js'
+import { applyMacDockIconIfNeeded, shouldOverrideMacDockIcon } from './utils/dockIcon.js'
 import { registerWin32AppUserModelId } from './services/notificationBadgeService.js'
 import { getAppVersion } from './utils/version.js'
 import { syncUserShellEnvironment } from './services/shellEnvironment.js'
@@ -170,7 +171,7 @@ interface CreateWindowOptions {
 function createWindow(services: AppServices, options?: CreateWindowOptions): BrowserWindow {
   const displays = screen.getAllDisplays()
   const state = services.windowStateService.getState(displays)
-  const appIcon = getAppIcon()
+  const appIcon = process.platform === 'darwin' ? undefined : getAppIcon()
   const shouldShow = options?.show ?? true
 
   const win = new BrowserWindow({
@@ -310,14 +311,15 @@ async function bootstrap(): Promise<void> {
   })
 
   app.whenReady().then(async () => {
+    const macDockIconPolicy = {
+      isPackaged: app.isPackaged,
+      isDev,
+    }
+    const shouldSetMacDockIcon = shouldOverrideMacDockIcon(macDockIconPolicy)
+
     if (!cliArgs.isHeadless) {
       registerWin32AppUserModelId(app)
-      if (process.platform === 'darwin' && app.dock) {
-        const appIcon = getAppIcon()
-        if (appIcon) {
-          app.dock.setIcon(appIcon)
-        }
-      }
+      applyMacDockIconIfNeeded(app.dock, getAppIcon, macDockIconPolicy)
     }
 
     const cpaVersion = getAppVersion()
@@ -363,10 +365,7 @@ async function bootstrap(): Promise<void> {
         }
         if (process.platform === 'darwin' && app.dock) {
           app.dock.show()
-          const appIcon = getAppIcon()
-          if (appIcon) {
-            app.dock.setIcon(appIcon)
-          }
+          applyMacDockIconIfNeeded(app.dock, getAppIcon, macDockIconPolicy)
         }
         if (mainWindow && !mainWindow.isDestroyed()) {
           if (mainWindow.isMinimized()) mainWindow.restore()
@@ -395,6 +394,7 @@ async function bootstrap(): Promise<void> {
         return mainWindow
       },
       getAppIcon,
+      shouldSetDockIcon: shouldSetMacDockIcon,
       getTrayService: () => services?.trayService,
       onForegroundWindowShow: (win) => {
         services?.windowStateService?.manage?.(win)
@@ -642,10 +642,7 @@ async function bootstrap(): Promise<void> {
       }
       if (process.platform === 'darwin' && app.dock) {
         app.dock.show()
-        const appIcon = getAppIcon()
-        if (appIcon) {
-          app.dock.setIcon(appIcon)
-        }
+        applyMacDockIconIfNeeded(app.dock, getAppIcon, macDockIconPolicy)
       }
       if (mainWindow && !mainWindow.isDestroyed()) {
         if (mainWindow.isMinimized()) mainWindow.restore()

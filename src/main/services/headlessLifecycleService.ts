@@ -1,4 +1,5 @@
 import { app, type BrowserWindow, type NativeImage } from 'electron'
+import { shouldOverrideMacDockIcon } from '../utils/dockIcon.js'
 
 export type AppLifecycleMode = 'HEADLESS' | 'FOREGROUND'
 
@@ -26,6 +27,7 @@ export interface HeadlessLifecycleOptions {
     } | undefined
     ensureWebServerRunning?: () => Promise<void>
     dock?: DockAdapter | null
+    shouldSetDockIcon?: boolean
     onForegroundWindowShow?: (win: BrowserWindow) => void
 }
 
@@ -54,6 +56,7 @@ export class HeadlessLifecycleService {
     } | undefined
     readonly ensureWebServerRunning?: () => Promise<void>
     private readonly dock: DockAdapter | null
+    private readonly shouldSetDockIcon: boolean
     private readonly onForegroundWindowShow?: (win: BrowserWindow) => void
 
     constructor(options: HeadlessLifecycleOptions) {
@@ -69,6 +72,13 @@ export class HeadlessLifecycleService {
         this.ensureWebServerRunning = options.ensureWebServerRunning
         this.onForegroundWindowShow = options.onForegroundWindowShow
         this.dock = options.dock !== undefined ? options.dock : ((process.platform === 'darwin' && app.dock) ? app.dock : null)
+        this.shouldSetDockIcon =
+            options.shouldSetDockIcon !== undefined
+                ? options.shouldSetDockIcon
+                : shouldOverrideMacDockIcon({
+                      isPackaged: Boolean(app?.isPackaged),
+                      isDev: !app?.isPackaged || process.env.NODE_ENV === 'development',
+                  })
 
         const syncSettings = options.getSettingsSync?.()
         if (syncSettings?.headlessCloseAction) {
@@ -161,9 +171,11 @@ export class HeadlessLifecycleService {
         // 1. Show macOS Dock icon
         if (this.dock) {
             this.dock.show()
-            const appIcon = this.getAppIcon()
-            if (appIcon && this.dock.setIcon) {
-                this.dock.setIcon(appIcon)
+            if (this.shouldSetDockIcon && this.dock.setIcon) {
+                const appIcon = this.getAppIcon()
+                if (appIcon && !appIcon.isEmpty?.()) {
+                    this.dock.setIcon(appIcon)
+                }
             }
         }
 

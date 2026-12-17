@@ -410,4 +410,44 @@ describe('HeadlessLifecycleService', () => {
         expect(service.isHeadless()).toBe(false)
         expect(mockDock.show).toHaveBeenCalled()
     })
+
+    it('preserves native macOS bundle Dock icon when shouldSetDockIcon is false', async () => {
+        const mockIcon = { isEmpty: () => false } as any
+        const getAppIcon = vi.fn(() => mockIcon)
+        const service = new HeadlessLifecycleService({
+            isHeadlessInitially: true,
+            getMainWindow: () => mockWindow,
+            createMainWindow: () => mockWindow,
+            getAppIcon,
+            getTrayService: () => mockTrayService,
+            getSettings: mockGetSettings,
+            dock: mockDock,
+            shouldSetDockIcon: false,
+        })
+
+        await service.transitionToForeground()
+        expect(mockDock.show).toHaveBeenCalled()
+        expect(getAppIcon).not.toHaveBeenCalled()
+        expect(mockDock.setIcon).not.toHaveBeenCalled()
+    })
+
+    it('applies runtime Dock icon when shouldSetDockIcon is true', async () => {
+        const mockIcon = { isEmpty: () => false } as any
+        const getAppIcon = vi.fn(() => mockIcon)
+        const service = new HeadlessLifecycleService({
+            isHeadlessInitially: true,
+            getMainWindow: () => mockWindow,
+            createMainWindow: () => mockWindow,
+            getAppIcon,
+            getTrayService: () => mockTrayService,
+            getSettings: mockGetSettings,
+            dock: mockDock,
+            shouldSetDockIcon: true,
+        })
+
+        await service.transitionToForeground()
+        expect(mockDock.show).toHaveBeenCalled()
+        expect(getAppIcon).toHaveBeenCalledTimes(1)
+        expect(mockDock.setIcon).toHaveBeenCalledWith(mockIcon)
+    })
 })
