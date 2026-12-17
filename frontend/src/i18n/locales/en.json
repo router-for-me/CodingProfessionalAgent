@@ -1660,7 +1660,14 @@
             "active": "Active",
             "paused": "Paused",
             "pausedErrorTooltip": "Paused after 3 consecutive fallback failures: {{error}}",
-            "nextTriggerTooltip": "Active · Next trigger at {{time}} (in {{seconds}}s)"
+            "nextTriggerTooltip": "Active · Next trigger at {{time}} (in {{seconds}}s)",
+            "retryingTooltip": "Connection failed · Next retry at {{time}} (in {{seconds}}s): {{error}}",
+            "connectionErrorTooltip": "Connection failed: {{error}}"
+        },
+        "connection": {
+            "connected": "Connected",
+            "failed": "Connection failed",
+            "failedWithError": "Connection failed: {{error}}"
         },
         "actions": {
             "create": "New Bot",

@@ -1657,7 +1657,14 @@
             "active": "待触发",
             "paused": "已暂停",
             "pausedErrorTooltip": "连续 3 次三分钟保底失败后已自动暂停：{{error}}",
-            "nextTriggerTooltip": "运行中 · 下次触发 {{time}}（{{seconds}}秒后）"
+            "nextTriggerTooltip": "运行中 · 下次触发 {{time}}（{{seconds}}秒后）",
+            "retryingTooltip": "连接失败 · 下次重试 {{time}}（{{seconds}}秒后）：{{error}}",
+            "connectionErrorTooltip": "连接失败：{{error}}"
+        },
+        "connection": {
+            "connected": "连接正常",
+            "failed": "连接失败",
+            "failedWithError": "连接失败：{{error}}"
         },
         "actions": {
             "create": "新建 Bot",

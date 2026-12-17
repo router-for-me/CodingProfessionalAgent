@@ -713,4 +713,84 @@ describe('BotRunner', () => {
             await runner.stop()
         }
     })
+
+    it('retries model catalog refresh on scheduled wakeup when catalog is in error state and settles failure until CLIProxyAPI recovers', async () => {
+        const dueBot = makeBot({
+            id: 'bot-catalog-err',
+            sessionId: 'bot-sess-catalog-err',
+            nextTriggerAt: 1000,
+            triggerKind: 'self',
+            triggerNote: 'Check endpoint',
+        })
+        const harness = makeHarness({ bots: [dueBot], modelsReady: false })
+        let upstreamUp = false
+        let modelsLoaded = false
+        const refreshMock = vi.fn(async () => {
+            if (upstreamUp) {
+                modelsLoaded = true
+                harness.setReady(true, true)
+            }
+        })
+        const services = {
+            ...harness.services,
+            models: {
+                getModels: () =>
+                    modelsLoaded
+                        ? [{ id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', input: ['text'], contextWindow: 200_000, maxTokens: 8192, supportsFast: true, reasoningLevels: [] }]
+                        : [],
+                getStatus: () => (modelsLoaded ? 'ready' : 'error'),
+                getError: () => (modelsLoaded ? null : 'connect ECONNREFUSED 127.0.0.1:8317'),
+                refresh: refreshMock,
+            },
+        } as unknown as HostServices
+
+        const invoke = vi.fn(async (method: string, args: unknown[] = []) => {
+            if (method === 'bot:settleRun') {
+                const payload = args[0] as { error?: string | null }
+                return {
+                    ...dueBot,
+                    nextTriggerAt: 62_000,
+                    lastError: payload.error ?? null,
+                }
+            }
+            return harness.invoke(method, args)
+        })
+        const capabilityClient: PluginCapabilityClient = {
+            ...harness.capabilityClient,
+            invoke,
+        }
+
+        const runner = new BotRunner({ now: () => 2000, tickIntervalMs: 60_000 })
+        await runner.start({ capabilityClient, services })
+        try {
+            // 1) First due tick while CLIProxyAPI is unreachable: refreshes catalog, still empty -> claims & settles failure
+            await runner.tick(2000)
+            expect(refreshMock).toHaveBeenCalledTimes(1)
+            expect(invoke).toHaveBeenCalledWith('bot:claimRun', ['bot-catalog-err'])
+            expect(invoke).toHaveBeenCalledWith('bot:settleRun', [
+                {
+                    botId: 'bot-catalog-err',
+                    claimToken: 'claim-tok-1',
+                    succeeded: false,
+                    aborted: false,
+                    error: 'connect ECONNREFUSED 127.0.0.1:8317',
+                },
+            ])
+            expect(useBotStore.getState().bots[0]?.lastError).toBe('connect ECONNREFUSED 127.0.0.1:8317')
+            expect(useBotStore.getState().bots[0]?.nextTriggerAt).toBe(62_000)
+            expect(harness.sendMock).not.toHaveBeenCalled()
+
+            // 2) Before next scheduled trigger, tick does not spam catalog refresh
+            await runner.tick(30_000)
+            expect(refreshMock).toHaveBeenCalledTimes(1)
+
+            // 3) Upstream recovers -> at next scheduled trigger, refresh succeeds and Bot dispatches normally
+            upstreamUp = true
+            await runner.tick(62_000)
+            expect(refreshMock).toHaveBeenCalledTimes(2)
+            expect(harness.sendMock).toHaveBeenCalledTimes(1)
+        } finally {
+            await runner.stop()
+        }
+    })
 })

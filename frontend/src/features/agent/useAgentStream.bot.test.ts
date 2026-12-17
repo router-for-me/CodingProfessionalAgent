@@ -29,6 +29,8 @@ import { useModelCatalogStore } from '@/stores/modelCatalogStore'
 import { useProjectStore } from '@/stores/projectStore'
 import { useSubAgentStore } from '@/stores/subAgentStore'
 import { useUiStore } from '@/stores/uiStore'
+import { isSessionUnfinished } from '@/features/agent-runtime/session/unfinished'
+import { projectConversation } from '@/features/agent-runtime/session/projection'
 
 const platformMockState = vi.hoisted(() => ({ isBrowser: false }))
 vi.mock('@/lib/platform', async (importOriginal) => ({
@@ -4074,5 +4076,53 @@ describe('useAgentStream bot execution policies', () => {
         expect(useSessionStore.getState().sessions.find((s) => s.id === 'bot-sess-unread')?.unread).toBeUndefined()
         expect(setMetaSpy).not.toHaveBeenCalled()
         hook.unmount()
+    })
+
+    it('appends a hidden internal terminal error assistant entry when a silent Bot wakeup throws before emitting assistant entries', async () => {
+        const finishSpy = vi.fn()
+        service.streamImpl = async function* () {
+            throw new Error('WebSocket connect failed: ECONNREFUSED 127.0.0.1:8317')
+        }
+
+        const { result } = renderHook(() => useAgentStream('bot-sess-1'), {
+            wrapper: wrapWithService(service),
+        })
+
+        await act(async () => {
+            await result.current.send({
+                sessionId: 'bot-sess-1',
+                botId: 'bot-1',
+                claimToken: 'claim-throw-1',
+                text: '[CPA Bot Self-Trigger Wakeup] Check health.',
+                workingDirectory: '/mock/bots/bot-1',
+                clearProjectContext: true,
+                turnVisibility: 'internal',
+                onRunFinish: finishSpy,
+            })
+        })
+
+        await waitFor(() => {
+            expect(finishSpy).toHaveBeenCalledWith(
+                false,
+                'WebSocket connect failed: ECONNREFUSED 127.0.0.1:8317',
+                { aborted: false },
+            )
+        })
+
+        const entries = useMessageStore.getState().getEntries('bot-sess-1')
+        expect(entries.length).toBeGreaterThanOrEqual(2)
+        const last = entries[entries.length - 1]
+        expect(last?.kind).toBe('assistant')
+        expect(last?.visibility).toBe('internal')
+        if (last?.kind === 'assistant') {
+            expect(last.status).toBe('error')
+            expect(last.stopReason).toBe('error')
+            expect(last.errorMessage).toContain('ECONNREFUSED')
+        }
+        // Must NOT be considered unfinished (prevents tight crash-recovery resume loops)
+        expect(isSessionUnfinished(entries)).toBe(false)
+        // Must remain completely hidden from visible chat UI and produce no toast/unread
+        expect(projectConversation(entries, { isBotSession: true })).toEqual([])
+        expect(useUiStore.getState().toasts).toEqual([])
     })
 })

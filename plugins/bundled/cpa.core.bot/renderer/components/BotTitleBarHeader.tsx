@@ -1,5 +1,6 @@
 import { useMemo } from 'react'
-import { useModelCatalog, useSessions } from '@cpa/plugin-ui'
+import { cn, useModelCatalog, useSessions, useTranslation } from '@cpa/plugin-ui'
+import { hasBotConnectionError } from '../../shared/botTypes.js'
 import { useBotStore } from '../stores/botStore.js'
 
 export interface BotTitleBarHeaderProps {
@@ -9,9 +10,10 @@ export interface BotTitleBarHeaderProps {
 
 /**
  * Titlebar header contribution for Bot sessions displaying the Bot name
- * followed by its bound model and reasoning effort badge.
+ * followed by its bound model, reasoning effort badge, and upstream connection status dot.
  */
 export function BotTitleBarHeader({ sessionId, sessionTitle }: BotTitleBarHeaderProps) {
+    const { t } = useTranslation()
     const bots = useBotStore((s) => s.bots)
     const sessions = useSessions()
     const { models } = useModelCatalog()
@@ -35,6 +37,17 @@ export function BotTitleBarHeader({ sessionId, sessionTitle }: BotTitleBarHeader
     const modelLabel = modelId
         ? (models.find((m) => m.id === modelId)?.label ?? modelId)
         : ''
+    const hasConnectionError = hasBotConnectionError(bot)
+    const connectionTooltip = hasConnectionError
+        ? t('bot.connection.failedWithError', {
+              error: bot?.lastError ?? '',
+              defaultValue: bot?.lastError
+                  ? `Connection failed: ${bot.lastError}`
+                  : 'Connection failed',
+          })
+        : t('bot.connection.connected', {
+              defaultValue: 'Connected',
+          })
 
     return (
         <div
@@ -50,15 +63,31 @@ export function BotTitleBarHeader({ sessionId, sessionTitle }: BotTitleBarHeader
                 </span>
             ) : null}
             {modelLabel ? (
-                <span
-                    data-testid="bot-titlebar-model-badge"
-                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]"
-                >
-                    <span>{modelLabel}</span>
-                    {reasoningEffort ? (
-                        <span className="text-[var(--text-muted)]">· {reasoningEffort}</span>
-                    ) : null}
-                </span>
+                <div className="inline-flex shrink-0 items-center gap-1.5">
+                    <span
+                        data-testid="bot-titlebar-model-badge"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]"
+                    >
+                        <span>{modelLabel}</span>
+                        {reasoningEffort ? (
+                            <span className="text-[var(--text-muted)]">· {reasoningEffort}</span>
+                        ) : null}
+                    </span>
+                    <span
+                        data-testid="bot-titlebar-connection-dot"
+                        data-status={hasConnectionError ? 'error' : 'connected'}
+                        data-no-drag
+                        role="status"
+                        aria-label={connectionTooltip}
+                        title={connectionTooltip}
+                        className={cn(
+                            'inline-block size-2 shrink-0 rounded-full',
+                            hasConnectionError
+                                ? 'bg-[var(--accent-red,#ef4444)] ring-2 ring-[var(--accent-red,#ef4444)]/20'
+                                : 'bg-[var(--accent-green,#22c55e)] ring-2 ring-[var(--accent-green,#22c55e)]/20',
+                        )}
+                    />
+                </div>
             ) : null}
         </div>
     )

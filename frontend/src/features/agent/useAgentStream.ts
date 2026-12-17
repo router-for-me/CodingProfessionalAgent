@@ -3665,6 +3665,44 @@ function recordEnhancementFailure(event: Extract<AgentRunEvent, { type: 'error' 
     })
 }
 
+/**
+ * Appends a hidden terminal error assistant entry when a silent internal turn (e.g., Bot background wakeup)
+ * fails before any assistant entry is produced, preventing a dangling user entry from triggering
+ * repeated crash-recovery resumes instead of waiting for the scheduled timer cadence.
+ */
+function appendSilentInternalErrorEntryIfNeeded(
+    sessionId: string,
+    errorMessage: string,
+    modelId?: string,
+): void {
+    const store = useMessageStore.getState()
+    const entries = store.getEntries(sessionId)
+    let lastIndex = entries.length - 1
+    while (lastIndex >= 0 && entries[lastIndex]?.kind === 'compaction') {
+        lastIndex -= 1
+    }
+    const lastEntry = lastIndex >= 0 ? entries[lastIndex] : undefined
+    if (!lastEntry || lastEntry.kind === 'assistant') {
+        return
+    }
+    const now = Date.now()
+    const errorEntry: AssistantEntry = {
+        id: createId(),
+        sessionId,
+        kind: 'assistant',
+        version: 1,
+        createdAt: now,
+        completedAt: now,
+        visibility: 'internal',
+        status: 'error',
+        stopReason: 'error',
+        errorMessage,
+        content: [],
+        ...(modelId ? { model: modelId } : {}),
+    }
+    store.appendEntry(errorEntry)
+}
+
 function buildUserEntry(
     sessionId: string,
     text: string,
@@ -5797,6 +5835,13 @@ export function useAgentStream(
                                           : i18n.t('composer.sendFailed', { defaultValue: 'Send failed' })
                                 useUiStore.getState().pushToast(errorToast)
                             } else {
+                                if (boundSessionId) {
+                                    appendSilentInternalErrorEntryIfNeeded(
+                                        boundSessionId,
+                                        message,
+                                        settings.modelId,
+                                    )
+                                }
                                 schedulePersist(true)
                             }
                         }
@@ -6912,6 +6957,11 @@ export function useAgentStream(
                                       : i18n.t('composer.sendFailed', { defaultValue: 'Send failed' })
                             useUiStore.getState().pushToast(errorToast)
                         } else {
+                            appendSilentInternalErrorEntryIfNeeded(
+                                boundSessionId,
+                                message,
+                                settings.modelId,
+                            )
                             schedulePersist(true)
                         }
                     }

@@ -194,6 +194,7 @@ export interface BotItem {
     nextTriggerAt?: number | null
     triggerKind?: BotTriggerKind | null
     triggerNote?: string | null
+    lastTimerDelayMs?: number | null
     activeClaimToken?: string | null
     activeClaimedAt?: number | null
     timerSetInCurrentRun: boolean

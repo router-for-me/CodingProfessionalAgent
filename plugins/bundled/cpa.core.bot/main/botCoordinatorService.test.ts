@@ -286,7 +286,7 @@ describe('BotCoordinatorService', () => {
         }
     })
 
-    it('tracks exact consecutive fallback failure counts, resets on success, and trips circuit breaker with visible message + unread + system alert on 3rd fallback failure (Review Focus #3)', async () => {
+    it('keeps retrying on the original self-scheduled timer cadence across repeated failures until upstream recovers, never auto-pausing', async () => {
         const fx = createFixture(5_000_000)
         try {
             const bot = await fx.coordinator.create({
@@ -295,66 +295,66 @@ describe('BotCoordinatorService', () => {
                 systemPrompt: 'Watch deployment',
             })
 
-            // 1) Initial run succeeds and sets a self trigger
+            // 1) Initial run succeeds and sets a 60s self-trigger timer with a note
             const initClaim = fx.coordinator.claimRun(bot.id)!
             fx.coordinator.setTimer({
                 botId: bot.id,
                 claimToken: initClaim.claimToken,
                 delaySeconds: 60,
+                note: 'Check cluster health',
             })
-            await fx.coordinator.settleRun({
+            const afterInit = await fx.coordinator.settleRun({
                 botId: bot.id,
                 claimToken: initClaim.claimToken,
                 succeeded: true,
                 finishedAt: fx.getNow(),
             })
+            expect(afterInit?.lastTimerDelayMs).toBe(60_000)
+            expect(afterInit?.lastError).toBeNull()
 
-            // 2) Self trigger fails -> enters first fallback, consecutiveFallbackFailures MUST still be 0
-            fx.advance(60_000)
-            const selfClaim = fx.coordinator.claimRun(bot.id)!
-            expect(selfClaim.triggerKind).toBe('self')
-            const afterSelfFail = await fx.coordinator.settleRun({
-                botId: bot.id,
-                claimToken: selfClaim.claimToken,
-                succeeded: false,
-                error: 'Upstream 502',
-                finishedAt: fx.getNow(),
-            })
-            expect(afterSelfFail?.status).toBe('active')
-            expect(afterSelfFail?.triggerKind).toBe('fallback')
-            expect(afterSelfFail?.consecutiveFallbackFailures).toBe(0)
-            expect(afterSelfFail?.nextTriggerAt).toBe(fx.getNow() + 180_000)
+            // 2) Repeated self-trigger connection failures (5 consecutive times) MUST keep status='active',
+            // preserve the original 60s cadence and triggerNote, and record lastError without auto-pausing
+            for (let attempt = 1; attempt <= 5; attempt++) {
+                fx.advance(60_000)
+                const selfClaim = fx.coordinator.claimRun(bot.id)!
+                expect(selfClaim.triggerKind).toBe('self')
+                expect(selfClaim.triggerNote).toBe('Check cluster health')
+                const afterFail = await fx.coordinator.settleRun({
+                    botId: bot.id,
+                    claimToken: selfClaim.claimToken,
+                    succeeded: false,
+                    error: `Upstream 502 #${attempt}`,
+                    finishedAt: fx.getNow(),
+                })
+                expect(afterFail?.status).toBe('active')
+                expect(afterFail?.pauseReason).toBeNull()
+                expect(afterFail?.triggerKind).toBe('self')
+                expect(afterFail?.triggerNote).toBe('Check cluster health')
+                expect(afterFail?.nextTriggerAt).toBe(fx.getNow() + 60_000)
+                expect(afterFail?.lastError).toBe(`Upstream 502 #${attempt}`)
+            }
             expect(fx.alertSpy).not.toHaveBeenCalled()
+            expect((await fx.sessionService.get(bot.sessionId))?.entries ?? []).toHaveLength(0)
 
-            // 3) Fallback #1 fails -> count = 1, still active
-            fx.advance(180_000)
-            const fb1 = fx.coordinator.claimRun(bot.id)!
-            expect(fb1.triggerKind).toBe('fallback')
-            const afterFb1 = await fx.coordinator.settleRun({
-                botId: bot.id,
-                claimToken: fb1.claimToken,
-                succeeded: false,
-                error: 'Timeout 1',
-                finishedAt: fx.getNow(),
-            })
-            expect(afterFb1?.status).toBe('active')
-            expect(afterFb1?.consecutiveFallbackFailures).toBe(1)
-            expect(afterFb1?.nextTriggerAt).toBe(fx.getNow() + 180_000)
-
-            // 4) Fallback #2 succeeds -> count resets to 0
-            fx.advance(180_000)
-            const fbRecover = fx.coordinator.claimRun(bot.id)!
+            // 3) Upstream recovers -> next scheduled wakeup succeeds and clears lastError
+            fx.advance(60_000)
+            const recoverClaim = fx.coordinator.claimRun(bot.id)!
+            expect(recoverClaim.triggerKind).toBe('self')
+            expect(recoverClaim.triggerNote).toBe('Check cluster health')
             const afterRecover = await fx.coordinator.settleRun({
                 botId: bot.id,
-                claimToken: fbRecover.claimToken,
+                claimToken: recoverClaim.claimToken,
                 succeeded: true,
                 finishedAt: fx.getNow(),
             })
+            expect(afterRecover?.status).toBe('active')
+            expect(afterRecover?.lastError).toBeNull()
             expect(afterRecover?.consecutiveFallbackFailures).toBe(0)
             expect(afterRecover?.triggerKind).toBe('fallback')
+            expect(afterRecover?.nextTriggerAt).toBe(fx.getNow() + 180_000)
 
-            // 5) Now fail 3 consecutive fallback runs -> 1, 2, then 3 triggers circuit breaker!
-            for (const expectedCount of [1, 2]) {
+            // 4) Even repeated 3-minute fallback failures (> 3) MUST NOT auto-pause the Bot
+            for (let count = 1; count <= 4; count++) {
                 fx.advance(180_000)
                 const fbClaim = fx.coordinator.claimRun(bot.id)!
                 expect(fbClaim.triggerKind).toBe('fallback')
@@ -362,51 +362,17 @@ describe('BotCoordinatorService', () => {
                     botId: bot.id,
                     claimToken: fbClaim.claimToken,
                     succeeded: false,
-                    error: `Fallback failure #${expectedCount}`,
+                    error: `Fallback failure #${count}`,
                     finishedAt: fx.getNow(),
                 })
                 expect(res?.status).toBe('active')
-                expect(res?.consecutiveFallbackFailures).toBe(expectedCount)
-                expect(fx.alertSpy).not.toHaveBeenCalled()
+                expect(res?.pauseReason).toBeNull()
+                expect(res?.triggerKind).toBe('fallback')
+                expect(res?.nextTriggerAt).toBe(fx.getNow() + 180_000)
+                expect(res?.consecutiveFallbackFailures).toBe(count)
+                expect(res?.lastError).toBe(`Fallback failure #${count}`)
             }
-
-            // 3rd consecutive fallback failure trips circuit breaker
-            fx.advance(180_000)
-            const fb3 = fx.coordinator.claimRun(bot.id)!
-            expect(fb3.triggerKind).toBe('fallback')
-            const tripped = await fx.coordinator.settleRun({
-                botId: bot.id,
-                claimToken: fb3.claimToken,
-                succeeded: false,
-                error: 'API key revoked (401)',
-                finishedAt: fx.getNow(),
-            })
-            expect(tripped?.status).toBe('paused')
-            expect(tripped?.pauseReason).toBe('consecutive_failures')
-            expect(tripped?.nextTriggerAt).toBeNull()
-            expect(tripped?.consecutiveFallbackFailures).toBe(3)
-
-            // Visible alert message appended to bot session & session marked unread
-            const sessionData = await fx.sessionService.get(bot.sessionId)
-            expect(sessionData?.entries).toHaveLength(1)
-            const alertEntry = sessionData!.entries[0]
-            expect(alertEntry.kind).toBe('assistant')
-            expect(alertEntry.visibility).toBe('visible')
-            const alertText = alertEntry.content.map((b: any) => b.text ?? '').join('\n')
-            expect(alertText).toContain('Resilient Bot')
-            expect(alertText).toContain('API key revoked (401)')
-
-            const meta = await fx.sessionService.getMeta(bot.sessionId)
-            expect(meta?.unread).toBe(true)
-
-            // System alert fired once
-            expect(fx.alertSpy).toHaveBeenCalledTimes(1)
-            expect(fx.alertSpy).toHaveBeenCalledWith(
-                expect.objectContaining({
-                    sessionId: bot.sessionId,
-                    body: expect.stringContaining('API key revoked (401)'),
-                }),
-            )
+            expect(fx.alertSpy).not.toHaveBeenCalled()
         } finally {
             fx.cleanup()
         }
@@ -469,15 +435,20 @@ describe('BotCoordinatorService', () => {
             expect(resumedFuture.pauseReason).toBeNull()
             expect(resumedFuture.nextTriggerAt).toBe(6_000_000 + 600_000)
 
-            // Now simulate consecutive_failures circuit-breaker pause via direct failure loop
-            fx.advance(600_000)
-            const c0 = fx.coordinator.claimRun(bot.id)!
-            await fx.coordinator.settleRun({ botId: bot.id, claimToken: c0.claimToken, succeeded: false, error: 'e0', finishedAt: fx.getNow() })
-            for (let i = 1; i <= 3; i++) {
-                fx.advance(180_000)
-                const cf = fx.coordinator.claimRun(bot.id)!
-                await fx.coordinator.settleRun({ botId: bot.id, claimToken: cf.claimToken, succeeded: false, error: `e${i}`, finishedAt: fx.getNow() })
-            }
+            // Simulate a legacy consecutive_failures-paused row persisted by an older app version
+            const rawDb = fx.sessionService.getRawDatabase()
+            rawDb
+                .prepare(`
+                    UPDATE bots
+                    SET status = 'paused',
+                        pause_reason = 'consecutive_failures',
+                        consecutive_fallback_failures = 3,
+                        next_trigger_at = NULL,
+                        trigger_kind = NULL,
+                        last_error = 'Legacy 503'
+                    WHERE id = ?
+                `)
+                .run(bot.id)
             expect(fx.coordinator.get(bot.id)?.pauseReason).toBe('consecutive_failures')
 
             // Claiming with mismatched expectedSessionId MUST fail cleanly without reactivating or clearing failure count
@@ -490,7 +461,7 @@ describe('BotCoordinatorService', () => {
             expect(fx.coordinator.get(bot.id)?.pauseReason).toBe('consecutive_failures')
             expect(fx.coordinator.get(bot.id)?.consecutiveFallbackFailures).toBe(3)
 
-            // User message on consecutive_failures-paused bot automatically reactivates it!
+            // User message on legacy consecutive_failures-paused bot automatically reactivates it
             const reactivatedClaim = fx.coordinator.claimRun(bot.id, { isUserTurn: true })!
             expect(reactivatedClaim.bot.status).toBe('active')
             expect(reactivatedClaim.bot.pauseReason).toBeNull()
@@ -654,40 +625,63 @@ describe('BotCoordinatorService', () => {
         }
     })
 
-    it('formats circuit-breaker alerts in English when getLocale resolves to en', async () => {
-        const alerts: Array<{ sessionId: string; title?: string; body: string }> = []
+    it('reactivates legacy consecutive_failures-paused bots on cold-start recovery while preserving lastError and manually paused bots', async () => {
         const fx = createFixture(9_000_000)
-        const enCoordinator = new BotCoordinatorService({
-            sessionService: fx.sessionService,
-            botsRootDir: fx.botsRootDir,
-            now: fx.getNow,
-            notifySystemAlert: (payload) => {
-                alerts.push(payload)
-            },
-            getLocale: () => 'en-US',
-            enableWatchdog: false,
-        })
         try {
-            const bot = await enCoordinator.create({
-                name: 'English Alert Bot',
+            const legacyBroken = await fx.coordinator.create({
+                name: 'Legacy Broken Bot',
                 modelId: 'claude-sonnet-4-5',
                 systemPrompt: 'Check metrics.',
             })
-            const c0 = enCoordinator.claimRun(bot.id)!
-            await enCoordinator.settleRun({ botId: bot.id, claimToken: c0.claimToken, succeeded: false, error: 'HTTP 503', finishedAt: fx.getNow() })
-            for (let i = 1; i <= 3; i++) {
-                fx.advance(180_000)
-                const cf = enCoordinator.claimRun(bot.id)!
-                await enCoordinator.settleRun({ botId: bot.id, claimToken: cf.claimToken, succeeded: false, error: `HTTP 503 #${i}`, finishedAt: fx.getNow() })
-            }
-            expect(alerts).toHaveLength(1)
-            expect(alerts[0].title).toContain('CPA Bot Alert')
-            expect(alerts[0].body).toContain('failed 3 consecutive fallback runs')
-            const session = await fx.sessionService.get(bot.sessionId)
-            const lastEntry = session?.entries[session.entries.length - 1]
-            expect(lastEntry?.content?.[0]?.text).toContain('Bot Auto-Paused')
+            const manuallyPaused = await fx.coordinator.create({
+                name: 'Manual Pause Bot',
+                modelId: 'claude-sonnet-4-5',
+                systemPrompt: 'Wait for user.',
+            })
+
+            const initClaim = fx.coordinator.claimRun(legacyBroken.id)!
+            fx.coordinator.setTimer({
+                botId: legacyBroken.id,
+                claimToken: initClaim.claimToken,
+                delaySeconds: 90,
+                note: 'Poll metrics',
+            })
+            await fx.coordinator.settleRun({
+                botId: legacyBroken.id,
+                claimToken: initClaim.claimToken,
+                succeeded: true,
+                finishedAt: fx.getNow(),
+            })
+            await fx.coordinator.pause(manuallyPaused.id)
+
+            const rawDb = fx.sessionService.getRawDatabase()
+            rawDb
+                .prepare(`
+                    UPDATE bots
+                    SET status = 'paused',
+                        pause_reason = 'consecutive_failures',
+                        next_trigger_at = NULL,
+                        trigger_kind = NULL,
+                        last_error = 'CLIProxyAPI unreachable'
+                    WHERE id = ?
+                `)
+                .run(legacyBroken.id)
+
+            fx.advance(10_000)
+            fx.coordinator.recoverOnStartup(fx.getNow(), { coldStart: true })
+
+            const recovered = fx.coordinator.get(legacyBroken.id)!
+            expect(recovered.status).toBe('active')
+            expect(recovered.pauseReason).toBeNull()
+            expect(recovered.nextTriggerAt).toBe(fx.getNow())
+            expect(recovered.triggerKind).toBe('self')
+            expect(recovered.lastError).toBe('CLIProxyAPI unreachable')
+
+            // Manually paused bots must remain untouched
+            const stillPaused = fx.coordinator.get(manuallyPaused.id)!
+            expect(stillPaused.status).toBe('paused')
+            expect(stillPaused.pauseReason).toBe('user')
         } finally {
-            enCoordinator.dispose()
             fx.cleanup()
         }
     })

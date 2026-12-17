@@ -406,6 +406,9 @@ describe('cpa.core.bot UI components & Composer convergence', () => {
         expect(screen.getByTestId('bot-titlebar-name')).toHaveTextContent('API Monitor')
         expect(screen.getByTestId('bot-titlebar-model-badge')).toHaveTextContent('Claude Sonnet 4.5')
         expect(screen.getByTestId('bot-titlebar-model-badge')).toHaveTextContent('medium')
+        const titlebarDot = screen.getByTestId('bot-titlebar-connection-dot')
+        expect(titlebarDot).toHaveAttribute('data-status', 'connected')
+        expect(titlebarDot.className).toContain('bg-[var(--accent-green')
         expect(screen.queryByTestId('bot-session-banner')).not.toBeInTheDocument()
 
         // BotNotifyCard renders message markdown content directly without nested card border or raw JSON keys
@@ -427,6 +430,66 @@ describe('cpa.core.bot UI components & Composer convergence', () => {
         })
         expect(suggestions.some((s) => s.action === 'model')).toBe(false)
         expect(suggestions.some((s) => s.command === '/compact')).toBe(true)
+    })
+
+    it('shows green titlebar dot when connected, red titlebar & sidebar right-slot dots on connection failure (even when selected without unread), and restores on recovery', () => {
+        const bot = makeBot({
+            id: 'bot-conn',
+            sessionId: 'bot-sess-conn',
+            name: 'Endpoint Watcher',
+            status: 'active',
+            lastError: 'WebSocket connect failed: ECONNREFUSED',
+        })
+        useBotStore.getState().setBots([bot])
+        const capClient: PluginCapabilityClient = {
+            has: () => true,
+            invoke: vi.fn(async () => null),
+            subscribe: () => () => {},
+        }
+        const services = makeMockServices({
+            currentSessionId: 'bot-sess-conn',
+            sessions: [
+                {
+                    id: 'bot-sess-conn',
+                    title: 'Endpoint Watcher',
+                    botId: 'bot-conn',
+                    unread: false,
+                    createdAt: 1,
+                    updatedAt: 1,
+                },
+            ],
+        })
+
+        render(
+            <HostServicesProvider services={services}>
+                <BotTitleBarHeader sessionId="bot-sess-conn" sessionTitle="Endpoint Watcher" />
+                <BotSidebarSection capabilityClient={capClient} />
+            </HostServicesProvider>,
+        )
+
+        // Titlebar shows red connection status dot next to model badge
+        const titlebarDot = screen.getByTestId('bot-titlebar-connection-dot')
+        expect(titlebarDot).toHaveAttribute('data-status', 'error')
+        expect(titlebarDot.className).toContain('bg-[var(--accent-red')
+        expect(titlebarDot).toHaveAttribute('title', expect.stringContaining('ECONNREFUSED'))
+
+        // Sidebar shows red dot in the right-most unread slot even while selected and with unread=false
+        const sidebarDot = screen.getByTestId('bot-unread-bot-conn')
+        expect(sidebarDot).toHaveAttribute('data-status', 'connection-error')
+        expect(sidebarDot.className).toContain('bg-[var(--accent-red')
+        expect(sidebarDot).toHaveAttribute('title', expect.stringContaining('ECONNREFUSED'))
+
+        // Once upstream responds and lastError clears, titlebar dot turns green and sidebar red dot disappears
+        act(() => {
+            useBotStore.getState().upsertBot({
+                ...bot,
+                lastError: null,
+            })
+        })
+
+        expect(screen.getByTestId('bot-titlebar-connection-dot')).toHaveAttribute('data-status', 'connected')
+        expect(screen.getByTestId('bot-titlebar-connection-dot').className).toContain('bg-[var(--accent-green')
+        expect(screen.queryByTestId('bot-unread-bot-conn')).not.toBeInTheDocument()
     })
 
     it('completely hides BotSidebarSection when global Bot setting is disabled and restores when re-enabled', () => {

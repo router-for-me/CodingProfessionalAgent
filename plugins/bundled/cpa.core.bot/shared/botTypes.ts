@@ -76,6 +76,15 @@ export const BOT_RETRY_DELAYS_MS: readonly number[] = Object.freeze([2000])
 export const BOT_FALLBACK_DELAY_MS = 180_000
 export const BOT_MAX_CONSECUTIVE_FALLBACK_FAILURES = 3
 
+/**
+ * Returns true when the Bot's latest upstream request failed or did not return normally.
+ */
+export function hasBotConnectionError(
+    bot: Pick<BotItem, 'lastError'> | null | undefined,
+): boolean {
+    return typeof bot?.lastError === 'string' && bot.lastError.trim().length > 0
+}
+
 export interface BotSetTimerInput {
     botId: string
     claimToken?: string

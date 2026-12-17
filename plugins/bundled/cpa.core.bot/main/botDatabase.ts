@@ -15,8 +15,10 @@ export interface BotRow {
     next_trigger_at: number | null
     trigger_kind: string | null
     trigger_note: string | null
+    last_timer_delay_ms: number | null
     active_claim_token: string | null
     active_claim_kind: string | null
+    active_claim_note: string | null
     active_claimed_at: number | null
     prompt_revision: number
     protocol_version: number
@@ -41,8 +43,10 @@ CREATE TABLE IF NOT EXISTS bots (
     next_trigger_at INTEGER,
     trigger_kind TEXT,
     trigger_note TEXT,
+    last_timer_delay_ms INTEGER,
     active_claim_token TEXT,
     active_claim_kind TEXT,
+    active_claim_note TEXT,
     active_claimed_at INTEGER,
     prompt_revision INTEGER NOT NULL DEFAULT 0,
     protocol_version INTEGER NOT NULL DEFAULT ${BOT_PROTOCOL_VERSION},
@@ -69,6 +73,12 @@ export function ensureBotsSchema(db: DatabaseType): void {
     const existing = new Set(cols.map((c) => c.name))
     if (!existing.has('active_claim_kind')) {
         db.exec('ALTER TABLE bots ADD COLUMN active_claim_kind TEXT')
+    }
+    if (!existing.has('active_claim_note')) {
+        db.exec('ALTER TABLE bots ADD COLUMN active_claim_note TEXT')
+    }
+    if (!existing.has('last_timer_delay_ms')) {
+        db.exec('ALTER TABLE bots ADD COLUMN last_timer_delay_ms INTEGER')
     }
     if (!existing.has('prompt_revision')) {
         db.exec('ALTER TABLE bots ADD COLUMN prompt_revision INTEGER NOT NULL DEFAULT 0')
@@ -147,6 +157,10 @@ export function mapBotRow(row: BotRow, botsRootDir: string): BotItem {
         nextTriggerAt: row.next_trigger_at ?? null,
         triggerKind: normalizeTriggerKind(row.trigger_kind),
         triggerNote: row.trigger_note ?? null,
+        lastTimerDelayMs:
+            typeof row.last_timer_delay_ms === 'number' && Number.isFinite(row.last_timer_delay_ms)
+                ? row.last_timer_delay_ms
+                : null,
         activeClaimToken: row.active_claim_token ?? null,
         activeClaimedAt: row.active_claimed_at ?? null,
         timerSetInCurrentRun: Boolean(row.timer_set_in_current_run),

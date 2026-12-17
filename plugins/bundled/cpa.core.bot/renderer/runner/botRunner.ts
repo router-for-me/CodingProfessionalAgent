@@ -364,21 +364,49 @@ export class BotRunner {
         }
     }
 
-    private async isRuntimeReady(): Promise<boolean> {
+    private async isApiConfigured(): Promise<boolean> {
         const services = this.services
         if (!services) return false
         const settingsSnapshot =
             services.settings?.getSnapshot?.() ?? (await services.settings?.get?.().catch(() => null))
         const baseUrl = settingsSnapshot?.cliProxyApi?.baseUrl?.trim() ?? ''
         const apiKey = settingsSnapshot?.cliProxyApi?.apiKey?.trim() ?? ''
-        if (!baseUrl || !apiKey) {
-            return false
+        return Boolean(baseUrl && apiKey)
+    }
+
+    private async checkRuntimeReadiness(
+        hasDueBots: boolean,
+    ): Promise<'ready' | 'wait' | 'catalog-error'> {
+        const services = this.services
+        if (!services) return 'wait'
+        if (!(await this.isApiConfigured())) {
+            return 'wait'
         }
-        const catalog = services.models?.getModels?.() ?? []
-        if (!Array.isArray(catalog) || catalog.length === 0) {
-            return false
+        let catalog = services.models?.getModels?.() ?? []
+        if (Array.isArray(catalog) && catalog.length > 0) {
+            return 'ready'
         }
-        return true
+        const catalogStatus = services.models?.getStatus?.()
+        if (catalogStatus !== 'error') {
+            return 'wait'
+        }
+        if (!hasDueBots) {
+            return 'wait'
+        }
+        // Catalog fetch previously failed (e.g., CLIProxyAPI was unreachable on startup).
+        // Retry catalog refresh on the Bot's scheduled wakeup cadence so it recovers automatically.
+        if (typeof services.models?.refresh === 'function') {
+            try {
+                await services.models.refresh()
+            } catch {
+                // Keep handling below based on resulting catalog state.
+            }
+            catalog = services.models?.getModels?.() ?? []
+            if (Array.isArray(catalog) && catalog.length > 0) {
+                return 'ready'
+            }
+        }
+        return 'catalog-error'
     }
 
     private async resolveWorkingDirectory(botId: string): Promise<string | undefined> {
@@ -455,11 +483,50 @@ export class BotRunner {
         }
     }
 
+    private async settleCatalogConnectionFailure(bot: BotItem): Promise<void> {
+        const client = this.capabilityClient
+        if (!client || typeof client.invoke !== 'function') return
+        if (this.inFlightBotIds.has(bot.id) || this.isSessionRunning(bot.sessionId)) return
+
+        this.inFlightBotIds.add(bot.id)
+        let claimToken: string | null = null
+        try {
+            const claim = (await client.invoke('bot:claimRun', [
+                bot.id,
+            ])) as BotClaimResult | null
+            if (!claim || !claim.claimToken) {
+                return
+            }
+            claimToken = claim.claimToken
+            const catalogError = this.services?.models?.getError?.()
+            const errorMessage =
+                typeof catalogError === 'string' && catalogError.trim().length > 0
+                    ? catalogError.trim()
+                    : 'Failed to connect to CLIProxyAPI endpoint'
+            const updated = (await client.invoke('bot:settleRun', [
+                {
+                    botId: bot.id,
+                    claimToken,
+                    succeeded: false,
+                    aborted: false,
+                    error: errorMessage,
+                },
+            ])) as BotItem | null
+            if (updated) {
+                useBotStore.getState().upsertBot(updated)
+            }
+        } catch (error) {
+            console.error(`[BotRunner] Failed to record upstream connection failure for bot [${bot.id}]:`, error)
+        } finally {
+            this.inFlightBotIds.delete(bot.id)
+            if (claimToken && this.activeClaims.get(bot.id) === claimToken) {
+                this.activeClaims.delete(bot.id)
+            }
+        }
+    }
+
     private async runTick(nowMs: number): Promise<void> {
         if (!this.isBotGloballyEnabled()) {
-            return
-        }
-        if (!(await this.isRuntimeReady())) {
             return
         }
         const bots = useBotStore.getState().bots
@@ -471,6 +538,17 @@ export class BotRunner {
                 !this.inFlightBotIds.has(bot.id) &&
                 !this.isSessionRunning(bot.sessionId),
         )
+        const readiness = await this.checkRuntimeReadiness(dueBots.length > 0)
+        if (readiness === 'wait') {
+            return
+        }
+        if (readiness === 'catalog-error') {
+            for (const bot of dueBots) {
+                if (!this.started) break
+                await this.settleCatalogConnectionFailure(bot)
+            }
+            return
+        }
         for (const bot of dueBots) {
             if (!this.started) break
             await this.dispatchDueBot(bot)
@@ -585,6 +663,21 @@ export class BotRunner {
                 authoritativeBotSettings.botSnapshot.id === currentBot.id
                     ? { ...currentBot, ...authoritativeBotSettings.botSnapshot }
                     : currentBot
+            const catalogSnapshot = this.services?.models?.getModels?.() ?? []
+            const hasModelInCatalog =
+                Array.isArray(catalogSnapshot) &&
+                catalogSnapshot.some((m: { id?: string }) => m?.id === effectiveBot.modelId)
+            if (
+                !hasModelInCatalog &&
+                this.services?.models?.getStatus?.() === 'error' &&
+                typeof this.services?.models?.refresh === 'function'
+            ) {
+                try {
+                    await this.services.models.refresh()
+                } catch {
+                    // Let downstream preflight report the authoritative failure.
+                }
+            }
             const effectiveWorkingDirectory = effectiveBot.workingDirectory || workingDirectory
             const promptRev =
                 typeof authoritativeBotSettings?.botSnapshot?.promptRevision === 'number' &&

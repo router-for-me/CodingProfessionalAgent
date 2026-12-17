@@ -25,6 +25,7 @@ import {
     useTranslation,
     useUiState,
 } from '@cpa/plugin-ui'
+import { hasBotConnectionError } from '../../shared/botTypes.js'
 import { useBotStore } from '../stores/botStore.js'
 
 const BOT_GROUP_COLLAPSE_KEY = '__cpa_bots_section__'
@@ -58,6 +59,7 @@ function formatTriggerTooltip(
         }
         return t('bot.status.paused', { defaultValue: 'Paused' })
     }
+    const hasConnectionError = hasBotConnectionError(bot)
     if (typeof bot.nextTriggerAt === 'number' && Number.isFinite(bot.nextTriggerAt)) {
         const diffSec = Math.max(0, Math.round((bot.nextTriggerAt - Date.now()) / 1000))
         const timeText = new Date(bot.nextTriggerAt).toLocaleTimeString([], {
@@ -65,10 +67,24 @@ function formatTriggerTooltip(
             minute: '2-digit',
             second: '2-digit',
         })
+        if (hasConnectionError) {
+            return t('bot.status.retryingTooltip', {
+                time: timeText,
+                seconds: diffSec,
+                error: bot.lastError ?? '',
+                defaultValue: `Connection failed · Next retry at ${timeText} (in ${diffSec}s): ${bot.lastError ?? ''}`,
+            })
+        }
         return t('bot.status.nextTriggerTooltip', {
             time: timeText,
             seconds: diffSec,
             defaultValue: `Active · Next trigger at ${timeText} (in ${diffSec}s)`,
+        })
+    }
+    if (hasConnectionError) {
+        return t('bot.status.connectionErrorTooltip', {
+            error: bot.lastError ?? '',
+            defaultValue: `Connection failed: ${bot.lastError ?? ''}`,
         })
     }
     return t('bot.status.active', { defaultValue: 'Active' })
@@ -290,6 +306,19 @@ function BotSidebarSectionContent({ capabilityClient }: BotSidebarSectionProps) 
                             const isManuallyMarkedUnread =
                                 services?.sessions?.isManuallyMarkedUnread?.(bot.sessionId) ?? false
                             const showUnread = Boolean(unread && (!isSelected || isManuallyMarkedUnread))
+                            const hasConnectionError = hasBotConnectionError(bot)
+                            const showRightDot = hasConnectionError || showUnread
+                            const isRedDot = hasConnectionError || unread === 'error'
+                            const dotLabel = hasConnectionError
+                                ? t('bot.connection.failedWithError', {
+                                      error: bot.lastError ?? '',
+                                      defaultValue: bot.lastError
+                                          ? `Connection failed: ${bot.lastError}`
+                                          : 'Connection failed',
+                                  })
+                                : unread === 'error'
+                                  ? t('session.unreadError', { defaultValue: 'Unread (Error)' })
+                                  : t('session.unread', { defaultValue: 'Unread' })
                             const isMenuOpen = menuState?.bot.id === bot.id
 
                             return (
@@ -307,10 +336,10 @@ function BotSidebarSectionContent({ capabilityClient }: BotSidebarSectionProps) 
                                     onClick={() => handleOpenBot(bot)}
                                 >
                                     {renderStatusIndicator(bot, isRunning)}
-                                    <span className={cn('min-w-0 flex-1 truncate', !showUnread && 'pr-1')}>
+                                    <span className={cn('min-w-0 flex-1 truncate', !showRightDot && 'pr-1')}>
                                         {bot.name}
                                     </span>
-                                    {showUnread ? (
+                                    {showRightDot ? (
                                         <span
                                             data-testid={`bot-unread-slot-${bot.id}`}
                                             className={cn(
@@ -320,19 +349,18 @@ function BotSidebarSectionContent({ capabilityClient }: BotSidebarSectionProps) 
                                         >
                                             <span
                                                 data-testid={`bot-unread-${bot.id}`}
-                                                aria-label={
-                                                    unread === 'error'
-                                                        ? t('session.unreadError', { defaultValue: 'Unread (Error)' })
-                                                        : t('session.unread', { defaultValue: 'Unread' })
+                                                data-status={
+                                                    hasConnectionError
+                                                        ? 'connection-error'
+                                                        : unread === 'error'
+                                                          ? 'unread-error'
+                                                          : 'unread'
                                                 }
-                                                title={
-                                                    unread === 'error'
-                                                        ? t('session.unreadError', { defaultValue: 'Unread (Error)' })
-                                                        : t('session.unread', { defaultValue: 'Unread' })
-                                                }
+                                                aria-label={dotLabel}
+                                                title={dotLabel}
                                                 className={cn(
                                                     'size-2 shrink-0 rounded-full',
-                                                    unread === 'error'
+                                                    isRedDot
                                                         ? 'bg-[var(--accent-red,#ef4444)]'
                                                         : 'bg-[var(--accent-blue,#3b82f6)]',
                                                 )}

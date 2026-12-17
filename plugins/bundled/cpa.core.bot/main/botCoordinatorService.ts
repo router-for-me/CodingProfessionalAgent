@@ -70,44 +70,84 @@ function deriveDefaultBotsRootDir(sessionService: BotSessionServiceLike): string
     return path.join(os.homedir(), getAppConfigDirName(), 'bots')
 }
 
-function isEnglishLocale(locale?: string): boolean {
-    return typeof locale === 'string' && locale.trim().toLowerCase().startsWith('en')
+function resolveValidTimerDelayMs(value: number | null | undefined): number | null {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 1_000
+        ? Math.round(value)
+        : null
 }
 
-function buildCircuitBreakerAlertMessage(
-    botName: string,
-    lastError: string,
-    locale?: string,
-): { markdown: string; title: string; body: string } {
-    if (isEnglishLocale(locale)) {
+function computeFailureRetrySchedule(
+    row: BotRow,
+    claimedKind: BotTriggerKind | 'user',
+    finishedAt: number,
+): {
+    nextTriggerAt: number
+    nextTriggerKind: BotTriggerKind
+    nextTriggerNote: string | null
+} {
+    // Preserve any valid future self-trigger timer scheduled during the failing run itself.
+    if (
+        row.timer_set_in_current_run === 1 &&
+        row.next_trigger_at !== null &&
+        row.next_trigger_at > finishedAt
+    ) {
         return {
-            markdown: [
-                '⚠️ **Bot Auto-Paused (3 Consecutive 3-Minute Fallback Failures)**',
-                '',
-                `Bot **${botName}** failed across 3 consecutive 3-minute fallback attempts and has been automatically paused to prevent infinite retries.`,
-                '',
-                '**Last error**:',
-                lastError,
-                '',
-                'Please check the model configuration or upstream service status, then click **Resume** or send a new message in this session to reactivate the Bot.',
-            ].join('\n'),
-            title: `CPA Bot Alert: ${botName}`,
-            body: `Bot "${botName}" failed 3 consecutive fallback runs and was automatically paused: ${lastError}`,
+            nextTriggerAt: row.next_trigger_at,
+            nextTriggerKind:
+                row.trigger_kind === 'initial' ||
+                row.trigger_kind === 'self' ||
+                row.trigger_kind === 'fallback'
+                    ? row.trigger_kind
+                    : 'self',
+            nextTriggerNote: row.trigger_note ?? null,
         }
     }
+
+    const savedDelayMs = resolveValidTimerDelayMs(row.last_timer_delay_ms)
+
+    if (claimedKind === 'user') {
+        // Preserve any already-scheduled future timer instead of wiping it with a fallback reminder.
+        if (row.next_trigger_at !== null && row.next_trigger_at > finishedAt) {
+            return {
+                nextTriggerAt: row.next_trigger_at,
+                nextTriggerKind:
+                    row.trigger_kind === 'initial' ||
+                    row.trigger_kind === 'self' ||
+                    row.trigger_kind === 'fallback'
+                        ? row.trigger_kind
+                        : 'self',
+                nextTriggerNote: row.trigger_note ?? null,
+            }
+        }
+        if (row.trigger_kind === 'self' && savedDelayMs !== null) {
+            return {
+                nextTriggerAt: finishedAt + savedDelayMs,
+                nextTriggerKind: 'self',
+                nextTriggerNote: row.trigger_note ?? null,
+            }
+        }
+        return {
+            nextTriggerAt: finishedAt + BOT_FALLBACK_DELAY_MS,
+            nextTriggerKind: 'fallback',
+            nextTriggerNote: null,
+        }
+    }
+
+    if (claimedKind === 'self') {
+        // Keep waking up on the original self-scheduled timer cadence until the upstream recovers.
+        const retryDelayMs = savedDelayMs ?? BOT_FALLBACK_DELAY_MS
+        const preservedNote = row.active_claim_note ?? row.trigger_note ?? null
+        return {
+            nextTriggerAt: finishedAt + retryDelayMs,
+            nextTriggerKind: savedDelayMs !== null || preservedNote !== null ? 'self' : 'fallback',
+            nextTriggerNote: preservedNote,
+        }
+    }
+
     return {
-        markdown: [
-            '⚠️ **Bot 已自动暂停（连续 3 次三分钟保底失败）**',
-            '',
-            `Bot **${botName}** 在连续 3 次三分钟保底重试中均调用失败，系统已自动暂停后续后台轮询以避免无限重试。`,
-            '',
-            '**最后一次错误信息**：',
-            lastError,
-            '',
-            '请检查模型配置或上游服务状态后，点击顶部或菜单中的 **「恢复」** 按钮，或直接在本会话输入框发送新消息以重新激活该 Bot。',
-        ].join('\n'),
-        title: `CPA Bot 告警：${botName}`,
-        body: `Bot "${botName}" 连续 3 次三分钟保底执行失败并已自动暂停：${lastError}`,
+        nextTriggerAt: finishedAt + BOT_FALLBACK_DELAY_MS,
+        nextTriggerKind: 'fallback',
+        nextTriggerNote: null,
     }
 }
 
@@ -117,9 +157,7 @@ export class BotCoordinatorService {
     private readonly botsRootDir: string
     private readonly now: () => number
     private readonly emitEvent?: (event: any, rpcCtx?: any) => void
-    private readonly notifySystemAlert?: (payload: SystemAlertNotificationPayload) => void | Promise<void>
     private readonly isSessionActive?: (sessionId: string) => boolean
-    private readonly getLocale?: () => Promise<string | undefined> | string | undefined
     private readonly isGloballyEnabled: () => boolean
     private readonly zombieClaimTimeoutMs: number
     private readonly claimedTriggerKinds = new Map<string, BotTriggerKind | 'user' | 'callback'>()
@@ -134,9 +172,7 @@ export class BotCoordinatorService {
         this.botsRootDir = options.botsRootDir ?? deriveDefaultBotsRootDir(options.sessionService)
         this.now = options.now ?? (() => Date.now())
         this.emitEvent = options.emitEvent
-        this.notifySystemAlert = options.notifySystemAlert
         this.isSessionActive = options.isSessionActive
-        this.getLocale = options.getLocale
         this.isGloballyEnabled = options.isGloballyEnabled ?? (() => true)
         this.zombieClaimTimeoutMs =
             options.zombieClaimTimeoutMs ?? BOT_DEFAULT_ZOMBIE_CLAIM_TIMEOUT_MS
@@ -408,6 +444,7 @@ export class BotCoordinatorService {
                         pause_reason = 'user',
                         active_claim_token = NULL,
                         active_claim_kind = NULL,
+                        active_claim_note = NULL,
                         active_claimed_at = NULL,
                         timer_set_in_current_run = 0,
                         next_trigger_at = ?,
@@ -536,18 +573,20 @@ export class BotCoordinatorService {
                 )
             }
 
-            const nextTriggerAt = now + Math.round(delaySeconds * 1000)
+            const delayMs = Math.round(delaySeconds * 1000)
+            const nextTriggerAt = now + delayMs
             this.db
                 .prepare(`
                     UPDATE bots
                     SET next_trigger_at = ?,
                         trigger_kind = 'self',
                         trigger_note = ?,
+                        last_timer_delay_ms = ?,
                         timer_set_in_current_run = 1,
                         updated_at = ?
                     WHERE id = ?
                 `)
-                .run(nextTriggerAt, note, now, botId)
+                .run(nextTriggerAt, note, delayMs, now, botId)
         })
         setTimerTx()
 
@@ -613,6 +652,7 @@ export class BotCoordinatorService {
                         UPDATE bots
                         SET active_claim_token = ?,
                             active_claim_kind = 'callback',
+                            active_claim_note = NULL,
                             active_claimed_at = ?,
                             timer_set_in_current_run = 0,
                             updated_at = ?
@@ -653,6 +693,7 @@ export class BotCoordinatorService {
                         UPDATE bots
                         SET active_claim_token = ?,
                             active_claim_kind = ?,
+                            active_claim_note = ?,
                             active_claimed_at = ?,
                             timer_set_in_current_run = 0,
                             next_trigger_at = NULL,
@@ -660,7 +701,7 @@ export class BotCoordinatorService {
                             updated_at = ?
                         WHERE id = ? AND active_claim_token IS NULL
                     `)
-                    .run(claimToken, triggerKind, now, now, botId)
+                    .run(claimToken, triggerKind, triggerNote, now, now, botId)
 
                 this.claimedTriggerKinds.set(claimToken, triggerKind)
                 const updatedBot = this.get(botId)!
@@ -688,6 +729,7 @@ export class BotCoordinatorService {
                             last_error = NULL,
                             active_claim_token = ?,
                             active_claim_kind = 'user',
+                            active_claim_note = NULL,
                             active_claimed_at = ?,
                             timer_set_in_current_run = 0,
                             updated_at = ?
@@ -700,6 +742,7 @@ export class BotCoordinatorService {
                         UPDATE bots
                         SET active_claim_token = ?,
                             active_claim_kind = 'user',
+                            active_claim_note = NULL,
                             active_claimed_at = ?,
                             timer_set_in_current_run = 0,
                             updated_at = ?
@@ -740,10 +783,6 @@ export class BotCoordinatorService {
                 : this.now()
 
         let settled = false
-        let tripCircuitBreaker = false
-        let botNameForAlert = ''
-        let sessionIdForAlert = ''
-        let lastErrorForAlert = ''
 
         const settleTx = this.db.transaction(() => {
             const row = this.getRow(botId)
@@ -799,14 +838,20 @@ export class BotCoordinatorService {
                       : typeof input.error === 'string' && input.error.trim().length > 0
                         ? input.error.trim()
                         : 'Model execution failed'
+                const nextConsecutiveFailures =
+                    !input.aborted && input.succeeded
+                        ? 0
+                        : Number(row.consecutive_fallback_failures ?? 0)
 
                 this.db
                     .prepare(`
                         UPDATE bots
                         SET active_claim_token = NULL,
                             active_claim_kind = NULL,
+                            active_claim_note = NULL,
                             active_claimed_at = NULL,
                             timer_set_in_current_run = 0,
+                            consecutive_fallback_failures = ?,
                             next_trigger_at = ?,
                             trigger_kind = ?,
                             trigger_note = ?,
@@ -816,6 +861,7 @@ export class BotCoordinatorService {
                         WHERE id = ?
                     `)
                     .run(
+                        nextConsecutiveFailures,
                         nextTriggerAt,
                         nextTriggerKind,
                         nextTriggerNote,
@@ -849,6 +895,7 @@ export class BotCoordinatorService {
                         UPDATE bots
                         SET active_claim_token = NULL,
                             active_claim_kind = NULL,
+                            active_claim_note = NULL,
                             active_claimed_at = NULL,
                             timer_set_in_current_run = 0,
                             next_trigger_at = ?,
@@ -870,6 +917,7 @@ export class BotCoordinatorService {
                             UPDATE bots
                             SET active_claim_token = NULL,
                                 active_claim_kind = NULL,
+                                active_claim_note = NULL,
                                 active_claimed_at = NULL,
                                 timer_set_in_current_run = 0,
                                 consecutive_fallback_failures = 0,
@@ -896,6 +944,7 @@ export class BotCoordinatorService {
                         UPDATE bots
                         SET active_claim_token = NULL,
                             active_claim_kind = NULL,
+                            active_claim_note = NULL,
                             active_claimed_at = NULL,
                             timer_set_in_current_run = 0,
                             consecutive_fallback_failures = 0,
@@ -924,6 +973,7 @@ export class BotCoordinatorService {
                         UPDATE bots
                         SET active_claim_token = NULL,
                             active_claim_kind = NULL,
+                            active_claim_note = NULL,
                             active_claimed_at = NULL,
                             timer_set_in_current_run = 0,
                             last_run_at = ?,
@@ -936,111 +986,51 @@ export class BotCoordinatorService {
                 return
             }
 
-            if (claimedKind !== 'fallback') {
-                // For user / subagent-callback turns, preserve any existing valid future self-trigger timer
-                // instead of wiping it with a fallback reminder.
-                const preserveFutureTimer =
-                    claimedKind === 'user' &&
-                    row.next_trigger_at !== null &&
-                    row.next_trigger_at > finishedAt
-                const nextTriggerAt = preserveFutureTimer
-                    ? row.next_trigger_at
-                    : finishedAt + BOT_FALLBACK_DELAY_MS
-                const nextTriggerKind = preserveFutureTimer ? row.trigger_kind : 'fallback'
-                const nextTriggerNote = preserveFutureTimer ? row.trigger_note : null
-                this.db
-                    .prepare(`
-                        UPDATE bots
-                        SET active_claim_token = NULL,
-                            active_claim_kind = NULL,
-                            active_claimed_at = NULL,
-                            timer_set_in_current_run = 0,
-                            consecutive_fallback_failures = 0,
-                            next_trigger_at = ?,
-                            trigger_kind = ?,
-                            trigger_note = ?,
-                            last_run_at = ?,
-                            last_error = ?,
-                            updated_at = ?
-                        WHERE id = ?
-                    `)
-                    .run(nextTriggerAt, nextTriggerKind, nextTriggerNote, finishedAt, errorMessage, finishedAt, botId)
-                settled = true
-                return
-            }
+            // Never auto-pause on upstream connection/request failures: keep the Bot active
+            // and continue waking on its scheduled timer cadence until the upstream recovers.
+            const retrySchedule = computeFailureRetrySchedule(row, claimedKind, finishedAt)
+            const nextFailures =
+                claimedKind === 'fallback'
+                    ? Number(row.consecutive_fallback_failures ?? 0) + 1
+                    : claimedKind === 'user'
+                      ? Number(row.consecutive_fallback_failures ?? 0)
+                      : 0
 
-            // Fallback run itself failed
-            const nextFailures = Number(row.consecutive_fallback_failures ?? 0) + 1
-            if (nextFailures < BOT_MAX_CONSECUTIVE_FALLBACK_FAILURES) {
-                this.db
-                    .prepare(`
-                        UPDATE bots
-                        SET active_claim_token = NULL,
-                            active_claim_kind = NULL,
-                            active_claimed_at = NULL,
-                            timer_set_in_current_run = 0,
-                            consecutive_fallback_failures = ?,
-                            next_trigger_at = ?,
-                            trigger_kind = 'fallback',
-                            trigger_note = NULL,
-                            last_run_at = ?,
-                            last_error = ?,
-                            updated_at = ?
-                        WHERE id = ?
-                    `)
-                    .run(
-                        nextFailures,
-                        finishedAt + BOT_FALLBACK_DELAY_MS,
-                        finishedAt,
-                        errorMessage,
-                        finishedAt,
-                        botId,
-                    )
-                settled = true
-                return
-            }
-
-            // Reached 3 consecutive 3-minute fallback failures -> trip circuit breaker
             this.db
                 .prepare(`
                     UPDATE bots
-                    SET status = 'paused',
-                        pause_reason = 'consecutive_failures',
+                    SET status = 'active',
+                        pause_reason = NULL,
                         active_claim_token = NULL,
                         active_claim_kind = NULL,
+                        active_claim_note = NULL,
                         active_claimed_at = NULL,
                         timer_set_in_current_run = 0,
                         consecutive_fallback_failures = ?,
-                        next_trigger_at = NULL,
-                        trigger_kind = NULL,
-                        trigger_note = NULL,
+                        next_trigger_at = ?,
+                        trigger_kind = ?,
+                        trigger_note = ?,
                         last_run_at = ?,
                         last_error = ?,
                         updated_at = ?
                     WHERE id = ?
                 `)
-                .run(nextFailures, finishedAt, errorMessage, finishedAt, botId)
-
+                .run(
+                    nextFailures,
+                    retrySchedule.nextTriggerAt,
+                    retrySchedule.nextTriggerKind,
+                    retrySchedule.nextTriggerNote,
+                    finishedAt,
+                    errorMessage,
+                    finishedAt,
+                    botId,
+                )
             settled = true
-            tripCircuitBreaker = true
-            botNameForAlert = row.name
-            sessionIdForAlert = row.session_id
-            lastErrorForAlert = errorMessage
         })
         settleTx()
 
         if (!settled) {
             return null
-        }
-
-        if (tripCircuitBreaker) {
-            await this.emitCircuitBreakerAlerts(
-                sessionIdForAlert,
-                botNameForAlert,
-                lastErrorForAlert,
-                finishedAt,
-                rpcCtx,
-            )
         }
 
         const updated = this.get(botId)
@@ -1067,79 +1057,10 @@ export class BotCoordinatorService {
         return updated
     }
 
-    private async emitCircuitBreakerAlerts(
-        sessionId: string,
-        botName: string,
-        lastError: string,
-        timestamp: number,
-        rpcCtx?: any,
-    ): Promise<void> {
-        let locale: string | undefined
-        if (this.getLocale) {
-            try {
-                locale = await Promise.resolve(this.getLocale())
-            } catch {
-                locale = undefined
-            }
-        }
-        const alertCopy = buildCircuitBreakerAlertMessage(botName, lastError, locale)
-        const alertMarkdown = alertCopy.markdown
-        const alertEntry = {
-            id: `bot-alert-${crypto.randomUUID()}`,
-            sessionId,
-            kind: 'assistant' as const,
-            version: 1 as const,
-            createdAt: timestamp,
-            completedAt: timestamp,
-            visibility: 'visible' as const,
-            status: 'error' as const,
-            stopReason: 'error' as const,
-            errorMessage: lastError,
-            content: [{ type: 'text' as const, text: alertMarkdown }],
-        }
-
-        try {
-            const existing = await this.sessionService.get(sessionId)
-            const entries = Array.isArray(existing?.entries) ? [...existing.entries, alertEntry] : [alertEntry]
-            await this.sessionService.set(sessionId, {
-                entries,
-                ...(existing?.entriesRevision !== undefined
-                    ? { expectedEntriesRevision: existing.entriesRevision }
-                    : {}),
-                updatedAt: timestamp,
-            })
-            await this.sessionService.setMeta({
-                id: sessionId,
-                unread: true,
-                updatedAt: timestamp,
-            })
-            this.broadcast('session:entries-updated', { sessionId }, rpcCtx)
-            const meta = await this.sessionService.getMeta(sessionId)
-            if (meta) {
-                this.broadcast('session:meta-updated', meta, rpcCtx)
-            }
-        } catch (err) {
-            console.warn('[cpa.core.bot] Failed to append circuit-breaker alert entry to session:', err)
-        }
-
-        if (this.notifySystemAlert) {
-            try {
-                await Promise.resolve(
-                    this.notifySystemAlert({
-                        sessionId,
-                        title: alertCopy.title,
-                        body: alertCopy.body,
-                    }),
-                )
-            } catch (err) {
-                console.warn('[cpa.core.bot] Failed to dispatch system alert notification:', err)
-            }
-        }
-    }
-
     /**
-     * Reclaims orphaned active claims left behind by a previous process exit and ensures
-     * active overdue/interrupted bots are immediately eligible for execution.
+     * Reclaims orphaned active claims left behind by a previous process exit, reactivates
+     * legacy consecutive-failure auto-paused bots so they keep retrying on schedule, and
+     * ensures active overdue/interrupted bots are immediately eligible for execution.
      */
     recoverOnStartup(nowOverride?: number, options?: { coldStart?: boolean }): void {
         const now =
@@ -1155,6 +1076,23 @@ export class BotCoordinatorService {
         this.claimedTriggerKinds.clear()
 
         const recoverTx = this.db.transaction(() => {
+            // Reactivate any legacy bots previously auto-paused by the old consecutive-failures circuit breaker
+            // while preserving last_error so connection failure indicators stay visible until upstream responds.
+            this.db
+                .prepare(`
+                    UPDATE bots
+                    SET status = 'active',
+                        pause_reason = NULL,
+                        next_trigger_at = COALESCE(next_trigger_at, ?),
+                        trigger_kind = COALESCE(
+                            trigger_kind,
+                            CASE WHEN last_timer_delay_ms IS NOT NULL THEN 'self' ELSE 'fallback' END
+                        ),
+                        updated_at = ?
+                    WHERE status = 'paused' AND pause_reason = 'consecutive_failures'
+                `)
+                .run(now, now)
+
             const claimedRows = this.db
                 .prepare('SELECT * FROM bots WHERE active_claim_token IS NOT NULL')
                 .all() as BotRow[]
@@ -1170,20 +1108,23 @@ export class BotCoordinatorService {
                 const nextTriggerKind = needsImmediateTrigger
                     ? (row.trigger_kind || 'self')
                     : row.trigger_kind
+                const nextTriggerNote = row.trigger_note ?? row.active_claim_note ?? null
 
                 this.db
                     .prepare(`
                         UPDATE bots
                         SET active_claim_token = NULL,
                             active_claim_kind = NULL,
+                            active_claim_note = NULL,
                             active_claimed_at = NULL,
                             timer_set_in_current_run = 0,
                             next_trigger_at = ?,
                             trigger_kind = ?,
+                            trigger_note = ?,
                             updated_at = ?
                         WHERE id = ?
                     `)
-                    .run(nextTriggerAt, nextTriggerKind, now, row.id)
+                    .run(nextTriggerAt, nextTriggerKind, nextTriggerNote, now, row.id)
             }
         })
         recoverTx()
@@ -1230,6 +1171,8 @@ export class BotCoordinatorService {
                             WHEN status = 'active' AND (next_trigger_at IS NULL OR next_trigger_at <= ?) THEN COALESCE(trigger_kind, 'self')
                             ELSE trigger_kind
                         END,
+                        trigger_note = COALESCE(trigger_note, active_claim_note),
+                        active_claim_note = NULL,
                         updated_at = ?
                     WHERE id = ? AND active_claim_token = ?
                 `)
