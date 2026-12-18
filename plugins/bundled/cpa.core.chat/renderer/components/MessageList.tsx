@@ -8,7 +8,7 @@ import type {
   ToolLiveOverlay,
   WorktreeSessionSetup,
 } from '../types.js'
-import { AssistantCopyMenu } from './AssistantCopyMenu.js'
+import { MessageCopyMenu } from './MessageCopyMenu.js'
 import { WorktreeSetupCard } from './WorktreeSetupCard.js'
 import { CompactionDivider } from './CompactionDivider.js'
 import {
@@ -401,13 +401,11 @@ export function MessageList({
 
   return (
     <div className={cn('flex h-full min-h-0 flex-col', className)}>
-      {compactActivity && !isBotSession && (
-        <AssistantCopyMenu
-          key={sessionKey}
-          scrollerRef={scrollerRef}
-          lastKnownScrollTopRef={lastKnownScrollTopRef}
-        />
-      )}
+      <MessageCopyMenu
+        key={sessionKey}
+        scrollerRef={scrollerRef}
+        lastKnownScrollTopRef={lastKnownScrollTopRef}
+      />
       <div
         ref={scrollerRef}
         className="min-h-0 flex-1 overflow-y-auto"
@@ -499,6 +497,7 @@ export function MessageList({
                       return (
                         <div
                           key={message.id}
+                          data-user-turn={isUser || undefined}
                           data-bot-turn-key={!isUser ? message.id : undefined}
                           className={cn(
                             '[contain-intrinsic-size:120px]',

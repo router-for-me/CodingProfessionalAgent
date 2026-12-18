@@ -487,6 +487,7 @@ export function SkillDraftEditor({
                 const chip = skillChipFromTarget(event.target)
                 if (!chip) return
                 event.preventDefault()
+                if (event.button !== 0) return
                 selectNode(chip)
                 rootRef.current?.focus()
             }}
@@ -921,9 +922,14 @@ function readSkillClipboard(
     text: string,
     skills: readonly SkillNameRef[],
 ): SkillDraftPart[] | undefined {
-    const serialized = clipboard?.getData(SKILL_DRAFT_CLIPBOARD_MIME)
-    if (!serialized) return undefined
     try {
+        let serialized = clipboard?.getData(SKILL_DRAFT_CLIPBOARD_MIME)
+        if (!serialized) {
+            // Extract only our marker. Never render clipboard HTML or infer chips from plain text.
+            const marker = clipboard?.getData('text/html')?.match(/data-cpa-skill-draft="([^"]+)"/)?.[1]
+            if (!marker) return undefined
+            serialized = decodeURIComponent(marker)
+        }
         const payload = JSON.parse(serialized) as {
             text?: unknown
             trigger?: unknown

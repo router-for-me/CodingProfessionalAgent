@@ -735,6 +735,7 @@ export const UserMessageRenderer = memo(function UserMessageRenderer(
                 ) : showBubble ? (
                     <div
                         tabIndex={0}
+                        data-message-text={copyParts ? 'skills' : 'user'}
                         className={cn(
                             'max-w-full min-w-0 rounded-[var(--radius-card)] border border-[var(--border-subtle)]',
                             'bg-[var(--bg-elevated)] px-3.5 py-2.5 text-[14px] leading-[22px]',
@@ -1429,7 +1430,7 @@ export function AssistantText(props: {
     return (
         <div className="flex min-w-0 flex-col">
             <div
-                data-assistant-text
+                data-message-text
                 className={cn(
                     'markdown-body prose prose-invert max-w-none min-w-0 [overflow-wrap:anywhere]',
                     props.className,
@@ -1448,7 +1449,7 @@ export function AssistantText(props: {
     )
 }
 
-function copySkillPartsToClipboard(parts: readonly SkillDraftPart[], trigger: SkillTrigger): boolean {
+export function copySkillPartsToClipboard(parts: readonly SkillDraftPart[], trigger: SkillTrigger): boolean {
     if (typeof document.execCommand !== 'function') return false
     const input = document.createElement('textarea')
     input.value = formatSkillDraftForClipboard(parts, trigger)

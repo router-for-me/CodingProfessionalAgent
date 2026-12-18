@@ -1,15 +1,16 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { HostServicesProvider } from '@cpa/plugin-ui'
+import { HostServicesProvider, SKILL_DRAFT_CLIPBOARD_MIME } from '@cpa/plugin-ui'
 import i18n from '@/i18n'
 import type { DisplayMessage } from '../types.js'
 import { MessageList } from './MessageList.js'
 
-function chat({ sessionKey = 's1', isBotSession = false, live = true, reply = 'Final answer' } = {}) {
+function chat({ sessionKey = 's1', isBotSession = false, live = true, reply = 'Final answer', skill = false, compactActivity = true } = {}) {
     const messages: DisplayMessage[] = [
         {
             kind: 'message', id: 'u1', sessionId: sessionKey, role: 'user', createdAt: 1000,
-            content: 'User prompt',
+            content: skill ? '$demo test' : 'User prompt',
+            skillReferences: skill ? [{ start: 0, name: 'demo' }] : undefined,
         },
         {
             kind: 'message', id: 'a1', sessionId: sessionKey, role: 'assistant', createdAt: 2000,
@@ -24,11 +25,12 @@ function chat({ sessionKey = 's1', isBotSession = false, live = true, reply = 'F
     ]
     return (
         <MessageList
-            compactActivity
+            compactActivity={compactActivity}
             sessionKey={sessionKey}
             messages={messages}
             isRunActive={live}
             isBotSession={isBotSession}
+            onEditMessage={vi.fn()}
             onApproveTool={vi.fn()}
             onRejectTool={vi.fn()}
         />
@@ -59,7 +61,7 @@ function select(start: Node, startOffset: number, end: Node, endOffset: number) 
     document.getSelection()!.addRange(range)
 }
 
-describe('main chat assistant copy menu', () => {
+describe('chat message copy menu', () => {
     beforeEach(async () => { await i18n.changeLanguage('en') })
     afterEach(() => document.getSelection()?.removeAllRanges())
 
@@ -99,7 +101,8 @@ describe('main chat assistant copy menu', () => {
             expect(fireEvent.contextMenu(element)).toBe(false)
             expect(screen.queryByRole('menu')).toBeNull()
         }
-        expect(fireEvent.contextMenu(screen.getByText('User prompt'))).toBe(true)
+        fireEvent.contextMenu(screen.getByTestId('user-message-timestamp'))
+        expect(screen.queryByRole('menu')).toBeNull()
     })
 
     it('filters keyboard copy across the entire response and blocks system-only selections', () => {
@@ -210,9 +213,73 @@ describe('main chat assistant copy menu', () => {
         expect(writeClipboard).not.toHaveBeenCalled()
     })
 
-    it('leaves Bot conversations unchanged', () => {
-        renderChat({ isBotSession: true, live: false })
-        expect(fireEvent.contextMenu(screen.getByText(/Final answer/))).toBe(true)
+    it.each([false, true])('copies the user bubble or its selection without actions (Bot: %s)', (isBotSession) => {
+        const { writeClipboard } = renderChat({ isBotSession, live: false })
+        const prompt = screen.getByText('User prompt')
+        expect(fireEvent.contextMenu(prompt)).toBe(false)
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Copy' }))
+        expect(writeClipboard).toHaveBeenCalledWith('User prompt')
+        select(prompt.firstChild!, 5, prompt.firstChild!, 11)
+        fireEvent.contextMenu(prompt)
+        fireEvent.click(screen.getByRole('menuitem'))
+        expect(writeClipboard).toHaveBeenLastCalledWith('prompt')
+    })
+
+    it('copies the skill command instead of the chip display name', () => {
+        const { writeClipboard } = renderChat({ skill: true })
+        fireEvent.contextMenu(screen.getByTestId('composer-skill-chip'))
+        fireEvent.click(screen.getByRole('menuitem'))
+        expect(writeClipboard).toHaveBeenCalledWith('$demo test')
+    })
+
+    it.each([true, false])('includes skill references in a copied prompt (cross-block selection: %s)', (crossBlock) => {
+        renderChat({ skill: true })
+        const prompt = screen.getByTestId('user-skill-chip')
+        if (crossBlock) select(prompt, 0, screen.getByText('step').firstChild!, 4)
+        const previousExec = document.execCommand
+        const data = new Map<string, string>()
+        document.execCommand = () => {
+            fireEvent.copy(document.querySelector('textarea')!, { clipboardData: { setData: (type: string, value: string) => data.set(type, value) } })
+            return true
+        }
+        try {
+            fireEvent.contextMenu(prompt)
+            fireEvent.click(screen.getByRole('menuitem'))
+            expect(data.get('text/plain')).toBe(crossBlock ? '$demo test\n\nFirst step' : '$demo test')
+            expect(JSON.parse(data.get(SKILL_DRAFT_CLIPBOARD_MIME)!).parts[0]).toMatchObject({ type: 'skill', name: 'demo' })
+        } finally {
+            document.execCommand = previousExec
+        }
+    })
+
+    it.each([true, false])('copies Bot reply text without its timestamp or controls (compact: %s)', (compactActivity) => {
+        const { writeClipboard } = renderChat({ isBotSession: true, live: false, compactActivity })
+        const answer = screen.getByText(/Final answer/)
+        expect(fireEvent.contextMenu(answer)).toBe(false)
+        fireEvent.click(screen.getByRole('menuitem'))
+        // Bot rendering joins text around hidden tools into a single Markdown block.
+        expect(writeClipboard).toHaveBeenCalledWith(expect.stringMatching(/^First step\n+Final answer$/))
+        select(answer.firstChild!, 0, answer.firstChild!, 5)
+        fireEvent.contextMenu(answer)
+        fireEvent.click(screen.getByRole('menuitem'))
+        expect(writeClipboard).toHaveBeenLastCalledWith('Final')
+    })
+
+    it('keeps only selected message text across user actions, headers and tools', () => {
+        const { writeClipboard } = renderChat()
+        const prompt = screen.getByText('User prompt')
+        const answer = screen.getByText('Final answer')
+        select(prompt.firstChild!, 5, answer.firstChild!, 5)
+        fireEvent.contextMenu(prompt)
+        fireEvent.click(screen.getByRole('menuitem'))
+        expect(writeClipboard).toHaveBeenCalledWith('prompt\n\nFirst step\n\nFinal')
+    })
+
+    it('leaves the history editor to the input menu', () => {
+        renderChat({ live: false })
+        fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+        const input = screen.getByTestId('message-edit-input')
+        expect(fireEvent.contextMenu(input)).toBe(true)
         expect(screen.queryByRole('menu')).toBeNull()
     })
 })

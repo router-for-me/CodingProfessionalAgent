@@ -3,6 +3,7 @@ import { useTranslation, I18nextProvider } from 'react-i18next'
 import type { Root } from 'react-dom/client'
 import { AlertCircle, Eye, EyeOff, Key, Loader2, RotateCw } from 'lucide-react'
 import i18n from '@/i18n'
+import { InputContextMenu } from '@/components/ui/InputContextMenu'
 import { cn } from '@/lib/cn'
 import { isBrowserEnvironment } from '@/lib/platform'
 import { dismissSplashScreen } from '@/lib/splash'
@@ -133,6 +134,7 @@ export function WebAuthGate({
             data-testid="web-auth-splash-overlay"
             className="fixed inset-0 z-[9999] flex flex-col items-center justify-center select-none overflow-hidden bg-[var(--bg-app)] text-[var(--text-primary)] font-[inherit] text-[var(--ui-font-size,13px)]"
         >
+            <InputContextMenu />
             <div
                 className="pointer-events-none absolute h-[320px] w-[620px] rounded-full blur-[64px] animate-pulse"
                 style={{

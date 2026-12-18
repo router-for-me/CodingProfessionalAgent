@@ -110,7 +110,13 @@ export function writeSkillDraftClipboard(
     const text = formatSkillDraftForClipboard(parts, trigger)
     clipboard.setData('text/plain', text)
     if (parts.some((part) => part.type === 'skill')) {
-        clipboard.setData(SKILL_DRAFT_CLIPBOARD_MIME, JSON.stringify({ text, trigger, parts }))
+        const payload = JSON.stringify({ text, trigger, parts })
+        clipboard.setData(SKILL_DRAFT_CLIPBOARD_MIME, payload)
+        // Async clipboard reads in Chromium omit custom DataTransfer types but retain HTML attributes.
+        const span = document.createElement('span')
+        span.dataset.cpaSkillDraft = encodeURIComponent(payload)
+        span.textContent = text
+        clipboard.setData('text/html', span.outerHTML)
     }
 }
 

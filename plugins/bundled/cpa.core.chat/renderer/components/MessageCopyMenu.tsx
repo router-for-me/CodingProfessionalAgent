@@ -1,12 +1,18 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
-import { Copy, useHostServices, useTranslation, useWorkspaceVisible } from '@cpa/plugin-ui'
-import { copyTextToClipboard } from './MessageItem.js'
+import type { SkillTrigger } from '@cpa/plugin-api'
+import {
+    Copy, formatSkillDraftForClipboard, readSkillDraftParts, skillDraftHasChip,
+    type SkillDraftPart, useHostServices, useSettings, useTranslation, useWorkspaceVisible,
+    writeSkillDraftClipboard,
+} from '@cpa/plugin-ui'
+import { copySkillPartsToClipboard, copyTextToClipboard } from './MessageItem.js'
 
 interface CopyMenuState {
     x: number
     y: number
-    text: string
+    parts: SkillDraftPart[]
+    trigger: SkillTrigger
 }
 
 const EDITABLE = 'input, textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]'
@@ -17,7 +23,7 @@ function selectionRange(): Range | undefined {
     if (selection?.rangeCount && !selection.isCollapsed) return selection.getRangeAt(0)
 }
 
-function blockText(block: HTMLElement, selection?: Range): string {
+function blockParts(block: HTMLElement, selection?: Range): SkillDraftPart[] {
     const range = document.createRange()
     range.selectNodeContents(block)
     if (selection && block.contains(selection.startContainer)) {
@@ -26,6 +32,17 @@ function blockText(block: HTMLElement, selection?: Range): string {
     if (selection && block.contains(selection.endContainer)) {
         range.setEnd(selection.endContainer, selection.endOffset)
     }
+    if (block.dataset.messageText === 'skills') {
+        if (!selection) return readSkillDraftParts(block)
+        const fragment = document.createElement('div')
+        fragment.append(range.cloneContents())
+        return readSkillDraftParts(fragment)
+    }
+    const text = renderedText(block, range, !!selection)
+    return text ? [{ type: 'text', text }] : []
+}
+
+function renderedText(block: HTMLElement, range: Range, selection: boolean): string {
     if (!block.querySelector('.katex, table')) {
         return selection ? range.toString() : block.innerText ?? range.toString()
     }
@@ -42,25 +59,28 @@ function blockText(block: HTMLElement, selection?: Range): string {
 }
 
 // Clip each block separately: a single range can span tool rows, badges and other turns.
-function selectedAssistantText(root: HTMLElement, selection: Range): string {
-    const chunks: string[] = []
-    for (const block of root.querySelectorAll<HTMLElement>('[data-assistant-text]')) {
+function selectedMessageParts(root: HTMLElement, selection: Range): SkillDraftPart[] {
+    const chunks: SkillDraftPart[] = []
+    for (const block of root.querySelectorAll<HTMLElement>('[data-message-text]')) {
         if (!selection.intersectsNode(block)) continue
-        const text = blockText(block, selection)
-        if (text) chunks.push(text)
+        const parts = blockParts(block, selection)
+        if (!parts.length) continue
+        if (chunks.length) chunks.push({ type: 'text', text: '\n\n' })
+        chunks.push(...parts)
     }
-    return chunks.join('\n\n')
+    return chunks
 }
 
-interface AssistantCopyMenuProps {
+interface MessageCopyMenuProps {
     scrollerRef: RefObject<HTMLElement | null>
     lastKnownScrollTopRef: RefObject<number>
 }
 
-export function AssistantCopyMenu({ scrollerRef, lastKnownScrollTopRef }: AssistantCopyMenuProps) {
+export function MessageCopyMenu({ scrollerRef, lastKnownScrollTopRef }: MessageCopyMenuProps) {
     const { t } = useTranslation()
     const services = useHostServices()
     const visible = useWorkspaceVisible()
+    const trigger = useSettings().skills?.trigger ?? '$'
     const [menu, setMenu] = useState<CopyMenuState | null>(null)
     const menuRef = useRef<HTMLDivElement>(null)
 
@@ -72,18 +92,18 @@ export function AssistantCopyMenu({ scrollerRef, lastKnownScrollTopRef }: Assist
         }
         const onContextMenu = (event: MouseEvent) => {
             const target = event.target
-            if (!(target instanceof Element) || target.closest(EDITABLE) || target.closest(USER_TURN)) return
+            if (!(target instanceof Element) || target.closest(EDITABLE)) return
             event.preventDefault()
-            const block = target.closest<HTMLElement>('[data-assistant-text]')
+            const block = target.closest<HTMLElement>('[data-message-text]')
             if (!block || target.closest('button')) {
                 setMenu(null)
                 return
             }
             const selection = selectionRange()
-            const text = selection?.intersectsNode(block)
-                ? selectedAssistantText(root, selection)
-                : blockText(block)
-            setMenu(text ? { x: event.clientX, y: event.clientY, text } : null)
+            const parts = selection?.intersectsNode(block)
+                ? selectedMessageParts(root, selection)
+                : blockParts(block)
+            setMenu(parts.length ? { x: event.clientX, y: event.clientY, parts, trigger } : null)
         }
         const onCopy = (event: ClipboardEvent) => {
             if (event.defaultPrevented || (event.target instanceof Element && event.target.closest(EDITABLE))) return
@@ -93,8 +113,8 @@ export function AssistantCopyMenu({ scrollerRef, lastKnownScrollTopRef }: Assist
             const element = ancestor instanceof Element ? ancestor : ancestor.parentElement
             if (element?.closest(USER_TURN)) return
             event.preventDefault()
-            const text = selectedAssistantText(root, selection)
-            if (text) event.clipboardData?.setData('text/plain', text)
+            const parts = selectedMessageParts(root, selection)
+            if (parts.length && event.clipboardData) writeSkillDraftClipboard(event.clipboardData, parts, trigger)
         }
         root.addEventListener('contextmenu', onContextMenu)
         document.addEventListener('copy', onCopy)
@@ -102,7 +122,7 @@ export function AssistantCopyMenu({ scrollerRef, lastKnownScrollTopRef }: Assist
             root.removeEventListener('contextmenu', onContextMenu)
             document.removeEventListener('copy', onCopy)
         }
-    }, [scrollerRef, visible])
+    }, [scrollerRef, visible, trigger])
 
     useLayoutEffect(() => {
         const element = menuRef.current
@@ -143,7 +163,9 @@ export function AssistantCopyMenu({ scrollerRef, lastKnownScrollTopRef }: Assist
     const copy = async () => {
         setMenu(null)
         try {
-            await copyTextToClipboard(menu.text, services)
+            if (!skillDraftHasChip(menu.parts) || !copySkillPartsToClipboard(menu.parts, menu.trigger)) {
+                await copyTextToClipboard(formatSkillDraftForClipboard(menu.parts, menu.trigger), services)
+            }
             services?.ui?.pushToast(t('message.copySuccess'))
         } catch {
             services?.ui?.pushToast(t('message.copyFailed'))
