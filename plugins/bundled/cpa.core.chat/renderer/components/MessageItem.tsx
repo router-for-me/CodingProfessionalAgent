@@ -78,7 +78,7 @@ import { BotProcessingIndicator } from './BotProcessingIndicator.js'
 import { MemoryCitationsView } from './MemoryCitationsView.js'
 import { previewableUserImages, UserMessageImages } from './UserMessageImages.js'
 import { extractMemoryCitations, stripMemoryCitations } from '@cpa/plugin-sdk'
-import type { MemoryCitation, SkillTrigger } from '@cpa/plugin-api'
+import type { HostServices, MemoryCitation, SkillTrigger } from '@cpa/plugin-api'
 
 export function ForkIcon({ className }: { className?: string }) {
     return (
@@ -1429,6 +1429,7 @@ export function AssistantText(props: {
     return (
         <div className="flex min-w-0 flex-col">
             <div
+                data-assistant-text
                 className={cn(
                     'markdown-body prose prose-invert max-w-none min-w-0 [overflow-wrap:anywhere]',
                     props.className,
@@ -1473,8 +1474,9 @@ function copySkillPartsToClipboard(parts: readonly SkillDraftPart[], trigger: Sk
     }
 }
 
-async function copyTextToClipboard(text: string, services?: any): Promise<void> {
-    if (services?.ui?.writeClipboard) {
+export async function copyTextToClipboard(text: string, services: HostServices | null): Promise<void> {
+    // On insecure Web origins the host has no browser clipboard API and may return without writing.
+    if (services?.ui?.writeClipboard && globalThis.isSecureContext !== false) {
         try {
             await services.ui.writeClipboard(text)
             return
@@ -1496,6 +1498,7 @@ async function copyTextToClipboard(text: string, services?: any): Promise<void> 
     input.style.position = 'fixed'
     input.style.opacity = '0'
     document.body.appendChild(input)
+    input.focus({ preventScroll: true })
     input.select()
     try {
         if (!document.execCommand('copy')) {
