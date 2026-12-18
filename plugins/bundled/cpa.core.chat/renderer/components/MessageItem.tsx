@@ -189,6 +189,7 @@ export function BotMessageBubble({
                     <div
                         tabIndex={0}
                         data-testid="bot-message-bubble"
+                        data-message-bubble
                         data-unread-highlight={highlightUnread ? 'true' : undefined}
                         className={cn(
                             BOT_MESSAGE_BUBBLE_CLASSNAME,

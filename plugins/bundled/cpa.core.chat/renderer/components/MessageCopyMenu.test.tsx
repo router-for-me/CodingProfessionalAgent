@@ -265,6 +265,40 @@ describe('chat message copy menu', () => {
         expect(writeClipboard).toHaveBeenLastCalledWith('Final')
     })
 
+    it('copies the Bot reply from the bubble padding but not from the timestamp', () => {
+        const { writeClipboard } = renderChat({ isBotSession: true, live: false })
+        const bubble = screen.getByTestId('bot-message-bubble')
+        fireEvent.contextMenu(bubble)
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Copy' }))
+        expect(writeClipboard).toHaveBeenCalledWith(expect.stringMatching(/^First step\n+Final answer$/))
+
+        const answer = screen.getByText('Final answer')
+        select(answer.firstChild!, 6, answer.firstChild!, 12)
+        fireEvent.contextMenu(bubble)
+        fireEvent.click(screen.getByRole('menuitem'))
+        expect(writeClipboard).toHaveBeenLastCalledWith('answer')
+        fireEvent.contextMenu(screen.getByTestId('bot-message-timestamp'))
+        expect(screen.queryByRole('menu')).toBeNull()
+    })
+
+    it('does not offer copy on a status-only Bot bubble', () => {
+        render(
+            <MessageList
+                isBotSession
+                isBuildingSystemPrompt
+                messages={[{ kind: 'message', id: 'u1', sessionId: 's1', role: 'user', content: 'Prompt', createdAt: 1000 }]}
+                onApproveTool={vi.fn()}
+                onRejectTool={vi.fn()}
+            />,
+        )
+        const bubble = screen.getByTestId('bot-message-bubble')
+        fireEvent.contextMenu(bubble)
+        expect(screen.queryByRole('menu')).toBeNull()
+        select(screen.getByText('Prompt'), 0, bubble, bubble.childNodes.length)
+        fireEvent.contextMenu(bubble)
+        expect(screen.queryByRole('menu')).toBeNull()
+    })
+
     it('keeps only selected message text across user actions, headers and tools', () => {
         const { writeClipboard } = renderChat()
         const prompt = screen.getByText('User prompt')

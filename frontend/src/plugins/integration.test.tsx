@@ -11,6 +11,7 @@ import { MainTitleBar } from '@/components/layout/MainTitleBar'
 import { Sidebar } from '@/components/layout/Sidebar'
 import { Composer, ComposerContainer } from '../../../plugins/bundled/cpa.core.composer/renderer/index'
 import { MessageItem } from '../../../plugins/bundled/cpa.core.chat/renderer/components/MessageItem'
+import { MessageList } from '../../../plugins/bundled/cpa.core.chat/renderer/components/MessageList'
 import { SettingsPanel } from '@/components/settings/SettingsPanel'
 import { PluginsSection } from '../../../plugins/bundled/cpa.core.settings/renderer/index'
 import { FloatingOverlayHost } from '@/plugins/registry/FloatingOverlayHost'
@@ -153,6 +154,42 @@ describe('Universal Plugin Architecture - End-to-End Integration', () => {
         await rendererPluginRuntime.reset()
         rendererRegistry.clear()
         vi.restoreAllMocks()
+    })
+
+    it.each([true, false])('copies only the rendered Bot notification or its selection (compact: %s)', (compactActivity) => {
+        render(
+            <MessageList
+                isBotSession
+                compactActivity={compactActivity}
+                messages={[{
+                    kind: 'message', id: 'reply', sessionId: 'sess-1', role: 'assistant',
+                    createdAt: 1000, status: 'done', content: '',
+                    parts: [
+                        { type: 'text', text: 'Previous update' },
+                        {
+                            type: 'tool_call', id: 'notice', name: 'bot_notify_user', status: 'done',
+                            args: { message: 'Build **passed**' }, result: 'Internal result',
+                        },
+                    ],
+                }]}
+                onApproveTool={vi.fn()}
+                onRejectTool={vi.fn()}
+            />,
+        )
+        const notice = within(screen.getByTestId('bot-notify-card')).getByText('passed')
+        fireEvent.contextMenu(notice)
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Copy' }))
+        expect(clipboardSetTextMock).toHaveBeenCalledWith('Build passed')
+
+        document.getSelection()!.setBaseAndExtent(notice.firstChild!, 0, notice.firstChild!, 4)
+        fireEvent.contextMenu(notice)
+        document.getSelection()!.removeAllRanges()
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Copy' }))
+        expect(clipboardSetTextMock).toHaveBeenLastCalledWith('pass')
+
+        fireEvent.contextMenu(screen.getByTestId('bot-message-bubble'))
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Copy' }))
+        expect(clipboardSetTextMock).toHaveBeenLastCalledWith('Previous update\n\nBuild passed')
     })
 
     it('mounts external plugin contributions across multiple slots alongside core components', async () => {

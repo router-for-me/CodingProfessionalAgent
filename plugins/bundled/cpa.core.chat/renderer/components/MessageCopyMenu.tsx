@@ -59,10 +59,10 @@ function renderedText(block: HTMLElement, range: Range, selection: boolean): str
 }
 
 // Clip each block separately: a single range can span tool rows, badges and other turns.
-function selectedMessageParts(root: HTMLElement, selection: Range): SkillDraftPart[] {
+function messageParts(root: Element, selection?: Range): SkillDraftPart[] {
     const chunks: SkillDraftPart[] = []
     for (const block of root.querySelectorAll<HTMLElement>('[data-message-text]')) {
-        if (!selection.intersectsNode(block)) continue
+        if (selection && !selection.intersectsNode(block)) continue
         const parts = blockParts(block, selection)
         if (!parts.length) continue
         if (chunks.length) chunks.push({ type: 'text', text: '\n\n' })
@@ -95,14 +95,16 @@ export function MessageCopyMenu({ scrollerRef, lastKnownScrollTopRef }: MessageC
             if (!(target instanceof Element) || target.closest(EDITABLE)) return
             event.preventDefault()
             const block = target.closest<HTMLElement>('[data-message-text]')
-            if (!block || target.closest('button')) {
+            // Only the bubble padding falls back to its text blocks, never status rows or controls.
+            const isBubblePadding = target.hasAttribute('data-message-bubble') && !!target.querySelector('[data-message-text]')
+            if ((!block && !isBubblePadding) || target.closest('button')) {
                 setMenu(null)
                 return
             }
             const selection = selectionRange()
-            const parts = selection?.intersectsNode(block)
-                ? selectedMessageParts(root, selection)
-                : blockParts(block)
+            const parts = selection?.intersectsNode(block ?? target)
+                ? messageParts(root, selection)
+                : block ? blockParts(block) : messageParts(target)
             setMenu(parts.length ? { x: event.clientX, y: event.clientY, parts, trigger } : null)
         }
         const onCopy = (event: ClipboardEvent) => {
@@ -113,7 +115,7 @@ export function MessageCopyMenu({ scrollerRef, lastKnownScrollTopRef }: MessageC
             const element = ancestor instanceof Element ? ancestor : ancestor.parentElement
             if (element?.closest(USER_TURN)) return
             event.preventDefault()
-            const parts = selectedMessageParts(root, selection)
+            const parts = messageParts(root, selection)
             if (parts.length && event.clipboardData) writeSkillDraftClipboard(event.clipboardData, parts, trigger)
         }
         root.addEventListener('contextmenu', onContextMenu)

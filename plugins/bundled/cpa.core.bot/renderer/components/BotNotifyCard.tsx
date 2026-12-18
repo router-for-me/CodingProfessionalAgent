@@ -130,6 +130,7 @@ export function BotNotifyCard(props: BotNotifyCardProps) {
     return (
         <div
             data-testid="bot-notify-card"
+            data-message-text
             className="min-w-0 not-first:mt-2.5 text-[14px] leading-[22px] text-[var(--text-primary)] font-[inherit] [overflow-wrap:anywhere]"
         >
             <div className="markdown-body prose prose-invert max-w-none min-w-0 [overflow-wrap:anywhere]">
