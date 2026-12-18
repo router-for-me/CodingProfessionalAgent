@@ -4956,7 +4956,8 @@ export class SubAgentHost {
                                     record.sessionId,
                                     loaded,
                                     runtime.inbox,
-                                    [nextUser?.id],
+                                    // Keep the spawn prompt so AgentLoop can deduplicate it.
+                                    turnIsNewSession ? [] : [nextUser?.id],
                                     [nextUser?.parentToolCallId],
                                 )
                             const allCommittedRecovered = [
