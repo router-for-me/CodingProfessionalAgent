@@ -572,4 +572,75 @@ describe('Gemini4PeriodicTablePicker', () => {
             Object.defineProperty(window, 'innerHeight', { value: originalHeight, configurable: true })
         }
     })
+
+    it('synthesizes gemini-helium variants into Helium (element 2) with accurate tooltip, variant disambiguation, and selection', () => {
+        const onSelect = vi.fn()
+        const heliumModels: readonly ModelCatalogEntry[] = [
+            {
+                id: 'gemini-helium',
+                label: 'Gemini Helium',
+                description: 'gemini-helium',
+                supportsFast: false,
+                reasoningLevels: [
+                    { id: 'low', requestValue: 'low', labelKey: 'composer.reasoning.low' },
+                    { id: 'medium', requestValue: 'medium', labelKey: 'composer.reasoning.medium' },
+                    { id: 'high', requestValue: 'high', labelKey: 'composer.reasoning.high' },
+                    { id: 'xhigh', requestValue: 'xhigh', labelKey: 'composer.reasoning.xhigh' },
+                ],
+                input: ['text', 'image'],
+                contextWindow: 1_048_576,
+                maxTokens: 65_536,
+            },
+            {
+                id: 'gemini-helium-high',
+                label: 'Gemini Helium (High)',
+                description: 'gemini-helium-high',
+                supportsFast: false,
+                reasoningLevels: [{ id: 'high', requestValue: 'high', labelKey: 'composer.reasoning.high' }],
+                input: ['text', 'image'],
+                contextWindow: 1_048_576,
+                maxTokens: 65_536,
+            },
+            {
+                id: 'gemini-helium-tiered-high',
+                label: 'Gemini Helium (High)',
+                description: 'gemini-helium-tiered-high',
+                supportsFast: false,
+                reasoningLevels: [{ id: 'high', requestValue: 'high', labelKey: 'composer.reasoning.high' }],
+                input: ['text', 'image'],
+                contextWindow: 1_048_576,
+                maxTokens: 65_536,
+            },
+        ]
+
+        render(
+            <Gemini4PeriodicTablePicker
+                models={[...gemini4Models, ...heliumModels]}
+                currentModelId="gemini-helium"
+                currentReasoningLevel="high"
+                onSelect={onSelect}
+                onClose={vi.fn()}
+            />,
+        )
+
+        expect(screen.getByText('4 released')).toBeInTheDocument()
+
+        const heliumBtn = document.querySelector('[data-periodic-element="2"]') as HTMLButtonElement
+        expect(heliumBtn).not.toBeDisabled()
+        expect(heliumBtn.title).toContain('Gemini Helium')
+        expect(heliumBtn.title).not.toContain('Gemini 4 Helium')
+
+        const inspector = screen.getByTestId('gemini4-periodic-inspector')
+        expect(within(inspector).getByText('Gemini Helium')).toBeInTheDocument()
+        expect(within(inspector).getByRole('button', { name: 'Default' })).toBeInTheDocument()
+        expect(within(inspector).getByRole('button', { name: 'High (gemini-helium-high)' })).toBeInTheDocument()
+        expect(within(inspector).getByRole('button', { name: 'High (gemini-helium-tiered-high)' })).toBeInTheDocument()
+
+        fireEvent.click(within(inspector).getByRole('button', { name: 'High (gemini-helium-tiered-high)' }))
+        fireEvent.click(within(inspector).getByRole('button', { name: /^High$/i }))
+        expect(onSelect).toHaveBeenCalledWith({
+            model: heliumModels[2],
+            reasoningLevel: 'high',
+        })
+    })
 })

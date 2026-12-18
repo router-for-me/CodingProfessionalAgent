@@ -77,17 +77,39 @@ describe('gemini4PeriodicTable utils', () => {
         expect(isGemini4PeriodicTableEnabled({ enableAll: true, models: {}, gemini4PeriodicTable: false })).toBe(false)
     })
 
-    it('matches only models whose display name starts with Gemini 4', () => {
+    it('matches gemini-4-* and periodic-element gemini-* models while excluding non-element and non-Gemini models', () => {
         expect(isGemini4Model(makeModel({ id: 'gemini-4-argon-high', label: 'Gemini 4 Argon' }))).toBe(true)
         expect(isGemini4Model(makeModel({ id: 'devin/gemini-4-argon', label: 'Gemini 4 Argon (Devin)' }))).toBe(true)
+        expect(isGemini4Model(makeModel({ id: 'devin/gemini-4-argon', label: '' }))).toBe(true)
         expect(isGemini4Model(makeModel({ id: 'gemini-4-argon', label: 'Gemini 4 Argon SU' }))).toBe(true)
         expect(isGemini4Model(makeModel({ id: 'gemini-4-flash', label: 'Gemini 4 Flash' }))).toBe(true)
         expect(isGemini4Model(makeModel({ id: 'gemini-4-carbon', label: '' }))).toBe(true)
+        expect(isGemini4Model(makeModel({ id: 'gemini-helium', label: 'Gemini Helium' }))).toBe(true)
+        expect(isGemini4Model(makeModel({ id: 'gemini-helium', label: '' }))).toBe(true)
+        expect(isGemini4Model(makeModel({ id: 'gemini-helium-tiered-xhigh', label: 'Gemini Helium (XHigh)' }))).toBe(true)
+        expect(isGemini4Model(makeModel({ id: 'devin/gemini-helium', label: 'Gemini Helium (Devin)' }))).toBe(true)
+        expect(isGemini4Model(makeModel({ id: 'devin/gemini-helium', label: '' }))).toBe(true)
+        expect(isGemini4Model(makeModel({ id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)' }))).toBe(true)
+        expect(isGemini4Model(makeModel({ id: 'gemini-aluminum', label: 'Gemini Aluminum' }))).toBe(true)
+        expect(isGemini4Model(makeModel({ id: 'gemini-cesium', label: 'Gemini Cesium' }))).toBe(true)
+        expect(isGemini4Model(makeModel({ id: 'gemini-sulphur', label: 'Gemini Sulphur' }))).toBe(true)
 
+        expect(isGemini4Model(makeModel({ id: 'gemini-2.5-flash', label: 'Gemini 3.5 Flash Lite' }))).toBe(false)
         expect(isGemini4Model(makeModel({ id: 'gemini-3.8-flash-tiered', label: 'Gemini 3.8 Flash (Tiered)' }))).toBe(false)
         expect(isGemini4Model(makeModel({ id: 'gemini-4.5-pro', label: 'Gemini 4.5 Pro' }))).toBe(false)
         expect(isGemini4Model(makeModel({ id: 'gemini-40', label: 'Gemini 40' }))).toBe(false)
+        expect(isGemini4Model(makeModel({ id: 'gemini-10-pro', label: 'Gemini 10 Pro' }))).toBe(false)
+        expect(isGemini4Model(makeModel({ id: 'gemini-nano-banana-3', label: 'Nano Banana 3' }))).toBe(false)
+        expect(isGemini4Model(makeModel({ id: 'gemini-pro-orchestrator-g1-pro', label: 'gemini-pro-orchestrator-g1-pro' }))).toBe(false)
+        // Guard against 1-2 letter chemical symbol false positives on generic gemini-* models
+        expect(isGemini4Model(makeModel({ id: 'gemini-in-preview', label: 'Gemini In Preview' }))).toBe(false)
+        expect(isGemini4Model(makeModel({ id: 'gemini-no-thinking', label: 'Gemini No Thinking' }))).toBe(false)
+        expect(isGemini4Model(makeModel({ id: 'gemini-os-agent', label: 'Gemini OS Agent' }))).toBe(false)
+        // Non-Gemini models with element names or Gemini provider aliases must never match
         expect(isGemini4Model(makeModel({ id: 'gpt-5.4', label: 'GPT-5.4' }))).toBe(false)
+        expect(isGemini4Model(makeModel({ id: 'gpt-5-helium', label: 'GPT 5 Helium' }))).toBe(false)
+        expect(isGemini4Model(makeModel({ id: 'claude-carbon', label: 'Claude Carbon' }))).toBe(false)
+        expect(isGemini4Model(makeModel({ id: 'gemini-alias/helium', label: 'Helium' }))).toBe(false)
     })
 
     it('groups Gemini 4 variants into corresponding elements without misclassifying channel suffixes and preserves non-element models in otherModels', () => {
@@ -286,5 +308,92 @@ describe('gemini4PeriodicTable utils', () => {
                 enableGemini4Grouping: true,
             }).map((i) => i.id),
         ).toEqual(['__gemini4_group__', 'gemini-4-tantalum', 'gemini-10-pro'])
+    })
+
+    it('synthesizes gemini-helium and mixed gemini-4-* / gemini-* periodic element models uniformly', () => {
+        const models: ModelCatalogEntry[] = [
+            makeModel({ id: 'gemini-helium-xhigh', label: 'Gemini Helium (XHigh)' }),
+            makeModel({ id: 'gemini-helium-tiered-xhigh', label: 'Gemini Helium (XHigh)' }),
+            makeModel({ id: 'gemini-helium-high', label: 'Gemini Helium (High)' }),
+            makeModel({ id: 'gemini-helium-low', label: 'Gemini Helium (Low)' }),
+            makeModel({ id: 'gemini-helium', label: 'Gemini Helium' }),
+            makeModel({ id: 'devin/gemini-helium', label: 'Gemini Helium (Devin)' }),
+            makeModel({ id: 'gemini-4-hydrogen-sonar', label: 'gemini-4-hydrogen-sonar' }),
+            makeModel({ id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' }),
+            makeModel({ id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)' }),
+            makeModel({ id: 'gemini-4-neon', label: 'Gemini 4 Neon' }),
+            makeModel({ id: 'gemini-nano-banana-3', label: 'Nano Banana 3' }),
+            makeModel({ id: 'gemini-pro-orchestrator-g1-pro', label: 'gemini-pro-orchestrator-g1-pro' }),
+            makeModel({ id: 'devin/gemini-3-8-flash', label: 'Gemini 3.8 Flash (Devin)' }),
+        ]
+
+        const grouped = groupGemini4Models(models)
+        expect(grouped.releasedCount).toBe(3)
+        expect(grouped.otherModels).toEqual([])
+        expect(grouped.nonGemini4Models.map((m) => m.id)).toEqual([
+            'gemini-nano-banana-3',
+            'gemini-pro-orchestrator-g1-pro',
+            'devin/gemini-3-8-flash',
+        ])
+
+        const heliumGroup = grouped.elementMap.get(2)
+        expect(heliumGroup?.element.symbol).toBe('He')
+        expect(heliumGroup?.models[0]?.id).toBe('gemini-helium')
+        expect(heliumGroup?.models.map((m) => m.id)).toEqual([
+            'gemini-helium',
+            'devin/gemini-helium',
+            'gemini-helium-high',
+            'gemini-helium-low',
+            'gemini-helium-tiered-xhigh',
+            'gemini-helium-xhigh',
+        ])
+
+        const hydrogenGroup = grouped.elementMap.get(1)
+        expect(hydrogenGroup?.models.map((m) => m.id)).toEqual([
+            'gemini-4-hydrogen',
+            'gemini-4-hydrogen-sonar',
+        ])
+
+        const neonGroup = grouped.elementMap.get(10)
+        expect(neonGroup?.models.map((m) => m.id)).toEqual([
+            'gemini-4-neon',
+            'gemini-pro-orchestrator-neon',
+        ])
+
+        expect(extractGemini4VariantLabel(makeModel({ id: 'gemini-helium', label: 'Gemini Helium' }), heliumGroup!.element)).toBeNull()
+        expect(extractGemini4VariantLabel(makeModel({ id: 'gemini-helium-high', label: 'Gemini Helium (High)' }), heliumGroup!.element)).toBe('High')
+        expect(extractGemini4VariantLabel(makeModel({ id: 'devin/gemini-helium', label: 'Gemini Helium (Devin)' }), heliumGroup!.element)).toBe('Devin')
+        expect(extractGemini4VariantLabel(makeModel({ id: 'devin/gemini-helium', label: '' }), heliumGroup!.element)).toBe('devin')
+        expect(extractGemini4VariantLabel(makeModel({ id: 'devin/gemini-helium-high', label: '' }), heliumGroup!.element)).toBe('devin · high')
+        expect(extractGemini4VariantLabel(makeModel({ id: 'gemini_helium_high', label: '' }), heliumGroup!.element)).toBe('high')
+        expect(extractGemini4VariantLabel(makeModel({ id: 'gemini-4-hydrogen-sonar', label: 'gemini-4-hydrogen-sonar' }), hydrogenGroup!.element)).toBe('sonar')
+        expect(extractGemini4VariantLabel(makeModel({ id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)' }), neonGroup!.element)).toBe('Orchestrator')
+        expect(resolveGemini4Element(makeModel({ id: 'gemini-4-he', label: 'Gemini 4 He' }))?.number).toBe(2)
+
+        // Periodic table entry still appears in QuickModelPicker when catalog only has gemini-helium (no gemini-4-*)
+        const heliumOnlyModels = [
+            makeModel({ id: 'gemini-helium', label: 'Gemini Helium' }),
+            makeModel({ id: 'gpt-5.4', label: 'GPT 5.4' }),
+        ]
+        const quickItems = buildQuickModelPickerItems({
+            models: heliumOnlyModels,
+            currentModelId: 'gemini-helium',
+            searchQuery: '',
+            enableGemini4Grouping: true,
+        })
+        expect(quickItems.map((i) => i.id)).toEqual(['__gemini4_group__', 'gemini-helium', 'gpt-5.4'])
+        expect(quickItems[0]).toMatchObject({
+            kind: 'gemini4-group',
+            releasedCount: 1,
+            containsCurrentModel: true,
+        })
+        expect(
+            buildQuickModelPickerItems({
+                models: heliumOnlyModels,
+                currentModelId: 'gpt-5.4',
+                searchQuery: 'helium',
+                enableGemini4Grouping: true,
+            }).map((i) => i.id),
+        ).toEqual(['gemini-helium'])
     })
 })

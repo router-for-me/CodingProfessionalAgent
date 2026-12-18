@@ -647,7 +647,7 @@ export function Gemini4PeriodicTablePicker({
                                         style={{ gridColumn: element.col, gridRow: element.row }}
                                         title={
                                             isReleased
-                                                ? `${element.number} ${elementDisplayName} — Gemini 4 ${element.name}`
+                                                ? `${element.number} ${elementDisplayName} — ${group?.models[0]?.label?.trim() || group?.models[0]?.id || `Gemini 4 ${element.name}`}`
                                                 : `${element.number} ${elementDisplayName} (${t('composer.gemini4PeriodicTable.comingSoon', { defaultValue: 'Coming soon' })})`
                                         }
                                         onMouseEnter={() => {

@@ -192,4 +192,45 @@ describe('ModelOptionsMenu', () => {
         expect(idx4).toBeGreaterThan(-1)
         expect(idx10).toBeGreaterThan(idx4)
     })
+
+    it('groups gemini-helium into periodic table menuitem with He badge while keeping non-element Gemini models flat', () => {
+        const mixedModels: ModelCatalogEntry[] = [
+            ...testModels,
+            {
+                id: 'gemini-helium',
+                label: 'Gemini Helium',
+                supportsFast: false,
+                reasoningLevels: [],
+                input: ['text'],
+                contextWindow: 128000,
+                maxTokens: 4096,
+            },
+            {
+                id: 'gemini-3.8-flash',
+                label: 'Gemini 3.8 Flash',
+                supportsFast: false,
+                reasoningLevels: [],
+                input: ['text'],
+                contextWindow: 128000,
+                maxTokens: 4096,
+            },
+        ]
+
+        render(
+            <ModelOptionsMenu
+                models={mixedModels}
+                modelId="gemini-helium"
+                enableGemini4Grouping
+                onOpenGemini4Group={vi.fn()}
+                onSelect={vi.fn()}
+            />,
+        )
+
+        const groupItem = screen.getByRole('menuitem', { name: /Gemini 4/i })
+        expect(groupItem).toBeInTheDocument()
+        expect(within(groupItem).getByText('He')).toBeInTheDocument()
+        expect(within(groupItem).getByTestId('gemini4-group-released-count')).toHaveTextContent('1')
+        expect(screen.queryByRole('menuitemradio', { name: 'Gemini Helium' })).not.toBeInTheDocument()
+        expect(screen.getByRole('menuitemradio', { name: 'Gemini 3.8 Flash' })).toBeInTheDocument()
+    })
 })

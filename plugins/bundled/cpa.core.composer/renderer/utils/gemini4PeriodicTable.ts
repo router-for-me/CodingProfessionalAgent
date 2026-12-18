@@ -183,23 +183,42 @@ for (const element of PERIODIC_ELEMENTS) {
     ELEMENT_BY_SYMBOL.set(element.symbol.toLowerCase(), element)
 }
 
-const GEMINI_4_PREFIX_RE = /^gemini[\s-]+4(?:[\s-]+|$)/i
-const GEMINI_4_STRIP_RE = /^gemini[\s-]+4[\s-]*/i
+const GEMINI_PREFIX_RE = /^gemini(?:[\s_-]+|$)/i
+const GEMINI_4_PREFIX_RE = /^gemini[\s_-]+4(?:[\s_-]+|$)/i
+const GEMINI_STRIP_RE = /^gemini(?:[\s_-]+4(?=$|[\s_-]))?[\s_-]*/i
 
 export function isGemini4PeriodicTableEnabled(modelSettings?: ModelSettingsConfig): boolean {
     return modelSettings?.gemini4PeriodicTable !== false
 }
 
-export function isGemini4Model(model: ModelCatalogEntry): boolean {
-    const displayName = (model.label?.trim() || model.id).trim()
-    return GEMINI_4_PREFIX_RE.test(displayName)
-}
-
-function stripGemini4Prefix(raw: string): string {
+function stripProviderPrefix(raw: string): string {
     const trimmed = raw.trim()
     const slashIdx = trimmed.lastIndexOf('/')
-    const base = slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed
-    return base.replace(GEMINI_4_STRIP_RE, '').trim()
+    return slashIdx >= 0 ? trimmed.slice(slashIdx + 1).trim() : trimmed
+}
+
+function isGemini4PrefixModel(model: ModelCatalogEntry): boolean {
+    const label = model.label?.trim()
+    if (label && GEMINI_4_PREFIX_RE.test(stripProviderPrefix(label))) {
+        return true
+    }
+    return GEMINI_4_PREFIX_RE.test(stripProviderPrefix(model.id))
+}
+
+function isGeminiPrefixModel(model: ModelCatalogEntry): boolean {
+    const label = model.label?.trim()
+    if (label && GEMINI_PREFIX_RE.test(stripProviderPrefix(label))) {
+        return true
+    }
+    return GEMINI_PREFIX_RE.test(stripProviderPrefix(model.id))
+}
+
+function stripGeminiPrefix(raw: string): string {
+    return stripProviderPrefix(raw).replace(GEMINI_STRIP_RE, '').trim()
+}
+
+function escapeRegExp(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 function tokenizeCandidate(candidate: string): string[] {
@@ -228,26 +247,91 @@ function matchElementByFirstTokenSymbol(candidate: string): PeriodicElementDefin
 }
 
 export function resolveGemini4Element(model: ModelCatalogEntry): PeriodicElementDefinition | null {
-    if (!isGemini4Model(model)) return null
+    if (!isGeminiPrefixModel(model)) return null
     const candidates: string[] = []
-    if (model.label?.trim()) {
-        candidates.push(stripGemini4Prefix(model.label))
-    }
-    const strippedId = stripGemini4Prefix(model.id)
-    if (strippedId) {
-        candidates.push(strippedId)
+    const gemini4SymbolCandidates: string[] = []
+
+    const trimmedLabel = model.label?.trim()
+    if (trimmedLabel) {
+        const strippedLabel = stripGeminiPrefix(trimmedLabel)
+        if (strippedLabel) {
+            candidates.push(strippedLabel)
+            if (GEMINI_4_PREFIX_RE.test(stripProviderPrefix(trimmedLabel))) {
+                gemini4SymbolCandidates.push(strippedLabel)
+            }
+        }
     }
 
-    // Prefer full IUPAC/alias element names across both label and id before symbol fallback
+    const strippedId = stripGeminiPrefix(model.id)
+    if (strippedId) {
+        candidates.push(strippedId)
+        if (GEMINI_4_PREFIX_RE.test(stripProviderPrefix(model.id))) {
+            gemini4SymbolCandidates.push(strippedId)
+        }
+    }
+
+    // Prefer full IUPAC/alias element names across both label and id for all gemini-* / gemini-4-* models
     for (const candidate of candidates) {
         const matched = matchElementByName(candidate)
         if (matched) return matched
     }
-    for (const candidate of candidates) {
+    // Restrict 1-2 letter chemical symbol fallback to explicit gemini-4-* candidates to avoid
+    // false positives on generic gemini-* tokens such as "in", "no", or "os"
+    for (const candidate of gemini4SymbolCandidates) {
         const matched = matchElementByFirstTokenSymbol(candidate)
         if (matched) return matched
     }
     return null
+}
+
+export function isGemini4Model(model: ModelCatalogEntry): boolean {
+    return isGemini4PrefixModel(model) || resolveGemini4Element(model) !== null
+}
+
+function extractVariantFromModelText(
+    raw: string,
+    element?: PeriodicElementDefinition,
+): string | null {
+    let remainder = raw.replace(GEMINI_STRIP_RE, '').trim()
+    if (element) {
+        const leadingNames = [element.name, ...(element.aliases ?? []), element.symbol]
+        let stripped = false
+        for (const name of leadingNames) {
+            const escaped = escapeRegExp(name)
+            const leadingRe = new RegExp(`^${escaped}(?=$|[^a-z0-9])`, 'i')
+            if (leadingRe.test(remainder)) {
+                remainder = remainder.replace(leadingRe, '').trim()
+                stripped = true
+                break
+            }
+        }
+        if (!stripped) {
+            const fullNames = [element.name, ...(element.aliases ?? [])]
+            for (const name of fullNames) {
+                const escaped = escapeRegExp(name)
+                const trailingParenRe = new RegExp(`\\s*\\(\\s*${escaped}\\s*\\)$`, 'i')
+                if (trailingParenRe.test(remainder)) {
+                    remainder = remainder.replace(trailingParenRe, '').trim()
+                    break
+                }
+                const trailingTokenRe = new RegExp(`[-_:\\s]+${escaped}$`, 'i')
+                if (trailingTokenRe.test(remainder)) {
+                    remainder = remainder.replace(trailingTokenRe, '').trim()
+                    break
+                }
+            }
+        }
+    }
+    remainder = remainder.replace(/^[-_:\s]+|[-_:\s]+$/g, '').trim()
+    if (
+        remainder.startsWith('(') &&
+        remainder.endsWith(')') &&
+        remainder.length > 2 &&
+        remainder.indexOf(')') === remainder.length - 1
+    ) {
+        remainder = remainder.slice(1, -1).trim()
+    }
+    return remainder || null
 }
 
 export function extractGemini4VariantLabel(
@@ -255,23 +339,17 @@ export function extractGemini4VariantLabel(
     element?: PeriodicElementDefinition,
 ): string | null {
     const rawName = (model.label?.trim() || model.id).trim()
-    let remainder = rawName.replace(GEMINI_4_STRIP_RE, '').trim()
-    if (element) {
-        const namesToStrip = [element.name, ...(element.aliases ?? []), element.symbol]
-        for (const name of namesToStrip) {
-            const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-            const re = new RegExp(`^${escaped}\\b`, 'i')
-            if (re.test(remainder)) {
-                remainder = remainder.replace(re, '').trim()
-                break
-            }
+    const slashIdx = rawName.lastIndexOf('/')
+    if (slashIdx >= 0) {
+        const provider = rawName.slice(0, slashIdx).trim()
+        const modelPart = rawName.slice(slashIdx + 1).trim()
+        if (GEMINI_PREFIX_RE.test(modelPart)) {
+            const suffix = extractVariantFromModelText(modelPart, element)
+            if (provider && suffix) return `${provider} · ${suffix}`
+            return provider || suffix || null
         }
     }
-    remainder = remainder.replace(/^[-_:\s]+/, '').trim()
-    if (remainder.startsWith('(') && remainder.endsWith(')') && remainder.length > 2) {
-        remainder = remainder.slice(1, -1).trim()
-    }
-    return remainder || null
+    return extractVariantFromModelText(rawName, element)
 }
 
 export function filterModelReasoningOptions(
@@ -291,7 +369,8 @@ export function groupGemini4Models(
     let firstGemini4Index = -1
 
     models.forEach((model, index) => {
-        if (!isGemini4Model(model)) {
+        const element = resolveGemini4Element(model)
+        if (!element && !isGemini4PrefixModel(model)) {
             nonGemini4Models.push(model)
             return
         }
@@ -300,7 +379,6 @@ export function groupGemini4Models(
         }
         gemini4Models.push(model)
 
-        const element = resolveGemini4Element(model)
         if (!element) {
             otherModels.push(model)
             return
