@@ -93,6 +93,8 @@ export interface SessionDelegateRunRequest {
     userEntryId?: string
     userEntryCreatedAt?: number
     isNewSession?: boolean
+    /** Identifies the first turn whose enhancement failed, without reusing the original send's deduplication key. */
+    initialPromptRetry?: { id: string; createdAt: number }
     skillReferences?: { start: number; name: string }[]
     followUpMode?: 'steer' | 'queue'
     /** Controls whether subagents execute synchronously or asynchronously in the background. */

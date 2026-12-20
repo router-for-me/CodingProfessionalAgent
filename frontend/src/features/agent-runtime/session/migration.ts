@@ -525,6 +525,7 @@ function normalizeCanonicalEntry(
             kind: 'user',
             version,
             ...(effectiveVisibility ? { visibility: effectiveVisibility } : {}),
+            ...(typeof item.pendingInitialPrompt === 'boolean' ? { pendingInitialPrompt: item.pendingInitialPrompt } : {}),
             ...(typeof item.reasoningEffort === 'string'
                 ? { reasoningEffort: item.reasoningEffort.trim() }
                 : {}),

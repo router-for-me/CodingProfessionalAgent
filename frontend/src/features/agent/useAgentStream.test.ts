@@ -15,6 +15,8 @@ import type {
     PreparedAgentRun,
 } from './types'
 import { AgentPreflightError } from './types'
+import { migrateLegacyMessages } from '@/features/agent-runtime/session/migration'
+import { sanitizeConversationEntries } from '@/application/services/persistenceService'
 import {
     AgentServiceProvider,
     __getAgentStreamSnapshotForTests,
@@ -2428,6 +2430,8 @@ describe('useAgentStream', () => {
         const userEntry = entries.find((e) => e.id === 'u-retry')
         expect(userEntry).toBeDefined()
         expect(userEntry?.createdAt).toBeGreaterThanOrEqual(beforeTime)
+        expect(service.prepareInputs[0]?.isNewSession).toBe(false)
+        expect(service.streamCalls[0]).toMatchObject({ isNewSession: false })
         expect(userEntry?.createdAt).not.toBe(oldTimestamp)
     })
 
@@ -3448,6 +3452,136 @@ describe('useAgentStream', () => {
     })
 
     it.each([
+        { initialPromptFailure: undefined, expected: true },
+        { initialPromptFailure: true, expected: true },
+        { initialPromptFailure: false, expected: false },
+    ])('restores first-turn enhancement retry intent from persisted cards ($initialPromptFailure)', async ({ initialPromptFailure, expected }) => {
+        const sessionId = useSessionStore.getState().createSession({ title: 'Restored' })
+        const restored = migrateLegacyMessages(sessionId, [
+            { id: 'user', sessionId, kind: 'user', createdAt: 1, content: [{ type: 'text', text: 'Hello' }], pendingInitialPrompt: initialPromptFailure },
+            {
+                id: 'run-preflight-error', sessionId, kind: 'assistant', status: 'error', stopReason: 'error',
+                createdAt: 2, content: [], errorMessage: 'Build failed',
+            },
+        ])
+        const entries = sanitizeConversationEntries({ [sessionId]: restored })[sessionId]!
+        useMessageStore.getState().replaceSessionEntries(sessionId, entries)
+        const { result } = renderHook(() => useAgentStream(), { wrapper: wrapperFor(service) })
+        await act(async () => { await result.current.retrySession(sessionId) })
+        expect(service.prepareInputs[0]?.isNewSession).toBe(expected)
+        expect(service.streamCalls[0]).toMatchObject({ isNewSession: expected })
+    })
+
+    it.each(['interruption', 'stacked error', 'fork'] as const)(
+        'preserves first-turn enhancement boundaries after %s', async (scenario) => {
+            service.streamImpl = async function* () {
+                throw new AgentPreflightError('system_prompt_enhancement_failed', 'Build failed')
+            }
+            const { result } = renderHook(() => useAgentStream(), { wrapper: wrapperFor(service) })
+            let id = ''
+            await act(async () => { id = (await result.current.send('First turn'))! })
+            await waitFor(() => expect(useMessageStore.getState().getEntries(id)[1]).toMatchObject({ status: 'error' }))
+            service.streamImpl = undefined
+            if (scenario === 'interruption') {
+                service.streamImpl = async function* (input) {
+                    await new Promise<void>((resolve) => input.signal!.addEventListener('abort', () => resolve(), { once: true }))
+                }
+                await act(async () => { await result.current.retrySession(id) })
+                act(() => { result.current.stop(id) })
+                service.streamImpl = undefined
+                await act(async () => { await result.current.resumeSession(id) })
+            } else {
+                if (scenario === 'fork') {
+                    const { forkSession, clearForkedSessionPromptState, waitForForkedSessionPrompt } = await import('@/features/agent-runtime/session/forkSession')
+                    id = forkSession({ sessionId: id })!
+                    await waitForForkedSessionPrompt(id)
+                    clearForkedSessionPromptState(id)
+                    useSessionStore.setState((state) => ({
+                        sessions: state.sessions.map((session) => session.id === id
+                            ? { ...session, pendingSystemPromptFrom: undefined } : session),
+                    }))
+                } else {
+                    useMessageStore.getState().appendEntry({
+                        id: 'compact-preflight-error', sessionId: id, createdAt: Date.now(), kind: 'assistant',
+                        status: 'error', stopReason: 'error', errorMessage: 'Read failed', content: [],
+                    })
+                }
+                await act(async () => { await result.current.retrySession(id) })
+            }
+            const expected = scenario !== 'fork'
+            expect(service.streamCalls).toHaveLength(scenario === 'interruption' ? 3 : 2)
+            expect(service.streamCalls[service.streamCalls.length - 1]).toMatchObject({
+                isNewSession: expected, entries: [{ kind: 'user' }],
+            })
+        },
+    )
+
+    it('retries first-turn enhancement until it succeeds before making any chat request', async () => {
+        const bridge = new FakeNativeBridge()
+        const previousSettings = useSettingsStore.getState().settings
+        const builder = modelTextOnly.id
+        const enhanced = 'Use title when available and preserve the requested language and all operational constraints.'
+        const calls: ProtocolStreamInput[] = []
+        let valid = false
+        const runtime = new CLIProxyAPIAgentService({
+            bridge,
+            createClient: () => ({
+                async *stream(input: ProtocolStreamInput) {
+                    calls.push(input)
+                    const text = input.model.id !== builder ? 'Answer' : valid ? enhanced : '<project_context>invalid</project_context>'
+                    return { ...input.seed, content: [{ type: 'text', text }], status: 'done', stopReason: 'stop' }
+                },
+            }),
+            createTools: async () => [],
+            loadResources: async () => ({
+                contextFiles: [], skills: [], prompts: [], diagnostics: [],
+                systemPrompt: 'Original instructions.', mutableCoreSystemPrompt: 'Original instructions.', verbatimContextPrompt: '',
+            }),
+        })
+        useSettingsStore.getState().hydrate({
+            toolMode: 'direct',
+            systemPromptEnhancement: {
+                enabled: true, alwaysEnhance: true, modelId: builder, appliedModelIds: [model.id],
+                multilingualEnabled: false, allowedLanguages: ['en'],
+            },
+        })
+        const { result, unmount } = renderHook(() => useAgentStream(), { wrapper: wrapperFor(runtime) })
+        try {
+            let sessionId: string | null = null
+            await act(async () => {
+                sessionId = await result.current.send({ text: 'First request', sessionId: '' })
+            })
+            const entries = () => useMessageStore.getState().getEntries(sessionId!)
+            await waitFor(() => expect(entries()[1]).toMatchObject({ kind: 'assistant', status: 'error' }))
+            expect(calls.map((call) => call.model.id)).toEqual([builder, builder, builder])
+            const firstUserId = entries()[0]!.id
+            const retry = async (status: 'error' | 'done') => {
+                await act(async () => { await result.current.retrySession(sessionId!) })
+                await waitFor(() => expect(entries()[1]).toMatchObject({ kind: 'assistant', status }))
+            }
+
+            calls.length = 0
+            await retry('error')
+            expect(calls.map((call) => call.model.id)).toEqual([builder, builder, builder])
+            expect(await bridge.SessionGetSystemPrompt(sessionId!)).toBeFalsy()
+
+            calls.length = 0
+            valid = true
+            await retry('done')
+            expect(calls.map((call) => call.model.id)).toEqual([builder, model.id])
+            expect(calls[1]?.systemPrompt).toBe(enhanced)
+            expect(calls[1]?.entries.map((entry) => entry.id)).toEqual([firstUserId])
+            expect(await bridge.SessionGetSystemPrompt(sessionId!)).toBe(enhanced)
+            expect(entries()[0]).not.toHaveProperty('pendingInitialPrompt')
+        } finally {
+            unmount()
+            __resetAgentStreamForTests(runtime)
+            await runtime.dispose()
+            useSettingsStore.setState({ settings: previousSettings })
+        }
+    })
+
+    it.each([
         ['system_prompt_enhancement_failed', 'Synthesis failed after 3 attempts'],
         ['system_prompt_enhancement_no_model', 'No available model to build enhanced system prompt'],
     ] as const)(
@@ -3545,6 +3679,10 @@ describe('useAgentStream', () => {
         expect(useUiStore.getState().composerDrafts[`session:${sid}`]).toBe('')
         expect(useUiStore.getState().composerDraftReferences[`session:${sid}`]).toEqual([])
         expect(useUiStore.getState().composerRestoredAttachments[`session:${sid}`]).toBeUndefined()
+
+        await act(async () => { await result.current.retrySession(sid) })
+        expect(service.prepareInputs[service.prepareInputs.length - 1]?.isNewSession).toBe(true)
+        expect(service.streamCalls[0]).toMatchObject({ isNewSession: true })
 
         // Pre-accept Home prepare failure (no session created / no retry card) must still reject
         const preAcceptService = new FakeService()

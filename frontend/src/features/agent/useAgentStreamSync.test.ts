@@ -1933,6 +1933,58 @@ describe('useAgentStreamSync', () => {
         expect(broadcastRunStatusMock).not.toHaveBeenCalledWith(sessionId, 'running', expect.any(String), '')
     })
 
+    it('preserves first-turn enhancement on browser retry through delegated resume', async () => {
+        Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36', configurable: true })
+        const { result } = renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
+        await act(async () => { await result.current.send('First web request') })
+        const { sessionId, userEntryId } = delegateRunMock.mock.calls[0][0]
+        await act(async () => {
+            for (const listener of nativeEventListeners) listener({
+                kind: 'session:stream-event',
+                data: JSON.stringify({
+                    sessionId, runId: 'first-run', event: {
+                        type: 'error', sessionId, runId: 'first-run', message: 'Build failed',
+                        preflightCode: 'system_prompt_enhancement_failed', userEntryId, initialPromptFailure: true,
+                    },
+                }),
+            })
+        })
+        await act(async () => { await result.current.retrySession(sessionId) })
+        const retry = delegateRunMock.mock.calls[1][0]
+        expect(retry.action).toBe('resume')
+        expect(useMessageStore.getState().getEntries(sessionId).map((entry) => entry.id)).toEqual([userEntryId])
+
+        Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 Electron/34.0.0', configurable: true })
+        service.prepareImpl = async (input) => makePrepared({ isNewSession: input.isNewSession })
+        await act(async () => {
+            useSessionRunStore.setState({ activeRuns: {} })
+            for (const listener of nativeEventListeners) listener({ kind: 'session:delegate-run', data: JSON.stringify(retry) })
+        })
+        await waitFor(() => expect(service.streamChatCalls).toHaveLength(1))
+        expect(service.streamChatCalls[0]).toMatchObject({
+            isNewSession: true, prepared: { isNewSession: true }, entries: [{ id: userEntryId }],
+        })
+    })
+
+    it('rejects a stale first-turn enhancement retry after the browser message was edited', async () => {
+        const sessionId = useSessionStore.getState().createSession({ title: 'Edited' })
+        useMessageStore.getState().appendEntry({
+            id: 'u1', sessionId, createdAt: 2, kind: 'user', pendingInitialPrompt: true,
+            content: [{ type: 'text', text: 'Edited' }],
+        })
+        renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
+        await act(async () => {
+            for (const listener of nativeEventListeners) listener({
+                kind: 'session:delegate-run',
+                data: JSON.stringify({
+                    requestId: 'stale', sessionId, action: 'resume', text: '', initialPromptRetry: { id: 'u1', createdAt: 1 },
+                }),
+            })
+        })
+        await waitFor(() => expect(broadcastRunStatusMock).toHaveBeenCalledWith(sessionId, 'idle', '', ''))
+        expect(service.streamChatCalls).toHaveLength(0)
+    })
+
     it('delegated resume request resumes an interrupted session and ACKs on completion', async () => {
         const sessionId = 'sess-delegated-resume'
         useSessionStore.setState({
@@ -2006,6 +2058,7 @@ describe('useAgentStreamSync', () => {
         expect(service.streamChatCalls).toHaveLength(1)
         expect(service.streamChatCalls[0]?.sessionId).toBe(sessionId)
         expect(service.streamChatCalls[0]?.entries).toHaveLength(1)
+        expect(service.streamChatCalls[0]?.isNewSession).toBe(false)
         expect(service.streamChatCalls[0]?.entries[0]?.id).toBe('u1')
         expect(broadcastRunStatusMock).toHaveBeenCalledWith(sessionId, 'running', expect.any(String), '')
         expect(broadcastRunStatusMock).toHaveBeenCalledWith(sessionId, 'idle', expect.any(String), '')

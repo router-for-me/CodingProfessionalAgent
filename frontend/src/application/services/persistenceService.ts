@@ -997,6 +997,7 @@ function sanitizeEntry(value: unknown): ConversationEntry | null {
       ...(visibility ? { visibility } : {}),
       content: sanitizeContentBlocks(value.content),
       ...(pendingStatus ? { pendingStatus } : {}),
+      ...(typeof value.pendingInitialPrompt === 'boolean' ? { pendingInitialPrompt: value.pendingInitialPrompt } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(turnVisibility ? { turnVisibility } : {}),
       ...(runTrigger ? { runTrigger } : {}),

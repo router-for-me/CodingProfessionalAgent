@@ -293,6 +293,7 @@ export function forkSession({
         const cloned = JSON.parse(JSON.stringify(entry)) as ConversationEntry
         cloned.id = createId()
         cloned.sessionId = newSessionId
+        if (cloned.kind === 'user') delete cloned.pendingInitialPrompt
         if (cloned.kind === 'assistant' && cloned.status === 'streaming') {
             cloned.status = 'done'
         }

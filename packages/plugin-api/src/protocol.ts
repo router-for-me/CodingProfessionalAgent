@@ -104,6 +104,8 @@ export interface UserEntry extends EntryBase {
     skillReferences?: { start: number; name: string }[]
     content: ContentBlock[]
     pendingStatus?: UserPendingStatus
+    /** Whether first-turn enhancement failed and must finish before this request can run. */
+    pendingInitialPrompt?: boolean
     /** Dynamic reasoning effort applied for this user turn. */
     reasoningEffort?: string
     /** Resolved turn visibility for assistant outputs initiated by this user entry (independent of entry.visibility). */

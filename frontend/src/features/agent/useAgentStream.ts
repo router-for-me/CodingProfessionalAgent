@@ -215,6 +215,8 @@ type PendingPreflight = {
     targetSessionId: string | null
 }
 
+type InitialPromptRetry = NonNullable<SessionDelegateRunRequest['initialPromptRetry']>
+
 type ServiceRuntime = {
     runs: Map<string, SessionRunFlight>
     pendingPreflights: Map<number, PendingPreflight>
@@ -273,6 +275,7 @@ type ServiceRuntime = {
     resumeHandler?: (
         sessionId?: string,
         onRunFinish?: (succeeded: boolean) => void,
+        initialPromptRetry?: InitialPromptRetry,
     ) => Promise<string | null>
 }
 
@@ -3010,7 +3013,7 @@ async function executeDelegatedResume(
         return
     }
     try {
-        const resumedId = await resumeHandler(sessionId, finish)
+        const resumedId = await resumeHandler(sessionId, finish, req.initialPromptRetry)
         if (!resumedId) {
             skip()
         }
@@ -3656,10 +3659,52 @@ function isEnhancementFailure(code?: string): boolean {
     return code === 'system_prompt_enhancement_failed' || code === 'system_prompt_enhancement_no_model'
 }
 
+function preflightDetails(error: unknown, isNewSession: boolean) {
+    if (!(error instanceof AgentPreflightError)) return {}
+    return {
+        preflightCode: error.code,
+        ...(isEnhancementFailure(error.code) ? { initialPromptFailure: isNewSession } : {}),
+    }
+}
+
+const ENHANCEMENT_ERROR_SUFFIX = '-preflight-error'
+
+function isEnhancementErrorCard(entry: ConversationEntry): boolean {
+    return entry.kind === 'assistant' && entry.status === 'error' &&
+        entry.content.length === 0 && entry.id.endsWith(ENHANCEMENT_ERROR_SUFFIX)
+}
+
+function pendingInitialPromptUser(
+    session: Session,
+    entries: readonly ConversationEntry[],
+    retry?: InitialPromptRetry,
+): UserEntry | undefined {
+    const first = entries[0]
+    if (first?.kind !== 'user' || first.pendingStatus || session.pendingSystemPromptFrom || isForkedSession(session.id)) return
+    if (retry && (first.id !== retry.id || first.createdAt !== retry.createdAt)) return
+    // Older sessions have only the generated error card. An explicit false means a continuation failed.
+    if (!(first.pendingInitialPrompt ?? (entries.length > 1))) return
+    // Failed compaction can append another preflight error, but no actual chat entries may be discarded.
+    return entries.slice(1).every(isEnhancementErrorCard) ? first : undefined
+}
+
+function withoutPendingPrompt(entry: UserEntry): UserEntry {
+    const copy = { ...entry }
+    delete copy.pendingInitialPrompt
+    return copy
+}
+
 function recordEnhancementFailure(event: Extract<AgentRunEvent, { type: 'error' }>): void {
-    const id = `${event.runId}-preflight-error`
-    if (useMessageStore.getState().getEntries(event.sessionId).some((entry) => entry.id === id)) return
-    useMessageStore.getState().appendEntry({
+    const id = `${event.runId}${ENHANCEMENT_ERROR_SUFFIX}`
+    const store = useMessageStore.getState()
+    const entries = store.getEntries(event.sessionId)
+    if (entries.some((entry) => entry.id === id)) return
+    const first = entries[0]
+    if (entries.length === 1 && first?.kind === 'user' && !first.pendingInitialPrompt) {
+        // The error card is removed on retry, but a stopped or interrupted build still needs enhancement.
+        store.replaceEntry({ ...first, pendingInitialPrompt: event.initialPromptFailure === true })
+    }
+    store.appendEntry({
         id, sessionId: event.sessionId, createdAt: Date.now(), kind: 'assistant',
         content: [], status: 'error', stopReason: 'error', errorMessage: event.message,
     })
@@ -3751,7 +3796,7 @@ function replaceUserEntryText(entry: UserEntry, text: string, skillReferences?: 
     )
     nextContent.unshift({ type: 'text', text: text.trim() })
     return {
-        ...entry,
+        ...withoutPendingPrompt(entry),
         createdAt: Date.now(),
         content: nextContent,
         skillReferences,
@@ -5199,6 +5244,7 @@ export function useAgentStream(
                       ? true
                       : undefined
 
+            let isFreshMainSession = initialPrepareIsNewSession === true
             try {
                 // Preflight first — no session/user side effects on failure.
                 // Pass signal into prepare (service aborts each await) and keep
@@ -5381,7 +5427,7 @@ export function useAgentStream(
                 const existingEntries = useMessageStore
                     .getState()
                     .getEntries(sessionId)
-                const isFreshMainSession = !hasPriorHistoryBeforeTurn(
+                isFreshMainSession = !hasPriorHistoryBeforeTurn(
                     sessionId,
                     sessionBeforeMutation,
                     existingEntries,
@@ -5813,7 +5859,7 @@ export function useAgentStream(
                             if (!isSilentInternalTurn) {
                                 const failure: Extract<AgentRunEvent, { type: 'error' }> = {
                                     type: 'error', runId: boundRunId!, sessionId: boundSessionId!, message,
-                                    ...(error instanceof AgentPreflightError ? { preflightCode: error.code } : {}),
+                                    ...preflightDetails(error, isFreshMainSession),
                                     ...(payload.userEntryId ? { userEntryId: payload.userEntryId } : {}),
                                     ...(payload.requestId ? { requestId: payload.requestId } : {}),
                                 }
@@ -6016,6 +6062,7 @@ export function useAgentStream(
                         type: 'error', sessionId: sid, runId: boundRunId ?? createId(),
                         message: String(i18n.t(error.i18nKey, { defaultValue: error.message })),
                         preflightCode: error.code, userEntryId: payload.userEntryId,
+                        initialPromptFailure: isFreshMainSession,
                         ...(payload.requestId ? { requestId: payload.requestId } : {}),
                     }
                     rememberHostedRunId(rt, failure.runId)
@@ -6517,10 +6564,14 @@ export function useAgentStream(
         sessionId: string,
         session: Session,
         entries: ConversationEntry[],
+        initialPromptRetry?: InitialPromptRetry,
         onRunFinish?: (succeeded: boolean) => void,
         allowedSubAgentSet?: ReadonlySet<string> | null,
     ): Promise<string | null> => {
         if (!service) return null
+        const pendingUser = entries.length === 1 ? pendingInitialPromptUser(session, entries, initialPromptRetry) : undefined
+        if (initialPromptRetry && !pendingUser) return null
+        const isNewSession = Boolean(pendingUser)
         const rt = getRuntime(service)
 
         if (rt.runs.has(sessionId)) {
@@ -6656,7 +6707,7 @@ export function useAgentStream(
                 workLocation: isolateProjectContext ? 'local' : session.workLocation,
                 projectPaths: capturedProjectPaths,
                 branch: isolateProjectContext ? null : session.branch,
-                isNewSession: false,
+                isNewSession,
                 environmentId: isolateProjectContext ? null : session.environmentId,
                 scheduleId: session.scheduleId ?? null,
                 ...(runPolicy?.workingDirectory !== undefined ? { workingDirectory: runPolicy.workingDirectory } : {}),
@@ -6808,8 +6859,8 @@ export function useAgentStream(
                         prepared,
                         sessionId: boundSessionId,
                         runId: boundRunId,
-                        entries,
-                        isNewSession: false,
+                        entries: pendingUser ? [withoutPendingPrompt(pendingUser)] : entries,
+                        isNewSession,
                         ...(resumedTurnVisibility ? { turnVisibility: resumedTurnVisibility } : {}),
                         ...(isBotResumeSession
                             ? { compactionVisibility: 'internal' as const }
@@ -6879,6 +6930,15 @@ export function useAgentStream(
                             rt.runs.get(boundSessionId)?.flightToken !== token ||
                             rt.deletedSessionIds.has(boundSessionId)
                         ) break
+                        if (pendingUser && event.type === 'agent-start') {
+                            // The runtime emits agent-start only after resolving the effective system prompt.
+                            const store = useMessageStore.getState()
+                            const live = store.getEntries(boundSessionId)[0]
+                            if (live?.kind === 'user' && live.id === pendingUser.id && live.createdAt === pendingUser.createdAt) {
+                                store.replaceEntry(withoutPendingPrompt(live))
+                                schedulePersist(true)
+                            }
+                        }
                         void getHostBridge()?.SessionBroadcastStreamEvent(
                             boundSessionId,
                             boundRunId,
@@ -6916,8 +6976,6 @@ export function useAgentStream(
                     ) {
                         // silent abort
                     } else if (!rt.deletedSessionIds.has(boundSessionId)) {
-                        const preflightCode =
-                            error instanceof AgentPreflightError ? error.code : undefined
                         const message =
                             error instanceof AgentPreflightError
                                 ? String(i18n.t(error.i18nKey, { defaultValue: error.message }))
@@ -6931,7 +6989,7 @@ export function useAgentStream(
                                 runId: boundRunId,
                                 sessionId: boundSessionId,
                                 message,
-                                ...(preflightCode ? { preflightCode } : {}),
+                                ...preflightDetails(error, isNewSession),
                             }
                             adapter.apply(failure)
                             if (isEnhancementFailure(failure.preflightCode)) {
@@ -7118,8 +7176,6 @@ export function useAgentStream(
                 '',
             )
             if (!isDeleted && !aborted && !isSilentInternalTurn) {
-                const preflightCode =
-                    error instanceof AgentPreflightError ? error.code : undefined
                 const message =
                     error instanceof AgentPreflightError
                         ? String(i18n.t(error.i18nKey, { defaultValue: error.message }))
@@ -7131,10 +7187,10 @@ export function useAgentStream(
                     sessionId,
                     runId,
                     message,
-                    ...(preflightCode ? { preflightCode } : {}),
+                    ...preflightDetails(error, isNewSession),
                 }
                 createAgentEventAdapter(useMessageStore).apply(failure)
-                if (isEnhancementFailure(preflightCode)) {
+                if (isEnhancementFailure(failure.preflightCode)) {
                     recordEnhancementFailure(failure)
                 }
                 void getHostBridge()?.SessionBroadcastStreamEvent(
@@ -7273,6 +7329,7 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
                       onRunFinish?: (succeeded: boolean) => void
                       allowedSubAgentIds?: readonly string[]
                   },
+            initialPromptRetry?: InitialPromptRetry,
         ): Promise<string | null> => {
             const onRunFinish =
                 typeof onRunFinishOrOptions === 'function'
@@ -7322,6 +7379,7 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
                 await ensureSessionLoaded(sessionId)
                 if (isResumeCancelled()) return null
                 const rawEntries = useMessageStore.getState().getEntries(sessionId)
+                if (initialPromptRetry && (rawEntries.length !== 1 || !pendingInitialPromptUser(session, rawEntries, initialPromptRetry))) return null
                 const candidateSubAgents = useSubAgentStore.getState().agents.filter(
                     (a) =>
                         a.parentSessionId === sessionId &&
@@ -7675,6 +7733,7 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
                     sessionId,
                     session,
                     cleanedRefreshed,
+                    initialPromptRetry,
                     onRunFinish,
                     allowedSubAgentSet,
                 )
@@ -7751,7 +7810,8 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
                 cutEntries = rawEntries.slice()
             }
 
-            const cleanedEntries = cleanUnfinishedEntries(cutEntries)
+            const pendingUser = pendingInitialPromptUser(session, cutEntries)
+            const cleanedEntries = pendingUser ? [pendingUser] : cleanUnfinishedEntries(cutEntries)
             if (cleanedEntries.length === 0) return null
 
             let lastUserIdx = -1
@@ -7763,8 +7823,10 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
             }
             const refreshedEntries = cleanedEntries.map((entry, idx) => {
                 if (idx === lastUserIdx && entry.kind === 'user') {
-                    const copy: ConversationEntry = { ...entry, createdAt: Date.now() }
+                    const copy: UserEntry = { ...entry, createdAt: Date.now() }
                     delete copy.pausedMs
+                    if (pendingUser) copy.pendingInitialPrompt = true
+                    else delete copy.pendingInitialPrompt
                     return copy
                 }
                 return entry
@@ -7798,6 +7860,9 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
                         sessionId,
                         text: '',
                         action: 'resume',
+                        ...(pendingUser ? {
+                            initialPromptRetry: { id: pendingUser.id, createdAt: refreshedEntries[0]!.createdAt },
+                        } : {}),
                     })
                 } catch (error) {
                     const current = useSessionRunStore.getState().activeRuns[sessionId]
