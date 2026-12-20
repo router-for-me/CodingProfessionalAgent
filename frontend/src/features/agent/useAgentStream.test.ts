@@ -3516,7 +3516,150 @@ describe('useAgentStream', () => {
         },
     )
 
-    it('retries first-turn enhancement until it succeeds before making any chat request', async () => {
+    it.each(['legacy', 'partial', 'continued', 'answered', 'model-error', 'compacted'] as const)(
+        'checks hydrated history before appending after enhancement failure: %s', async (scenario) => {
+            const sessionId = useSessionStore.getState().createSession({ title: 'Cold session', firstPromptAt: 10 })
+            const user = {
+                id: 'original', sessionId, kind: 'user', createdAt: 10, content: [{ type: 'text', text: 'First request' }],
+                ...(scenario === 'continued' ? { pendingInitialPrompt: false } : {}),
+            }
+            const failure = {
+                id: 'run-preflight-error', sessionId, kind: 'assistant', createdAt: 20, content: [],
+                status: 'error', stopReason: 'error', errorMessage: 'Build failed',
+            }
+            if (scenario === 'partial') {
+                useMessageStore.getState().appendEntry({ ...user, kind: 'user', content: [{ type: 'text', text: 'First request' }] })
+            }
+            const history = [user, failure]
+            if (scenario === 'answered') history.push({
+                ...failure, id: 'reply', status: 'done', stopReason: 'stop', content: [{ type: 'text', text: 'Done' }],
+            })
+            if (scenario === 'model-error') failure.id = 'ordinary-error'
+            const entries = scenario === 'compacted'
+                ? [...history, { id: 'compact', sessionId, kind: 'compaction', createdAt: 30, summary: 'Summary', firstKeptEntryId: user.id }]
+                : history
+            setHostBridge({
+                SessionGet: vi.fn().mockResolvedValue({ id: sessionId, version: 2, entries }),
+                SessionSet: vi.fn(), SessionBroadcastRunStatus: vi.fn(), SessionBroadcastStreamEvent: vi.fn(),
+            } as any)
+            const { result } = renderHook(() => useAgentStream(), { wrapper: wrapperFor(service) })
+            await act(async () => { await result.current.send({ sessionId, text: 'Append' }) })
+            const expected = scenario === 'legacy' || scenario === 'partial'
+            expect(service.prepareInputs[0]?.isNewSession).toBe(expected)
+            expect(service.streamCalls[0]).toMatchObject({ isNewSession: expected })
+            const sent = (service.streamCalls[0] as AgentStreamChatInput).entries
+            expect(sent.slice(0, -1).map((entry) => entry.id)).toEqual(expected ? ['original'] : entries.map((entry) => entry.id))
+        },
+    )
+
+    it('retries enhancement for queued follow-ups even when the browser initially classified them as continuations', async () => {
+        let release!: () => void
+        const gate = new Promise<void>((resolve) => { release = resolve })
+        service.streamImpl = async function* () {
+            await gate
+            throw new AgentPreflightError('system_prompt_enhancement_failed', 'Build failed')
+        }
+        const { result } = renderHook(() => useAgentStream(), { wrapper: wrapperFor(service) })
+        let sessionId = ''
+        await act(async () => { sessionId = (await result.current.send('Original'))! })
+        await act(async () => {
+            for (const text of ['First', 'Second']) {
+                await result.current.send({ sessionId, text, followUpMode: 'queue', isNewSession: false })
+            }
+        })
+        const ids = useMessageStore.getState().getEntries(sessionId).map((entry) => entry.id)
+        expect(ids).toHaveLength(3)
+        service.streamImpl = undefined
+        release()
+        await waitFor(() => expect(service.streamCalls).toHaveLength(2))
+        expect(service.prepareInputs[1]?.isNewSession).toBe(true)
+        expect(service.streamCalls[1]).toMatchObject({ isNewSession: true })
+        const sent = (service.streamCalls[1] as AgentStreamChatInput).entries
+        expect(sent.map((entry) => entry.id)).toEqual(ids)
+        expect(sent.every((entry) => entry.kind === 'user' && !entry.pendingStatus && !entry.pendingInitialPrompt)).toBe(true)
+    })
+
+    it('does not treat a rejected first preflight on an empty project session as an executed turn', async () => {
+        const sessionId = useSessionStore.getState().createSession({ title: 'Project', activate: false })
+        const { result } = renderHook(() => useAgentStream(), { wrapper: wrapperFor(service) })
+        const prepare = service.prepareImpl
+        service.prepareImpl = async () => {
+            throw new AgentPreflightError('system_prompt_enhancement_no_model', 'No builder')
+        }
+        await expect(act(async () => {
+            await result.current.send({ sessionId, text: 'Not accepted', preserveTitle: true })
+        })).rejects.toMatchObject({ code: 'system_prompt_enhancement_no_model' })
+        service.prepareImpl = prepare
+        await act(async () => { await result.current.send({ sessionId, text: 'First accepted', preserveTitle: true }) })
+        expect(service.streamCalls[0]).toMatchObject({ isNewSession: true, entries: [{ kind: 'user' }] })
+    })
+
+    it('resumes an interrupted follow-up without sending the persisted preflight card', async () => {
+        const sessionId = useSessionStore.getState().createSession({ title: 'Interrupted', firstPromptAt: 1 })
+        useMessageStore.getState().replaceSessionEntries(sessionId, [
+            { id: 'u1', sessionId, createdAt: 1, kind: 'user', content: [{ type: 'text', text: 'Original' }] },
+            { id: 'run-preflight-error', sessionId, createdAt: 2, kind: 'assistant', status: 'error', stopReason: 'error', content: [] },
+            { id: 'u2', sessionId, createdAt: 3, kind: 'user', content: [{ type: 'text', text: 'More' }] },
+        ])
+        const { result } = renderHook(() => useAgentStream(), { wrapper: wrapperFor(service) })
+        await act(async () => { await result.current.resumeSession(sessionId) })
+        expect(service.streamCalls[0]).toMatchObject({ isNewSession: true, entries: [{ id: 'u1' }, { id: 'u2' }] })
+        expect(useMessageStore.getState().getEntries(sessionId).some((entry) => entry.id === 'run-preflight-error')).toBe(false)
+    })
+
+    it('does not submit a continuation when the first history read fails during enhancement recovery', async () => {
+        const sessionId = useSessionStore.getState().createSession({ title: 'Cold session', firstPromptAt: 1 })
+        const entries = [
+            { id: 'u1', sessionId, createdAt: 1, kind: 'user', content: [{ type: 'text', text: 'Original' }] },
+            { id: 'run-preflight-error', sessionId, createdAt: 2, kind: 'assistant', status: 'error', stopReason: 'error', content: [] },
+        ]
+        setHostBridge({
+            SessionGet: vi.fn().mockRejectedValueOnce(new Error('History unavailable')).mockResolvedValue({ id: sessionId, version: 2, entries }),
+            SessionSet: vi.fn(), SessionBroadcastRunStatus: vi.fn(), SessionBroadcastStreamEvent: vi.fn(),
+        } as any)
+        const { result } = renderHook(() => useAgentStream(), { wrapper: wrapperFor(service) })
+        const send = () => result.current.send({ sessionId, text: 'More' })
+        await expect(act(async () => { await send() })).rejects.toThrow('History unavailable')
+        expect(service.streamCalls).toHaveLength(0)
+        await act(async () => { await send() })
+        expect(service.prepareInputs[0]?.isNewSession).toBe(true)
+        expect(service.streamCalls[0]).toMatchObject({ isNewSession: true, entries: [{ id: 'u1' }, { kind: 'user' }] })
+    })
+
+    it('does not restore legacy enhancement intent when resuming after editing an appended message', async () => {
+        const sessionId = useSessionStore.getState().createSession({ title: 'Edited', firstPromptAt: 1 })
+        useMessageStore.getState().replaceSessionEntries(sessionId, [
+            { id: 'u1', sessionId, createdAt: 1, kind: 'user', content: [{ type: 'text', text: 'Original' }] },
+            { id: 'run-preflight-error', sessionId, createdAt: 2, kind: 'assistant', status: 'error', stopReason: 'error', content: [] },
+            { id: 'u2', sessionId, createdAt: 3, kind: 'user', content: [{ type: 'text', text: 'More' }] },
+        ])
+        service.streamImpl = async function* (input) {
+            await new Promise<void>((resolve) => input.signal!.addEventListener('abort', () => resolve(), { once: true }))
+        }
+        const { result } = renderHook(() => useAgentStream(), { wrapper: wrapperFor(service) })
+        await act(async () => { await result.current.send({ sessionId, editMessageId: 'u2', text: 'Correction' }) })
+        act(() => { result.current.stop(sessionId) })
+        service.streamImpl = undefined
+        await act(async () => { await result.current.resumeSession(sessionId) })
+        expect(service.streamCalls[0]).toMatchObject({ isNewSession: false })
+        expect(service.streamCalls[1]).toMatchObject({ isNewSession: false })
+    })
+
+    it('drops pending enhancement when editing a later user message', async () => {
+        const sessionId = useSessionStore.getState().createSession({ title: 'Edited', firstPromptAt: 1 })
+        useMessageStore.getState().replaceSessionEntries(sessionId, [
+            { id: 'u1', sessionId, createdAt: 1, kind: 'user', pendingInitialPrompt: true, content: [{ type: 'text', text: 'Original' }] },
+            { id: 'u2', sessionId, createdAt: 2, kind: 'user', content: [{ type: 'text', text: 'More' }] },
+        ])
+        const { result } = renderHook(() => useAgentStream(), { wrapper: wrapperFor(service) })
+        await act(async () => { await result.current.send({ sessionId, editMessageId: 'u2', text: 'Correction' }) })
+        expect(service.streamCalls[0]).toMatchObject({ isNewSession: false })
+        expect(useMessageStore.getState().getEntries(sessionId)[0]).not.toHaveProperty('pendingInitialPrompt')
+    })
+
+    it.each([
+        'retry', 'append', 'bot-project', 'bot-visible', 'bot-internal',
+    ] as const)('retries first-turn enhancement before any chat request on %s', async (mode) => {
         const bridge = new FakeNativeBridge()
         const previousSettings = useSettingsStore.getState().settings
         const builder = modelTextOnly.id
@@ -3547,31 +3690,53 @@ describe('useAgentStream', () => {
         })
         const { result, unmount } = renderHook(() => useAgentStream(), { wrapper: wrapperFor(runtime) })
         try {
-            let sessionId: string | null = null
-            await act(async () => {
-                sessionId = await result.current.send({ text: 'First request', sessionId: '' })
-            })
-            const entries = () => useMessageStore.getState().getEntries(sessionId!)
+            const bot = mode === 'bot-visible' || mode === 'bot-internal'
+            let sessionId = mode.startsWith('bot-') ? useSessionStore.getState().createSession({
+                title: 'Background session', activate: false, ...(bot ? { botId: 'bot-1' } : {}),
+            }) : ''
+            const send = async (text: string) => {
+                await act(async () => {
+                    sessionId = (await result.current.send({
+                        sessionId, text,
+                        ...(mode === 'bot-project' ? { followUpMode: 'queue' as const, preserveTitle: true, updateProjectDefaults: false } : {}),
+                        ...(bot ? { botId: 'bot-1', clearProjectContext: true, turnVisibility: mode === 'bot-internal' ? 'internal' as const : 'visible' as const } : {}),
+                    }))!
+                })
+            }
+            await send('First request')
+            const entries = () => useMessageStore.getState().getEntries(sessionId)
             await waitFor(() => expect(entries()[1]).toMatchObject({ kind: 'assistant', status: 'error' }))
+            if (mode === 'bot-internal') expect(entries()[1]?.visibility).toBe('internal')
             expect(calls.map((call) => call.model.id)).toEqual([builder, builder, builder])
             const firstUserId = entries()[0]!.id
             const retry = async (status: 'error' | 'done') => {
-                await act(async () => { await result.current.retrySession(sessionId!) })
-                await waitFor(() => expect(entries()[1]).toMatchObject({ kind: 'assistant', status }))
+                await act(async () => { await result.current.retrySession(sessionId) })
+                await waitFor(() => expect(entries()[entries().length - 1]).toMatchObject({ kind: 'assistant', status }))
             }
 
             calls.length = 0
-            await retry('error')
+            if (mode === 'retry') await retry('error')
+            else await send('Additional instructions')
             expect(calls.map((call) => call.model.id)).toEqual([builder, builder, builder])
-            expect(await bridge.SessionGetSystemPrompt(sessionId!)).toBeFalsy()
-
+            expect(await bridge.SessionGetSystemPrompt(sessionId)).toBeFalsy()
+            const expectedIds = entries().filter((entry) => entry.kind === 'user').map((entry) => entry.id)
+            expect(expectedIds[0]).toBe(firstUserId)
+            expect(expectedIds).toHaveLength(mode === 'retry' ? 1 : 2)
             calls.length = 0
             valid = true
-            await retry('done')
+            if (mode === 'bot-project') {
+                await send('Final instructions')
+                await waitFor(() => expect(entries()[entries().length - 1]).toMatchObject({ status: 'done' }))
+                expectedIds.push(entries().filter((entry) => entry.kind === 'user')[2]!.id)
+            } else {
+                await retry('done')
+            }
             expect(calls.map((call) => call.model.id)).toEqual([builder, model.id])
             expect(calls[1]?.systemPrompt).toBe(enhanced)
-            expect(calls[1]?.entries.map((entry) => entry.id)).toEqual([firstUserId])
-            expect(await bridge.SessionGetSystemPrompt(sessionId!)).toBe(enhanced)
+            expect(calls[1]?.entries.map((entry) => entry.id)).toEqual(expectedIds)
+            const texts = ['First request', 'Additional instructions', 'Final instructions'].slice(0, expectedIds.length)
+            expect(calls[1]?.entries).toMatchObject(texts.map((text) => ({ kind: 'user', content: [{ type: 'text', text }] })))
+            expect(await bridge.SessionGetSystemPrompt(sessionId)).toBe(enhanced)
             expect(entries()[0]).not.toHaveProperty('pendingInitialPrompt')
         } finally {
             unmount()

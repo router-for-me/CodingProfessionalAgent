@@ -1966,6 +1966,88 @@ describe('useAgentStreamSync', () => {
         })
     })
 
+    it.each(['append', 'retry'] as const)('preserves all pending prompts on delegated web %s after enhancement failure', async (mode) => {
+        Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36', configurable: true })
+        const sessionId = useSessionStore.getState().createSession({ title: 'Web session', firstPromptAt: 1 })
+        useMessageStore.getState().replaceSessionEntries(sessionId, [
+            { id: 'u1', sessionId, createdAt: 1, kind: 'user', content: [{ type: 'text', text: 'First' }] },
+            { id: 'run-preflight-error', sessionId, createdAt: 2, kind: 'assistant', status: 'error', stopReason: 'error', content: [] },
+        ])
+        const { result } = renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
+        await act(async () => { await result.current.send({ sessionId, text: 'Second' }) })
+        const append = delegateRunMock.mock.calls[0][0]
+        expect(append.isNewSession).toBe(true)
+        if (mode === 'retry') {
+            await act(async () => {
+                for (const listener of nativeEventListeners) listener({
+                    kind: 'session:stream-event',
+                    data: JSON.stringify({
+                        sessionId, runId: 'second-run', event: {
+                            type: 'error', sessionId, runId: 'second-run', message: 'Build failed',
+                            preflightCode: 'system_prompt_enhancement_failed', userEntryId: append.userEntryId, initialPromptFailure: true,
+                        },
+                    }),
+                })
+            })
+            await act(async () => { await result.current.retrySession(sessionId) })
+        }
+        const request = delegateRunMock.mock.calls[mode === 'retry' ? 1 : 0][0]
+        if (mode === 'retry') expect(request.initialPromptRetry?.id).toBe(append.userEntryId)
+        Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 Electron/34.0.0', configurable: true })
+        service.prepareImpl = async (input) => makePrepared({ isNewSession: input.isNewSession })
+        await act(async () => {
+            useSessionRunStore.setState({ activeRuns: {} })
+            for (const listener of nativeEventListeners) listener({ kind: 'session:delegate-run', data: JSON.stringify(request) })
+        })
+        await waitFor(() => expect(service.streamChatCalls).toHaveLength(1))
+        expect(service.streamChatCalls[0]).toMatchObject({
+            isNewSession: true, prepared: { isNewSession: true }, entries: [{ id: 'u1' }, { id: append.userEntryId }],
+        })
+    })
+
+    it('leaves enhancement retries to a live queue that already owns the follow-up', async () => {
+        const sessionId = useSessionStore.getState().createSession({ title: 'Queued', firstPromptAt: 1 })
+        const followUp: UserEntry = {
+            id: 'u2', sessionId, createdAt: 2, kind: 'user', pendingStatus: 'queue', content: [{ type: 'text', text: 'More' }],
+        }
+        useMessageStore.getState().replaceSessionEntries(sessionId, [
+            { id: 'u1', sessionId, createdAt: 1, kind: 'user', pendingInitialPrompt: true, content: [{ type: 'text', text: 'Original' }] },
+            followUp,
+            { id: 'run-preflight-error', sessionId, createdAt: 3, kind: 'assistant', status: 'error', stopReason: 'error', content: [] },
+        ])
+        const { result } = renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
+        const rt = getRuntime(service)
+        rt.sessionQueues.set(sessionId, [{ entry: followUp, payload: { sessionId, text: 'More' } }])
+        await act(async () => { await result.current.retrySession(sessionId) })
+        expect(service.streamChatCalls).toHaveLength(0)
+        expect(rt.sessionQueues.get(sessionId)).toHaveLength(1)
+        expect(useMessageStore.getState().getEntries(sessionId)[1]).toMatchObject({ pendingStatus: 'queue' })
+    })
+
+    it('activates an interrupted queued follow-up exactly once on delegated web enhancement retry', async () => {
+        Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36', configurable: true })
+        const sessionId = useSessionStore.getState().createSession({ title: 'Interrupted', firstPromptAt: 1 })
+        useMessageStore.getState().replaceSessionEntries(sessionId, [
+            { id: 'u1', sessionId, createdAt: 1, kind: 'user', pendingInitialPrompt: true, content: [{ type: 'text', text: 'Original' }] },
+            { id: 'u2', sessionId, createdAt: 2, kind: 'user', pendingStatus: 'queue', content: [{ type: 'text', text: 'More' }] },
+            { id: 'run-preflight-error', sessionId, createdAt: 3, kind: 'assistant', status: 'error', stopReason: 'error', content: [] },
+        ])
+        const { result } = renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
+        await act(async () => { await result.current.retrySession(sessionId) })
+        const request = delegateRunMock.mock.calls[0][0]
+        expect(request.initialPromptRetry?.id).toBe('u2')
+        Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 Electron/34.0.0', configurable: true })
+        await act(async () => {
+            useSessionRunStore.setState({ activeRuns: {} })
+            for (const listener of nativeEventListeners) listener({ kind: 'session:delegate-run', data: JSON.stringify(request) })
+        })
+        await waitFor(() => expect(service.streamChatCalls).toHaveLength(1))
+        const call = service.streamChatCalls[0]!
+        expect(call.isNewSession).toBe(true)
+        expect(call.entries.map((entry) => entry.id)).toEqual(['u1', 'u2'])
+        expect(call.entries.every((entry) => entry.kind === 'user' && !entry.pendingStatus)).toBe(true)
+    })
+
     it('rejects a stale first-turn enhancement retry after the browser message was edited', async () => {
         const sessionId = useSessionStore.getState().createSession({ title: 'Edited' })
         useMessageStore.getState().appendEntry({
