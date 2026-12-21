@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { ModelCatalogEntry } from '@cpa/plugin-api'
+import { FALLBACK_MODEL_CATALOG } from '../types.js'
 import {
     commitModelSelection,
     filterCatalogModels,
@@ -270,6 +271,47 @@ describe('model menu options', () => {
             })
             expect(normalized.reasoningLevel).toBe('off')
             expect(setReasoningLevel).toHaveBeenCalledWith('off')
+        })
+
+        it('orders persistent after max and never auto-defaults to persistent when standard levels exist', () => {
+            const modelWithPersistent: ModelCatalogEntry = {
+                id: 'gpt-6.3-astra',
+                label: 'GPT-6.3-Astra',
+                supportsFast: true,
+                reasoningLevels: [
+                    { id: 'persistent', requestValue: 'persistent', labelKey: 'composer.reasoning.persistent' },
+                    { id: 'high', requestValue: 'high', labelKey: 'composer.reasoning.high' },
+                ],
+                input: ['text'],
+                contextWindow: 272_000,
+                maxTokens: 32_768,
+            }
+
+            const options = getReasoningOptions(modelWithPersistent)
+            expect(options.map((o) => o.id)).toEqual(['high', 'persistent'])
+            expect(getDefaultReasoningLevel(modelWithPersistent)).toBe('high')
+            expect(
+                normalizeModelPreferences(modelWithPersistent, 'medium', 'standard').reasoningLevel,
+            ).toBe('high')
+            expect(
+                normalizeModelPreferences(modelWithPersistent, 'persistent', 'standard')
+                    .reasoningLevel,
+            ).toBe('persistent')
+
+            const persistentOnly: ModelCatalogEntry = {
+                ...modelWithPersistent,
+                reasoningLevels: [
+                    { id: 'persistent', requestValue: 'persistent', labelKey: 'composer.reasoning.persistent' },
+                ],
+            }
+            expect(getDefaultReasoningLevel(persistentOnly)).toBe('persistent')
+        })
+
+        it('does not advertise persistent reasoning on static FALLBACK_MODEL_CATALOG entries', () => {
+            for (const fallbackModel of FALLBACK_MODEL_CATALOG) {
+                const optionIds = (fallbackModel.reasoningLevels ?? []).map((lvl) => lvl.id)
+                expect(optionIds).not.toContain('persistent')
+            }
         })
     })
 })

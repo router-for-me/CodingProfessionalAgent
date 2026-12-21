@@ -100,9 +100,12 @@ export function resolveSummaryReasoningEffort(
         return undefined
     }
 
+    const isPersistentOpt = (option: { id: string; requestValue: string }) =>
+        option.id.trim().toLowerCase() === 'persistent' ||
+        option.requestValue.trim().toLowerCase() === 'persistent'
     const byId = (id: string) =>
         model.reasoningLevels.find(
-            (option) => option.id.trim().toLowerCase() === id,
+            (option) => option.id.trim().toLowerCase() === id && !isPersistentOpt(option),
         )
     const requestedOption = model.reasoningLevels.find(
         (option) =>
@@ -111,12 +114,59 @@ export function resolveSummaryReasoningEffort(
     )
 
     const requestedId = requestedOption?.id.trim().toLowerCase() ?? normalized
-    const expensiveLevels = new Set(['high', 'xhigh', 'max', 'ultra'])
-    if (!expensiveLevels.has(requestedId)) {
+    const requestedVal = requestedOption?.requestValue.trim().toLowerCase() ?? normalized
+    const expensiveLevels = new Set(['high', 'xhigh', 'max', 'ultra', 'persistent'])
+    if (!expensiveLevels.has(requestedId) && !expensiveLevels.has(requestedVal)) {
         return requestedOption?.requestValue ?? requested
     }
 
     const preferred = byId('low') ?? byId('minimal') ?? byId('medium')
+    return preferred?.requestValue
+}
+
+/**
+ * Even when fastContextCompaction is disabled (full-quality summarization),
+ * summarization must never execute in autonomous `persistent` mode (which injects
+ * long-horizon execution directives and a root turn budget). Preserve non-persistent
+ * efforts verbatim, and downgrade `persistent` to a standard reasoning level.
+ */
+export function resolveFullQualitySummaryReasoningEffort(
+    model: ModelCatalogEntry,
+    requested: string | undefined,
+): string | undefined {
+    const normalized = requested?.trim().toLowerCase()
+    if (!normalized) return requested
+
+    const isPersistentOpt = (option: { id: string; requestValue: string }) =>
+        option.id.trim().toLowerCase() === 'persistent' ||
+        option.requestValue.trim().toLowerCase() === 'persistent'
+    const requestedOption = model.reasoningLevels.find(
+        (option) =>
+            option.id.trim().toLowerCase() === normalized ||
+            option.requestValue.trim().toLowerCase() === normalized,
+    )
+    const isPersistentRequested =
+        normalized === 'persistent' ||
+        (requestedOption !== undefined && isPersistentOpt(requestedOption))
+    if (!isPersistentRequested) {
+        return requested
+    }
+
+    const byId = (id: string) =>
+        model.reasoningLevels.find(
+            (option) => option.id.trim().toLowerCase() === id && !isPersistentOpt(option),
+        )
+    const preferred =
+        byId('high') ??
+        byId('xhigh') ??
+        byId('max') ??
+        byId('medium') ??
+        byId('low') ??
+        byId('minimal') ??
+        model.reasoningLevels.find((option) => {
+            const id = option.id.trim().toLowerCase()
+            return !isPersistentOpt(option) && id !== 'off' && id !== 'none'
+        })
     return preferred?.requestValue
 }
 
@@ -1882,6 +1932,32 @@ export function canUseCachedCompaction(
         return undefined
     }
 
+    // If the model catalog revoked persistent capability mid-session, historical persistent
+    // developer messages / disabled wire effort are stripped on new requests, invalidating the warm cache prefix.
+    const modelCurrentlySupportsPersistent = (options.model.reasoningLevels ?? []).some(
+        (lvl) =>
+            lvl.id.trim().toLowerCase() === 'persistent' ||
+            lvl.requestValue.trim().toLowerCase() === 'persistent',
+    )
+    if (!modelCurrentlySupportsPersistent) {
+        const entryUsedPersistent = (e: ConversationEntry | undefined): boolean =>
+            Boolean(
+                (e?.kind === 'user' || e?.kind === 'assistant') &&
+                    typeof e.reasoningEffort === 'string' &&
+                    e.reasoningEffort.trim().toLowerCase() === 'persistent',
+            )
+        const rawOptEffort = options.reasoningEffort?.trim().toLowerCase()
+        const rawCachedBaseEffort = cachedContext.baseReasoningEffort?.trim().toLowerCase()
+        if (
+            rawOptEffort === 'persistent' ||
+            rawCachedBaseEffort === 'persistent' ||
+            compactedEntries.some(entryUsedPersistent) ||
+            (cachedContext.requestEntries ?? []).some(entryUsedPersistent)
+        ) {
+            return undefined
+        }
+    }
+
     // Verify append-only growth and content equivalence against the captured request entries.
     const prefix = cachedContext.requestEntries
     if (
@@ -2121,6 +2197,7 @@ async function runIsolatedSummary(params: {
                     connectionMode: 'isolated',
                     promptCacheKey: freshCacheKey,
                     maxOutputTokens,
+                    isSummary: true,
                     signal,
                 },
             )
@@ -2275,6 +2352,7 @@ async function runCachedSummary(params: {
             connectionMode: 'isolated',
             promptCacheKey: sessionId,
             maxOutputTokens,
+            isSummary: true,
             signal,
         },
     )
@@ -2309,7 +2387,10 @@ export async function compactConversation(
 
     const summaryReasoningEffort =
         options.fastContextCompaction === false
-            ? options.reasoningEffort
+            ? resolveFullQualitySummaryReasoningEffort(
+                  options.model,
+                  options.reasoningEffort,
+              )
             : resolveSummaryReasoningEffort(
                   options.model,
                   options.reasoningEffort,
@@ -2511,6 +2592,15 @@ export async function compactConversation(
     const { readFiles, modifiedFiles } = computeFileLists(preparation.fileOps)
     summaryText += formatFileOperations(readFiles, modifiedFiles)
 
+    const openTurnAnchor = resolvePreCompactionOpenTurn(
+        compactedEntries,
+        preparation.firstKeptEntryId,
+        options.model,
+        options.reasoningEffort,
+    )
+
+    const lastKeptEntryId = compactedEntries[compactedEntries.length - 1]?.id
+
     const entry: CompactionEntry = {
         id: generateId(),
         sessionId: options.sessionId,
@@ -2518,6 +2608,13 @@ export async function compactConversation(
         kind: 'compaction',
         summary: summaryText,
         firstKeptEntryId: preparation.firstKeptEntryId,
+        ...(lastKeptEntryId ? { lastKeptEntryId } : {}),
+        ...(openTurnAnchor
+            ? {
+                  openTurnId: openTurnAnchor.openTurnId,
+                  openTurnStartedAt: openTurnAnchor.openTurnStartedAt,
+              }
+            : {}),
         tokensBefore: preparation.tokensBefore,
         usage: usage ? deepCloneValue(usage) : undefined,
         readFiles: deepCloneValue(readFiles),
@@ -2533,6 +2630,465 @@ export async function compactConversation(
         entry: clonedEntry,
         entries: clonedEntries,
     }
+}
+
+function normalizeCompactionToolCallId(id: string): string {
+    return id.split('|', 1)[0] ?? id
+}
+
+function isValidOpenTurnEpochMs(ts: unknown): ts is number {
+    return (
+        typeof ts === 'number' &&
+        Number.isFinite(ts) &&
+        Math.abs(Math.floor(ts)) <= 8_640_000_000_000_000
+    )
+}
+
+const MAX_COMPACTION_BUDGET_SECONDS = 4_294_967_295
+const DEFAULT_COMPACTION_REFRESH_SECONDS = 43_200
+
+function resolveCompactionBudgetRefreshMs(model?: ModelCatalogEntry): number {
+    if (!model) return 0
+    const supportsPersistent = (model.reasoningLevels ?? []).some(
+        (lvl) =>
+            lvl.id.trim().toLowerCase() === 'persistent' ||
+            lvl.requestValue.trim().toLowerCase() === 'persistent',
+    )
+    if (!supportsPersistent) return 0
+    if (model.persistentConfig !== undefined) {
+        const tb = model.persistentConfig.turnBudget
+        if (
+            !tb ||
+            !Number.isInteger(tb.budgetSeconds) ||
+            tb.budgetSeconds <= 0 ||
+            tb.budgetSeconds > MAX_COMPACTION_BUDGET_SECONDS ||
+            !Number.isInteger(tb.refreshIntervalSeconds) ||
+            tb.refreshIntervalSeconds <= 0 ||
+            tb.refreshIntervalSeconds > MAX_COMPACTION_BUDGET_SECONDS ||
+            !tb.instructions.trim() ||
+            !/\{\{\s*deadline\s*\}\}/.test(tb.deadlineTemplate.trim())
+        ) {
+            return 0
+        }
+        return tb.refreshIntervalSeconds * 1000
+    }
+    return DEFAULT_COMPACTION_REFRESH_SECONDS * 1000
+}
+
+function isPersistentEffortForCompaction(
+    effort: string | undefined,
+    model?: ModelCatalogEntry,
+): boolean {
+    if (!effort) return false
+    const normalized = effort.trim().toLowerCase()
+    if (!normalized) return false
+    if (normalized === 'persistent') return true
+    const matched = (model?.reasoningLevels ?? []).find(
+        (lvl) =>
+            lvl.id.trim().toLowerCase() === normalized ||
+            lvl.requestValue.trim().toLowerCase() === normalized,
+    )
+    if (!matched) return false
+    return (
+        matched.id.trim().toLowerCase() === 'persistent' ||
+        matched.requestValue.trim().toLowerCase() === 'persistent'
+    )
+}
+
+/**
+ * Determine whether `firstKeptEntryId` cuts inside an unfinished open user turn,
+ * preserving that turn's original ID and latest committed budget anchor across compactions and restarts.
+ */
+function resolvePreCompactionOpenTurn(
+    compactedEntries: readonly ConversationEntry[],
+    firstKeptEntryId: string,
+    model?: ModelCatalogEntry,
+    fallbackReasoningEffort?: string,
+): { openTurnId: string; openTurnStartedAt: number } | undefined {
+    if (!firstKeptEntryId) return undefined
+    const cutIndex = compactedEntries.findIndex((e) => e?.id === firstKeptEntryId)
+    if (cutIndex < 0) return undefined
+
+    const cutEntry = compactedEntries[cutIndex]
+    if (!cutEntry || cutEntry.kind === 'compaction') {
+        return undefined
+    }
+
+    const refreshIntervalMs = resolveCompactionBudgetRefreshMs(model)
+    const pairing = buildToolPairing(compactedEntries)
+    const lastResultIndexByCallId = new Map<string, number>()
+    let lastCommittedAssistantIndex = -1
+    for (let j = 0; j < compactedEntries.length; j += 1) {
+        const candidate = compactedEntries[j]
+        if (candidate?.kind === 'toolResult') {
+            lastResultIndexByCallId.set(
+                normalizeCompactionToolCallId(candidate.toolCallId),
+                j,
+            )
+        } else if (
+            candidate?.kind === 'assistant' &&
+            candidate.status === 'done' &&
+            candidate.interrupted !== true
+        ) {
+            lastCommittedAssistantIndex = j
+        }
+    }
+
+    const inferInitialEffort = (startIdx: number): string | undefined => {
+        for (let k = startIdx; k < compactedEntries.length; k += 1) {
+            const candidate = compactedEntries[k]
+            if (!candidate) continue
+            if (
+                (candidate.kind === 'user' || candidate.kind === 'assistant') &&
+                candidate.reasoningEffort
+            ) {
+                return candidate.reasoningEffort
+            }
+        }
+        return fallbackReasoningEffort
+    }
+
+    let openTurn: { openTurnId: string; openTurnStartedAt: number } | undefined
+    let postCompactionInheritedTurn: { openTurnId: string; openTurnStartedAt: number } | undefined
+    const persistedKeptTurnAnchors = new Map<string, number>()
+    let segmentPersistent = isPersistentEffortForCompaction(inferInitialEffort(0), model)
+    let trackerPersistentActive = false
+    let hasPriorResponse = false
+    let lastStepTs: number | undefined
+    let pendingBatchTs: number | undefined
+    let pendingCompactionRecoveryTs: number | undefined
+    let pendingCompactionLastKeptIdx: number | undefined
+
+    const flushPendingBatch = (skip: boolean): void => {
+        if (pendingBatchTs === undefined) return
+        const batchTs = pendingBatchTs
+        pendingBatchTs = undefined
+        lastStepTs = lastStepTs === undefined ? batchTs : Math.max(lastStepTs, batchTs)
+        if (
+            !skip &&
+            openTurn &&
+            trackerPersistentActive &&
+            refreshIntervalMs > 0 &&
+            batchTs - openTurn.openTurnStartedAt >= refreshIntervalMs
+        ) {
+            openTurn.openTurnStartedAt = batchTs
+        }
+    }
+
+    const applyPendingCompactionRecoveryIfCrossed = (
+        entryIdx: number | undefined,
+        nextTs: number | undefined,
+        nextStepPersistent: boolean,
+        skipPreStepBatch: boolean,
+    ): void => {
+        if (pendingCompactionRecoveryTs === undefined) return
+        if (entryIdx !== undefined) {
+            if (pendingCompactionLastKeptIdx !== undefined) {
+                if (entryIdx <= pendingCompactionLastKeptIdx) return
+            } else if (nextTs !== undefined && nextTs < pendingCompactionRecoveryTs) {
+                return
+            }
+        }
+        flushPendingBatch(skipPreStepBatch)
+        if (!openTurn && postCompactionInheritedTurn) {
+            openTurn = postCompactionInheritedTurn
+            postCompactionInheritedTurn = undefined
+        }
+        const recoveryTs = pendingCompactionRecoveryTs
+        const shouldRenewAtRecovery = trackerPersistentActive && nextStepPersistent
+        pendingCompactionRecoveryTs = undefined
+        pendingCompactionLastKeptIdx = undefined
+        lastStepTs = lastStepTs === undefined ? recoveryTs : Math.max(lastStepTs, recoveryTs)
+        if (
+            openTurn &&
+            shouldRenewAtRecovery &&
+            refreshIntervalMs > 0 &&
+            recoveryTs - openTurn.openTurnStartedAt >= refreshIntervalMs
+        ) {
+            openTurn.openTurnStartedAt = recoveryTs
+        }
+    }
+
+    const resolveUserStepEffort = (userIdx: number, rawEffort?: string): string | undefined => {
+        let hasLaterUser = false
+        for (let n = userIdx + 1; n < compactedEntries.length; n += 1) {
+            const next = compactedEntries[n]
+            if (!next || next.kind === 'toolResult') continue
+            if (next.kind === 'user') {
+                hasLaterUser = true
+                continue
+            }
+            if (next.kind === 'compaction') return rawEffort
+            if (
+                next.kind === 'assistant' &&
+                next.status === 'done' &&
+                next.interrupted !== true &&
+                (hasPriorResponse || !hasLaterUser)
+            ) {
+                return next.reasoningEffort ?? rawEffort
+            }
+            return rawEffort
+        }
+        return hasPriorResponse || userIdx === compactedEntries.length - 1
+            ? (fallbackReasoningEffort ?? rawEffort)
+            : rawEffort
+    }
+
+    for (let i = 0; i < compactedEntries.length; i += 1) {
+        const entry = compactedEntries[i]
+        if (!entry) continue
+
+        if (entry.kind === 'compaction') {
+            flushPendingBatch(false)
+            applyPendingCompactionRecoveryIfCrossed(undefined, undefined, segmentPersistent, false)
+            hasPriorResponse = true
+            trackerPersistentActive = false
+            segmentPersistent = isPersistentEffortForCompaction(inferInitialEffort(i + 1), model)
+            const compTs = isValidOpenTurnEpochMs(entry.createdAt)
+                ? Math.floor(entry.createdAt)
+                : undefined
+            lastStepTs = undefined
+            pendingCompactionRecoveryTs = compTs
+            pendingCompactionLastKeptIdx = undefined
+            if (typeof entry.lastKeptEntryId === 'string' && entry.lastKeptEntryId.length > 0) {
+                for (let k = i + 1; k < compactedEntries.length; k += 1) {
+                    const cand = compactedEntries[k]
+                    if (!cand) continue
+                    if (cand.kind === 'compaction') break
+                    if (cand.id === entry.lastKeptEntryId) {
+                        pendingCompactionLastKeptIdx = k
+                        break
+                    }
+                }
+            }
+            const hasValidPersistedAnchor =
+                typeof entry.openTurnId === 'string' &&
+                entry.openTurnId.length > 0 &&
+                isValidOpenTurnEpochMs(entry.openTurnStartedAt)
+            const openTurnUserKeptAfterComp =
+                hasValidPersistedAnchor &&
+                compactedEntries
+                    .slice(i + 1)
+                    .some((candidate) => candidate?.kind === 'user' && candidate.id === entry.openTurnId)
+            if (hasValidPersistedAnchor && !openTurnUserKeptAfterComp) {
+                postCompactionInheritedTurn = {
+                    openTurnId: entry.openTurnId!,
+                    openTurnStartedAt: Math.floor(entry.openTurnStartedAt!),
+                }
+                openTurn = undefined
+            } else {
+                if (hasValidPersistedAnchor && openTurnUserKeptAfterComp) {
+                    const prev = persistedKeptTurnAnchors.get(entry.openTurnId!)
+                    const floored = Math.floor(entry.openTurnStartedAt!)
+                    if (prev === undefined || floored > prev) {
+                        persistedKeptTurnAnchors.set(entry.openTurnId!, floored)
+                    }
+                }
+                postCompactionInheritedTurn = undefined
+                openTurn = undefined
+            }
+            continue
+        }
+
+        if (entry.kind === 'toolResult') {
+            if (!pairing.resultToAssistant.has(i)) continue
+            const isUncommittedKeptTool = i >= cutIndex && i > lastCommittedAssistantIndex
+            if (!isUncommittedKeptTool && isValidOpenTurnEpochMs(entry.createdAt)) {
+                const ts = Math.floor(entry.createdAt)
+                applyPendingCompactionRecoveryIfCrossed(i, ts, segmentPersistent, false)
+                pendingBatchTs = pendingBatchTs === undefined ? ts : Math.max(pendingBatchTs, ts)
+            }
+            continue
+        }
+
+        if (entry.kind === 'user') {
+            const rawTs = isValidOpenTurnEpochMs(entry.createdAt)
+                ? Math.floor(entry.createdAt)
+                : undefined
+            const stepEffort =
+                resolveUserStepEffort(i, entry.reasoningEffort) ??
+                (segmentPersistent ? 'persistent' : fallbackReasoningEffort)
+            const nextPersistent = isPersistentEffortForCompaction(stepEffort, model)
+            let hasPreCompAssistant = false
+            if (pendingCompactionRecoveryTs !== undefined) {
+                for (let m = i + 1; m < compactedEntries.length; m += 1) {
+                    const cand = compactedEntries[m]
+                    if (!cand) continue
+                    if (cand.kind === 'compaction') break
+                    const candTs = isValidOpenTurnEpochMs(cand.createdAt)
+                        ? Math.floor(cand.createdAt)
+                        : undefined
+                    const candInPreTail =
+                        pendingCompactionLastKeptIdx !== undefined
+                            ? m <= pendingCompactionLastKeptIdx
+                            : (candTs !== undefined && candTs < pendingCompactionRecoveryTs)
+                    if (!candInPreTail) break
+                    if (
+                        cand.kind === 'assistant' &&
+                        cand.status === 'done' &&
+                        cand.interrupted !== true
+                    ) {
+                        hasPreCompAssistant = true
+                        break
+                    }
+                }
+            }
+            const isUncommittedKeptUser = i >= cutIndex && i > lastCommittedAssistantIndex
+            if (!isUncommittedKeptUser) {
+                applyPendingCompactionRecoveryIfCrossed(
+                    hasPreCompAssistant ? i : undefined,
+                    rawTs,
+                    nextPersistent,
+                    !nextPersistent,
+                )
+            }
+            flushPendingBatch(!nextPersistent)
+            const effTs =
+                rawTs !== undefined
+                    ? (lastStepTs === undefined ? rawTs : Math.max(lastStepTs, rawTs))
+                    : lastStepTs
+            if (!isUncommittedKeptUser && effTs !== undefined) {
+                lastStepTs = effTs
+            }
+            if (!openTurn && postCompactionInheritedTurn) {
+                openTurn = postCompactionInheritedTurn
+                postCompactionInheritedTurn = undefined
+                if (
+                    !isUncommittedKeptUser &&
+                    nextPersistent &&
+                    refreshIntervalMs > 0 &&
+                    effTs !== undefined &&
+                    effTs - openTurn.openTurnStartedAt >= refreshIntervalMs
+                ) {
+                    openTurn.openTurnStartedAt = effTs
+                }
+            } else if (!openTurn) {
+                if (rawTs !== undefined) {
+                    const persistedKept = persistedKeptTurnAnchors.get(entry.id)
+                    let baseAnchor =
+                        persistedKept !== undefined ? Math.max(rawTs, persistedKept) : rawTs
+                    if (
+                        !isUncommittedKeptUser &&
+                        nextPersistent &&
+                        refreshIntervalMs > 0 &&
+                        effTs !== undefined &&
+                        effTs - baseAnchor >= refreshIntervalMs
+                    ) {
+                        baseAnchor = effTs
+                    }
+                    openTurn = {
+                        openTurnId: entry.id,
+                        openTurnStartedAt: baseAnchor,
+                    }
+                }
+            } else if (
+                !isUncommittedKeptUser &&
+                nextPersistent &&
+                refreshIntervalMs > 0 &&
+                effTs !== undefined &&
+                effTs - openTurn.openTurnStartedAt >= refreshIntervalMs
+            ) {
+                openTurn.openTurnStartedAt = effTs
+            }
+            segmentPersistent = nextPersistent
+            trackerPersistentActive = nextPersistent
+            continue
+        }
+
+        if (entry.kind === 'assistant') {
+            hasPriorResponse = true
+            const rawTs = isValidOpenTurnEpochMs(entry.createdAt)
+                ? Math.floor(entry.createdAt)
+                : undefined
+            if (
+                entry.interrupted === true ||
+                entry.status === 'error' ||
+                entry.status === 'aborted' ||
+                entry.stopReason === 'error' ||
+                entry.stopReason === 'aborted'
+            ) {
+                applyPendingCompactionRecoveryIfCrossed(i, rawTs, segmentPersistent, false)
+                flushPendingBatch(false)
+                openTurn = undefined
+                postCompactionInheritedTurn = undefined
+                continue
+            }
+            if (entry.status !== 'done') {
+                continue
+            }
+            const nextPersistent = entry.reasoningEffort
+                ? isPersistentEffortForCompaction(entry.reasoningEffort, model)
+                : segmentPersistent
+            const preCheckBoundary =
+                nextPersistent !== segmentPersistent || nextPersistent !== trackerPersistentActive
+            applyPendingCompactionRecoveryIfCrossed(i, rawTs, nextPersistent, preCheckBoundary)
+            const assistantEmitsBoundary =
+                nextPersistent !== segmentPersistent || nextPersistent !== trackerPersistentActive
+            flushPendingBatch(assistantEmitsBoundary)
+            let justInheritedPostCompaction = false
+            if (!openTurn && postCompactionInheritedTurn) {
+                openTurn = postCompactionInheritedTurn
+                postCompactionInheritedTurn = undefined
+                justInheritedPostCompaction = true
+            }
+            const preAssistantTs = justInheritedPostCompaction ? lastStepTs : (lastStepTs ?? rawTs)
+            if (
+                openTurn &&
+                assistantEmitsBoundary &&
+                nextPersistent &&
+                refreshIntervalMs > 0 &&
+                preAssistantTs !== undefined &&
+                preAssistantTs - openTurn.openTurnStartedAt >= refreshIntervalMs
+            ) {
+                openTurn.openTurnStartedAt = preAssistantTs
+            }
+            segmentPersistent = nextPersistent
+            trackerPersistentActive = nextPersistent
+            if (rawTs !== undefined) {
+                lastStepTs = lastStepTs === undefined ? rawTs : Math.max(lastStepTs, rawTs)
+            }
+            let hasToolCall = false
+            let allResolved = true
+            for (const block of entry.content) {
+                if (block.type !== 'toolCall') continue
+                hasToolCall = true
+                const lastResultIdx =
+                    lastResultIndexByCallId.get(normalizeCompactionToolCallId(block.id)) ?? -1
+                if (lastResultIdx <= i) {
+                    allResolved = false
+                    break
+                }
+            }
+            if (!hasToolCall || !allResolved) {
+                openTurn = undefined
+            }
+        }
+    }
+
+    const currentPersistent =
+        fallbackReasoningEffort !== undefined
+            ? isPersistentEffortForCompaction(fallbackReasoningEffort, model)
+            : segmentPersistent
+    const tailEmitsBoundary =
+        currentPersistent !== segmentPersistent || currentPersistent !== trackerPersistentActive
+    flushPendingBatch(tailEmitsBoundary)
+    if (
+        pendingCompactionLastKeptIdx !== undefined
+            ? lastCommittedAssistantIndex > pendingCompactionLastKeptIdx
+            : lastCommittedAssistantIndex >= 0
+    ) {
+        applyPendingCompactionRecoveryIfCrossed(
+            undefined,
+            undefined,
+            currentPersistent,
+            tailEmitsBoundary,
+        )
+    }
+    if (!openTurn && postCompactionInheritedTurn) {
+        openTurn = postCompactionInheritedTurn
+        postCompactionInheritedTurn = undefined
+    }
+    return openTurn
 }
 
 /**

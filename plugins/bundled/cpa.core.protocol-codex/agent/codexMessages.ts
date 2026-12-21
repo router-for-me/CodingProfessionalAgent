@@ -12,6 +12,16 @@ import type {
     ToolResultEntry,
     UserEntry,
 } from '@cpa/plugin-api'
+import {
+    PersistentContextTracker,
+    formatPersistentBoundaryKey,
+    isPersistentReasoningEffort,
+    isValidPersistentTimestampMs,
+    modelSupportsPersistentReasoning,
+    parsePersistentBoundaryKey,
+    toCodexWireReasoningEffort,
+    type PersistentSessionState,
+} from './persistentMode'
 import type {
     CodexAssistantMessageItem,
     CodexFunctionCallItem,
@@ -609,6 +619,12 @@ function hashId(value: string): string {
 export interface ConvertConversationOptions {
     baseReasoningEffort?: string
     targetReasoningEffort?: string
+    toolNames?: ReadonlySet<string>
+    isSubAgent?: boolean
+    isSummaryRequest?: boolean
+    persistentSessionState?: PersistentSessionState
+    persistentInstructionSnapshots?: Map<string, string | null>
+    recordPersistentInstructionSnapshots?: boolean
 }
 
 export function supportsConfigurationUpdate(model: ModelCatalogEntry): boolean {
@@ -623,7 +639,9 @@ export function mapEffortToRequestValue(
     if (!value) return undefined
     const levels = model.reasoningLevels
     const normalized = value.toLowerCase()
-    if (!levels?.length) return value
+    if (!levels?.length) {
+        return isPersistentReasoningEffort(normalized) ? undefined : value
+    }
     return (levels.find((level) => level.id === value || level.requestValue === value) ??
         levels.find((level) =>
             level.id.toLowerCase() === normalized || level.requestValue.toLowerCase() === normalized,
@@ -637,15 +655,17 @@ function normalizeReasoningEffort(effort: string | undefined): string | undefine
 function appendConfigurationUpdate(
     input: CodexInputItem[],
     effort: string,
+    allowCoalesce = true,
 ): void {
-    const lastItem = input[input.length - 1]
+    const wireEffort = toCodexWireReasoningEffort(effort) ?? effort
+    const lastItem = allowCoalesce ? input[input.length - 1] : undefined
     if (lastItem && 'type' in lastItem && lastItem.type === 'configuration_update') {
-        lastItem.reasoning.effort = effort
+        lastItem.reasoning.effort = wireEffort
         return
     }
     input.push({
         type: 'configuration_update',
-        reasoning: { effort },
+        reasoning: { effort: wireEffort },
     })
 }
 
@@ -662,33 +682,522 @@ export function convertConversationToCodexInput(
     const plan = buildConversionPlan(entries)
 
     const canUpdateConfiguration = supportsConfigurationUpdate(model)
-    const normalizedBaseEffort = normalizeReasoningEffort(
-        mapEffortToRequestValue(options?.baseReasoningEffort, model),
-    )
+    const mappedBaseEffort = mapEffortToRequestValue(options?.baseReasoningEffort, model)
+    const normalizedBaseEffort = normalizeReasoningEffort(mappedBaseEffort)
     const targetEffort = mapEffortToRequestValue(options?.targetReasoningEffort, model)
 
     let currentEffectiveEffort: string | undefined = normalizedBaseEffort
+    let currentLogicalEffort: string | undefined = mappedBaseEffort
     let needsCompactionRefresh = false
 
     // If base effort is still unknown, infer it from the first recorded turn.
     if (!currentEffectiveEffort && canUpdateConfiguration) {
         for (const e of entries) {
             if (e.kind !== 'user' && e.kind !== 'assistant') continue
-            const entryEffort = normalizeReasoningEffort(
-                mapEffortToRequestValue(e.reasoningEffort, model),
-            )
+            const mappedEntryEffort = mapEffortToRequestValue(e.reasoningEffort, model)
+            const entryEffort = normalizeReasoningEffort(mappedEntryEffort)
             if (entryEffort) {
                 currentEffectiveEffort = entryEffort
+                currentLogicalEffort = mappedEntryEffort
                 break
             }
         }
     }
 
+    const sessionState = options?.persistentSessionState
+    const recordSnapshots =
+        !options?.isSummaryRequest && options?.recordPersistentInstructionSnapshots !== false
+    const supportsPersistent = modelSupportsPersistentReasoning(model)
+    if (
+        supportsPersistent &&
+        sessionState &&
+        recordSnapshots &&
+        (sessionState.seenEntryIds.size > 0 ||
+            sessionState.boundaries.size > 0 ||
+            sessionState.turnBudgetAnchors.size > 0 ||
+            sessionState.liveBoundaryEfforts.size > 0 ||
+            sessionState.lastOpenTurn !== null ||
+            Boolean(sessionState.lastTailEffort))
+    ) {
+        const sharesEntryIds = entries.some(
+            (e) => Boolean(e?.id) && sessionState.seenEntryIds.has(e.id),
+        )
+        const sharesCompactedOpenTurn = entries.some(
+            (e) =>
+                e?.kind === 'compaction' &&
+                typeof e.openTurnId === 'string' &&
+                e.openTurnId.length > 0 &&
+                (sessionState.turnBudgetAnchors.has(e.openTurnId) ||
+                    sessionState.lastOpenTurn?.turnId === e.openTurnId),
+        )
+        if (!sharesEntryIds && !sharesCompactedOpenTurn) {
+            // Conversation history for this sessionId was cleared, replaced, or fully compacted with no shared open turn.
+            sessionState.boundaries.clear()
+            sessionState.turnBudgetAnchors.clear()
+            sessionState.seenEntryIds.clear()
+            sessionState.liveBoundaryEfforts.clear()
+            sessionState.lastOpenTurn = null
+            sessionState.pendingLiveTurnAnchor = null
+            sessionState.lastTailEffort = null
+        }
+    } else if (!supportsPersistent && sessionState && recordSnapshots) {
+        sessionState.pendingLiveTurnAnchor = null
+        sessionState.lastTailEffort = null
+        sessionState.liveBoundaryEfforts.clear()
+    }
+
+    let lastCommittedEntryIndex = -1
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const candidate = entries[i]
+        if (
+            (candidate?.kind === 'assistant' && isReplayableAssistant(candidate)) ||
+            candidate?.kind === 'compaction'
+        ) {
+            lastCommittedEntryIndex = i
+            break
+        }
+    }
+
+    const resolveEntryCompactionLastKeptIndex = (
+        compIndex: number,
+        lastKeptId: string | undefined,
+    ): number | undefined => {
+        if (!lastKeptId) return undefined
+        for (let k = compIndex + 1; k < entries.length; k += 1) {
+            const candidate = entries[k]
+            if (!candidate) continue
+            if (candidate.kind === 'compaction') break
+            if (candidate.id === lastKeptId) return k
+        }
+        return undefined
+    }
+
+    const checkEntryInPreCompactionTail = (
+        entryIndex: number,
+        entryTs: number | undefined,
+        compTs: number | undefined,
+        lastKeptIdx: number | undefined,
+    ): boolean => {
+        if (compTs === undefined && lastKeptIdx === undefined) return false
+        if (lastKeptIdx !== undefined) {
+            return entryIndex <= lastKeptIdx
+        }
+        return entryTs !== undefined && compTs !== undefined && entryTs < compTs
+    }
+
+    const hasCommittedPostCompactionResponse = (
+        compIndex: number,
+        compTs: number | undefined,
+        lastKeptIdx: number | undefined,
+    ): boolean => {
+        for (let k = compIndex + 1; k < entries.length; k += 1) {
+            const candidate = entries[k]
+            if (!candidate) continue
+            if (candidate.kind === 'compaction') return true
+            if (candidate.kind === 'assistant' && isReplayableAssistant(candidate)) {
+                const ts = isValidPersistentTimestampMs(candidate.createdAt)
+                    ? Math.floor(candidate.createdAt)
+                    : undefined
+                if (!checkEntryInPreCompactionTail(k, ts, compTs, lastKeptIdx)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    if (supportsPersistent && sessionState && recordSnapshots) {
+        const pending = sessionState.pendingLiveTurnAnchor
+        if (pending) {
+            const anchorIdx = entries.findIndex((e) => e?.id === pending.anchorAfterEntryId)
+            const compIdx =
+                pending.compactionEpochId !== undefined
+                    ? entries.findIndex(
+                          (e) => e?.kind === 'compaction' && e.id === pending.compactionEpochId,
+                      )
+                    : -1
+            let committedViaEntry = anchorIdx >= 0 && anchorIdx <= lastCommittedEntryIndex
+            if (pending.compactionEpochId !== undefined) {
+                if (compIdx < 0) {
+                    committedViaEntry = false
+                } else {
+                    const compEntry = entries[compIdx] as CompactionEntry
+                    const compTs = isValidPersistentTimestampMs(compEntry.createdAt)
+                        ? Math.floor(compEntry.createdAt)
+                        : undefined
+                    const lastKeptIdx = resolveEntryCompactionLastKeptIndex(
+                        compIdx,
+                        compEntry.lastKeptEntryId,
+                    )
+                    const anchorRawTs =
+                        anchorIdx >= 0 && isValidPersistentTimestampMs(entries[anchorIdx]?.createdAt)
+                            ? Math.floor(entries[anchorIdx]!.createdAt)
+                            : undefined
+                    const anchorInPreCompTail =
+                        anchorIdx <= compIdx ||
+                        checkEntryInPreCompactionTail(anchorIdx, anchorRawTs, compTs, lastKeptIdx)
+                    if (anchorInPreCompTail) {
+                        committedViaEntry = hasCommittedPostCompactionResponse(
+                            compIdx,
+                            compTs,
+                            lastKeptIdx,
+                        )
+                    }
+                }
+            }
+            const committedViaCompaction =
+                (anchorIdx < 0 || (pending.compactionEpochId !== undefined && compIdx < 0)) &&
+                entries.some(
+                    (e) =>
+                        e?.kind === 'compaction' &&
+                        e.openTurnId === pending.turnId &&
+                        e.id !== pending.compactionEpochId &&
+                        typeof e.openTurnStartedAt === 'number' &&
+                        e.openTurnStartedAt >= pending.budgetAnchorMs,
+                )
+            if (committedViaEntry || committedViaCompaction) {
+                const existing = sessionState.turnBudgetAnchors.get(pending.turnId)
+                if (existing === undefined || pending.budgetAnchorMs > existing) {
+                    sessionState.turnBudgetAnchors.set(pending.turnId, pending.budgetAnchorMs)
+                }
+                sessionState.lastOpenTurn = {
+                    turnId: pending.turnId,
+                    budgetAnchorMs:
+                        sessionState.turnBudgetAnchors.get(pending.turnId) ??
+                        pending.budgetAnchorMs,
+                }
+            }
+            sessionState.pendingLiveTurnAnchor = null
+        }
+    }
+
+    const persistentTracker = new PersistentContextTracker({
+        model,
+        toolNames: options?.toolNames,
+        isSubAgent: options?.isSubAgent,
+        sessionState,
+        instructionSnapshots: options?.persistentInstructionSnapshots,
+        recordSnapshots,
+    })
+
     let hasPriorResponse = false
+    let inOpenUserTurn = false
+    let currentOpenTurnId: string | undefined
+    let postCompactionTurnAnchor:
+        | { turnId?: string; budgetAnchorMs?: number }
+        | undefined
+    const persistedKeptTurnAnchorByTurnId = new Map<string, number>()
+    let lastBoundaryAnchorId = 'start'
+    let activeCompactionId: string | undefined
+    let activeCompactionTimestampMs: number | undefined
+    let activeCompactionLastKeptIndex: number | undefined
+    let activeCompactionHasCommittedResponse = true
+    let activeCompactionRecoveryIsPersistent = true
+    let lastPreCompactionStepTs: number | undefined
+    let lastEmittedTimestampMs: number | undefined
+
+    const resolveCompactionLastKeptIndex = resolveEntryCompactionLastKeptIndex
+
+    const isSummaryReq = Boolean(options?.isSummaryRequest)
+    const effectiveInputEnd =
+        isSummaryReq && entries.length > 0 ? entries.length - 1 : entries.length
+
+    const isEntryInPreCompactionTail = (
+        entryIndex: number,
+        entryTs: number | undefined,
+        compTs: number | undefined = activeCompactionTimestampMs,
+        lastKeptIdx: number | undefined = activeCompactionLastKeptIndex,
+    ): boolean => checkEntryInPreCompactionTail(entryIndex, entryTs, compTs, lastKeptIdx)
+
+    const hasPreCompactionAssistantAfter = (
+        userIndex: number,
+        compTs: number | undefined = activeCompactionTimestampMs,
+        lastKeptIdx: number | undefined = activeCompactionLastKeptIndex,
+    ): boolean => {
+        if (compTs === undefined && lastKeptIdx === undefined) return false
+        for (let m = userIndex + 1; m < effectiveInputEnd; m += 1) {
+            const cand = entries[m]
+            if (!cand || cand.kind === 'compaction') break
+            const candTs = isValidPersistentTimestampMs(cand.createdAt)
+                ? Math.floor(cand.createdAt)
+                : undefined
+            if (!checkEntryInPreCompactionTail(m, candTs, compTs, lastKeptIdx)) {
+                break
+            }
+            if (cand.kind === 'assistant' && isReplayableAssistant(cand)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    const scopedBoundaryKey = (rawKey: string): string =>
+        formatPersistentBoundaryKey(rawKey, activeCompactionId)
+
+    const resolveSummaryEpochWarmEffort = (
+        compactionEpochId: string | undefined = activeCompactionId,
+    ): string | undefined => {
+        if (!isSummaryReq || !sessionState?.lastTailEffort) return undefined
+        const parsed = parsePersistentBoundaryKey(sessionState.lastTailEffort.boundaryKey)
+        if (parsed.compactionEpochId !== compactionEpochId) return undefined
+        const mapped = mapEffortToRequestValue(sessionState.lastTailEffort.logicalEffort, model)
+        if (isPersistentReasoningEffort(mapped) && !supportsPersistent) {
+            return undefined
+        }
+        return mapped
+    }
+    let pendingToolBatchTimestampMs: number | undefined
+    let pendingToolBatchLastId: string | undefined
+    let pendingToolBatchIsLive = false
+
+    const advanceEmittedTimestamp = (ts: number | undefined): number | undefined => {
+        if (isValidPersistentTimestampMs(ts)) {
+            const safeTs = Math.floor(ts)
+            lastEmittedTimestampMs =
+                lastEmittedTimestampMs === undefined
+                    ? safeTs
+                    : Math.max(lastEmittedTimestampMs, safeTs)
+        }
+        return lastEmittedTimestampMs
+    }
+
+    const clampSummaryEffort = (effort: string | undefined): string | undefined => {
+        if (!options?.isSummaryRequest) return effort
+        const mapped = mapEffortToRequestValue(effort, model) ?? effort
+        return isPersistentReasoningEffort(mapped) || isPersistentReasoningEffort(effort)
+            ? undefined
+            : effort
+    }
+
+    const flushCompletedToolBatch = (
+        forceLiveTail?: boolean,
+        skipTrackerEmission = false,
+    ): void => {
+        if (pendingToolBatchTimestampMs === undefined) return
+        const batchTs = pendingToolBatchTimestampMs
+        const batchKey = pendingToolBatchLastId
+            ? scopedBoundaryKey(`batch:${pendingToolBatchLastId}`)
+            : undefined
+        const isLiveBatch = forceLiveTail ?? pendingToolBatchIsLive
+        pendingToolBatchTimestampMs = undefined
+        pendingToolBatchLastId = undefined
+        pendingToolBatchIsLive = false
+        advanceEmittedTimestamp(batchTs)
+        if (skipTrackerEmission) {
+            persistentTracker.recordSkippedToolBatch(batchKey)
+        } else {
+            persistentTracker.applyCompletedToolBatch(input, batchTs, batchKey, isLiveBatch)
+        }
+    }
+
+    /**
+     * Reconstruct pre-compaction deadline renewals from retained turn entries when
+     * in-memory PersistentSessionState is empty (e.g. after app restart or cache eviction).
+     */
+    const reconstructPreCompactionTurnAnchor = (
+        scanStartIndex: number,
+        initialAnchorMs: number,
+        initialPersistent: boolean,
+    ): number => {
+        if (activeCompactionTimestampMs === undefined || initialAnchorMs >= activeCompactionTimestampMs) {
+            return initialAnchorMs
+        }
+        const budget = persistentTracker.getEffectiveTurnBudget()
+        if (!budget || budget.refreshIntervalSeconds <= 0) {
+            return initialAnchorMs
+        }
+        const refreshMs = budget.refreshIntervalSeconds * 1000
+        let anchorMs = initialAnchorMs
+        let lastStepTs = initialAnchorMs
+        let segmentPersistent = initialPersistent
+        let batchTs: number | undefined
+        let lastPreCompactionAssistantOpen = true
+
+        const flushBatch = (skip: boolean): void => {
+            if (batchTs === undefined) return
+            lastStepTs = Math.max(lastStepTs, batchTs)
+            if (!skip && segmentPersistent && batchTs - anchorMs >= refreshMs) {
+                anchorMs = batchTs
+            }
+            batchTs = undefined
+        }
+
+        for (let k = scanStartIndex; k < effectiveInputEnd; k += 1) {
+            const candidate = entries[k]
+            if (!candidate || candidate.kind === 'compaction') {
+                flushBatch(false)
+                break
+            }
+            if (candidate.kind === 'toolResult') {
+                if (!plan.assignedResultEntryIndexes.has(k)) continue
+                const norm = codexCallId(candidate.toolCallId)
+                if (plan.assignedResultByNormalized.get(norm) !== k) continue
+                if (!lastPreCompactionAssistantOpen) break
+                const ts = isValidPersistentTimestampMs(candidate.createdAt)
+                    ? Math.floor(candidate.createdAt)
+                    : undefined
+                if (isEntryInPreCompactionTail(k, ts)) {
+                    if (ts !== undefined) {
+                        batchTs = batchTs === undefined ? ts : Math.max(batchTs, ts)
+                    }
+                } else {
+                    flushBatch(false)
+                    break
+                }
+                continue
+            }
+            if (candidate.kind === 'user') {
+                const steerTs = isValidPersistentTimestampMs(candidate.createdAt)
+                    ? Math.floor(candidate.createdAt)
+                    : undefined
+                const steerEffort =
+                    effortForUser(candidate, k) ??
+                    (segmentPersistent
+                        ? 'persistent'
+                        : (isSummaryReq ? currentLogicalEffort : targetEffort))
+                const nextPersistent = isPersistentReasoningEffort(steerEffort)
+                if (!isEntryInPreCompactionTail(k, steerTs) || !hasPreCompactionAssistantAfter(k)) {
+                    flushBatch(!nextPersistent)
+                    break
+                }
+                flushBatch(!nextPersistent)
+                if (steerTs !== undefined) {
+                    const effSteerTs = Math.max(lastStepTs, steerTs)
+                    lastStepTs = effSteerTs
+                    if (nextPersistent && effSteerTs - anchorMs >= refreshMs) {
+                        anchorMs = effSteerTs
+                    }
+                }
+                segmentPersistent = nextPersistent
+                continue
+            }
+            if (candidate.kind === 'assistant') {
+                if (!isReplayableAssistant(candidate)) {
+                    if (
+                        candidate.status === 'error' ||
+                        candidate.status === 'aborted' ||
+                        candidate.stopReason === 'error' ||
+                        candidate.stopReason === 'aborted'
+                    ) {
+                        flushBatch(false)
+                        break
+                    }
+                    continue
+                }
+                const asstTs = isValidPersistentTimestampMs(candidate.createdAt)
+                    ? Math.floor(candidate.createdAt)
+                    : undefined
+                const asstEffort = mapEffortToRequestValue(candidate.reasoningEffort, model)
+                const nextPersistent = asstEffort
+                    ? isPersistentReasoningEffort(asstEffort)
+                    : segmentPersistent
+                if (!isEntryInPreCompactionTail(k, asstTs)) {
+                    flushBatch(nextPersistent !== segmentPersistent)
+                    break
+                }
+                const skipPreAssistantBatch = nextPersistent !== segmentPersistent
+                flushBatch(skipPreAssistantBatch)
+                const preAssistantTs = lastStepTs ?? asstTs
+                if (
+                    nextPersistent &&
+                    preAssistantTs !== undefined &&
+                    preAssistantTs - anchorMs >= refreshMs
+                ) {
+                    anchorMs = preAssistantTs
+                }
+                segmentPersistent = nextPersistent
+                if (asstTs !== undefined) {
+                    lastStepTs = Math.max(lastStepTs, asstTs)
+                }
+                const hasCalls = candidate.content.some((b) => b.type === 'toolCall')
+                let missingRes = false
+                if (hasCalls) {
+                    for (let bi = 0; bi < candidate.content.length; bi += 1) {
+                        const b = candidate.content[bi]
+                        if (!b || b.type !== 'toolCall') continue
+                        const sel = plan.selectedByBlockKey.get(blockKey(k, bi))
+                        if (sel && !plan.assignedResultByNormalized.has(sel.normalized)) {
+                            missingRes = true
+                            break
+                        }
+                    }
+                }
+                const remainsOpen = hasCalls && !candidate.interrupted && !missingRes
+                lastPreCompactionAssistantOpen = remainsOpen
+                if (!remainsOpen) {
+                    break
+                }
+            }
+        }
+
+        const effectiveTailEffort = isSummaryReq
+            ? resolveSummaryEpochWarmEffort()
+            : clampSummaryEffort(targetEffort)
+        const tailPersistent =
+            effectiveTailEffort !== undefined
+                ? isPersistentReasoningEffort(effectiveTailEffort)
+                : segmentPersistent
+        flushBatch(tailPersistent !== segmentPersistent)
+        return anchorMs
+    }
+
+    const resolvePostCompactionInheritance = (
+        fallbackTurnId: string,
+        scanStartIndex?: number,
+        initialPersistent = false,
+    ): { turnId: string; budgetAnchorMs?: number } | undefined => {
+        if (inOpenUserTurn || !postCompactionTurnAnchor) return undefined
+        const explicitTurnId = postCompactionTurnAnchor.turnId
+        const inheritedTurnId =
+            explicitTurnId ?? persistentTracker.getRecordedOpenTurnId() ?? fallbackTurnId
+        const recordedAnchorMs = explicitTurnId
+            ? persistentTracker.getRecordedTurnBudgetAnchor(explicitTurnId)
+            : persistentTracker.getRecordedTurnBudgetAnchor(undefined)
+        const persistedCompAnchorMs = postCompactionTurnAnchor.budgetAnchorMs
+        const committedBaseAnchorMs =
+            recordedAnchorMs !== undefined && persistedCompAnchorMs !== undefined
+                ? Math.max(recordedAnchorMs, persistedCompAnchorMs)
+                : (recordedAnchorMs ?? persistedCompAnchorMs)
+        let inheritedAnchorMs = committedBaseAnchorMs
+        if (inheritedAnchorMs !== undefined && scanStartIndex !== undefined) {
+            inheritedAnchorMs = Math.max(
+                inheritedAnchorMs,
+                reconstructPreCompactionTurnAnchor(
+                    scanStartIndex,
+                    inheritedAnchorMs,
+                    initialPersistent,
+                ),
+            )
+        }
+        persistentTracker.seedOpenTurnAnchor(inheritedTurnId, inheritedAnchorMs)
+        const anchorToPersist =
+            activeCompactionId === undefined || activeCompactionHasCommittedResponse
+                ? inheritedAnchorMs
+                : committedBaseAnchorMs
+        if (supportsPersistent && sessionState && recordSnapshots && anchorToPersist !== undefined) {
+            const existing = sessionState.turnBudgetAnchors.get(inheritedTurnId)
+            if (existing === undefined || anchorToPersist > existing) {
+                sessionState.turnBudgetAnchors.set(inheritedTurnId, anchorToPersist)
+            }
+            sessionState.lastOpenTurn = {
+                turnId: inheritedTurnId,
+                budgetAnchorMs:
+                    sessionState.turnBudgetAnchors.get(inheritedTurnId) ?? anchorToPersist,
+            }
+        }
+        return {
+            turnId: inheritedTurnId,
+            budgetAnchorMs: inheritedAnchorMs,
+        }
+    }
+
     const effortForUser = (entry: UserEntry, index: number): string | undefined => {
         const recordedEffort = mapEffortToRequestValue(entry.reasoningEffort, model)
+        if (isSummaryReq && index === entries.length - 1) {
+            return clampSummaryEffort(targetEffort ?? recordedEffort)
+        }
         let hasLaterUser = false
-        for (let nextIndex = index + 1; nextIndex < entries.length; nextIndex += 1) {
+        for (let nextIndex = index + 1; nextIndex < effectiveInputEnd; nextIndex += 1) {
             const next = entries[nextIndex]
             if (!next || next.kind === 'toolResult') continue
             if (next.kind === 'user') {
@@ -702,22 +1211,134 @@ export function convertConversationToCodexInput(
             }
             return recordedEffort
         }
+        if (isSummaryReq) {
+            const recordedBoundaryEffort = mapEffortToRequestValue(
+                persistentTracker.getRecordedBoundaryLogicalEffort(
+                    scopedBoundaryKey(`user:${entry.id}`),
+                ),
+                model,
+            )
+            return recordedBoundaryEffort ?? recordedEffort
+        }
         return hasPriorResponse || index === entries.length - 1
             ? targetEffort ?? recordedEffort
             : recordedEffort
     }
 
-    const applyReasoningEffort = (effort: string | undefined): void => {
-        if (!canUpdateConfiguration || !effort) return
+    const resolvePostCompactionRecoveryPersistent = (
+        compIndex: number,
+        compTs: number | undefined,
+        lastKeptIdx: number | undefined,
+    ): boolean => {
+        let sawPreCompactionStep = false
+        let lastPreCompactionPersistent = isPersistentReasoningEffort(currentLogicalEffort)
+        let foundPostCompactionStep = false
+        let firstPostCompactionPersistent = false
+
+        for (let k = compIndex + 1; k < effectiveInputEnd; k += 1) {
+            const candidate = entries[k]
+            if (!candidate) continue
+            if (candidate.kind === 'compaction') break
+            if (candidate.kind === 'user') {
+                const ts = isValidPersistentTimestampMs(candidate.createdAt)
+                    ? Math.floor(candidate.createdAt)
+                    : undefined
+                const uEffort = effortForUser(candidate, k)
+                const fallbackStepEffort =
+                    sawPreCompactionStep && lastPreCompactionPersistent
+                        ? 'persistent'
+                        : (isSummaryReq
+                              ? (resolveSummaryEpochWarmEffort() ?? currentLogicalEffort)
+                              : clampSummaryEffort(targetEffort))
+                const stepPersistent = isPersistentReasoningEffort(uEffort ?? fallbackStepEffort)
+                if (
+                    !foundPostCompactionStep &&
+                    isEntryInPreCompactionTail(k, ts, compTs, lastKeptIdx) &&
+                    hasPreCompactionAssistantAfter(k, compTs, lastKeptIdx)
+                ) {
+                    sawPreCompactionStep = true
+                    lastPreCompactionPersistent = stepPersistent
+                    continue
+                }
+                foundPostCompactionStep = true
+                firstPostCompactionPersistent = stepPersistent
+                break
+            }
+            if (candidate.kind === 'assistant') {
+                if (!isReplayableAssistant(candidate)) continue
+                const ts = isValidPersistentTimestampMs(candidate.createdAt)
+                    ? Math.floor(candidate.createdAt)
+                    : undefined
+                const aEffort = mapEffortToRequestValue(candidate.reasoningEffort, model)
+                const stepPersistent = aEffort
+                    ? isPersistentReasoningEffort(aEffort)
+                    : lastPreCompactionPersistent
+                if (
+                    !foundPostCompactionStep &&
+                    isEntryInPreCompactionTail(k, ts, compTs, lastKeptIdx)
+                ) {
+                    sawPreCompactionStep = true
+                    lastPreCompactionPersistent = stepPersistent
+                    continue
+                }
+                foundPostCompactionStep = true
+                firstPostCompactionPersistent = stepPersistent
+                break
+            }
+        }
+
+        const summaryWarmEffort = isSummaryReq ? resolveSummaryEpochWarmEffort() : undefined
+        const postPersistent = foundPostCompactionStep
+            ? firstPostCompactionPersistent
+            : (isSummaryReq
+                  ? (summaryWarmEffort !== undefined
+                        ? isPersistentReasoningEffort(summaryWarmEffort)
+                        : lastPreCompactionPersistent)
+                  : isPersistentReasoningEffort(clampSummaryEffort(targetEffort)))
+        return sawPreCompactionStep
+            ? (lastPreCompactionPersistent && postPersistent)
+            : postPersistent
+    }
+
+    const willReasoningEffortChange = (effort: string | undefined): boolean => {
+        if (!effort) return false
         const normalizedEffort = normalizeReasoningEffort(effort)
-        if (!normalizedEffort) return
+        if (!normalizedEffort) return false
+        if (!canUpdateConfiguration) {
+            return normalizedEffort !== normalizeReasoningEffort(currentLogicalEffort)
+        }
+        if (currentEffectiveEffort === undefined) {
+            return false
+        }
+        return normalizedEffort !== currentEffectiveEffort || needsCompactionRefresh
+    }
+
+    const applyReasoningEffort = (
+        effort: string | undefined,
+        allowCoalesce = true,
+    ): boolean => {
+        if (!effort) return false
+        const normalizedEffort = normalizeReasoningEffort(effort)
+        if (!normalizedEffort) return false
+        if (!canUpdateConfiguration) {
+            const changed = normalizedEffort !== normalizeReasoningEffort(currentLogicalEffort)
+            currentLogicalEffort = effort
+            return changed
+        }
         if (currentEffectiveEffort === undefined) {
             currentEffectiveEffort = normalizedEffort
-        } else if (normalizedEffort !== currentEffectiveEffort || needsCompactionRefresh) {
-            appendConfigurationUpdate(input, effort)
-            currentEffectiveEffort = normalizedEffort
-            needsCompactionRefresh = false
+            currentLogicalEffort = effort
+            return false
         }
+        if (normalizedEffort !== currentEffectiveEffort || needsCompactionRefresh) {
+            appendConfigurationUpdate(input, effort, allowCoalesce)
+            currentEffectiveEffort = normalizedEffort
+            currentLogicalEffort = effort
+            needsCompactionRefresh = false
+            return true
+        }
+        currentLogicalEffort = effort
+        return false
     }
 
     for (let index = 0; index < entries.length; index += 1) {
@@ -728,21 +1349,310 @@ export function convertConversationToCodexInput(
             const item = convertUserEntry(entry, model)
             if (!item) continue
 
-            applyReasoningEffort(effortForUser(entry, index))
+            const isUncommittedCompactionUser =
+                activeCompactionId !== undefined && !activeCompactionHasCommittedResponse
+            const isLiveUserEntry = isSummaryReq
+                ? index === entries.length - 1
+                : (index > lastCommittedEntryIndex || isUncommittedCompactionUser)
+            if (isLiveUserEntry) {
+                persistentTracker.clearUncommittedBoundary(
+                    scopedBoundaryKey(`after:${lastBoundaryAnchorId}`),
+                )
+            }
+            const rawUserEffort = effortForUser(entry, index)
+            const isTrailingSummaryTurn = isSummaryReq && index === entries.length - 1
+            if (isTrailingSummaryTurn) {
+                const priorTailKey = scopedBoundaryKey(`after:${lastBoundaryAnchorId}`)
+                const priorTailSnap = persistentTracker.getRecordedBoundarySnapshot(priorTailKey)
+                const priorTailEffort = mapEffortToRequestValue(
+                    persistentTracker.getRecordedBoundaryLogicalEffort(priorTailKey),
+                    model,
+                )
+                const priorEffectiveCandidate = priorTailEffort ?? currentLogicalEffort
+                const priorWillChange = willReasoningEffortChange(priorTailEffort)
+                const priorNeedsSync =
+                    Boolean(priorTailSnap) ||
+                    persistentTracker.needsSyncForEffort(priorEffectiveCandidate, priorTailKey)
+                if (priorWillChange || priorNeedsSync) {
+                    flushCompletedToolBatch(false, true)
+                    const priorChanged = applyReasoningEffort(priorTailEffort)
+                    if (priorChanged || priorNeedsSync) {
+                        const inheritedPrior = resolvePostCompactionInheritance(priorTailKey)
+                        if (inheritedPrior) {
+                            currentOpenTurnId = inheritedPrior.turnId
+                        }
+                        persistentTracker.applyEffortBoundary(
+                            input,
+                            priorTailEffort ?? currentLogicalEffort,
+                            lastEmittedTimestampMs,
+                            {
+                                isNewUserTurn: false,
+                                turnId: currentOpenTurnId ?? priorTailKey,
+                                boundaryKey: priorTailKey,
+                                budgetAnchorTimestampMs: inheritedPrior?.budgetAnchorMs,
+                                isLiveTail: false,
+                            },
+                        )
+                    }
+                }
+            }
+            const resolvedUserEffort = isTrailingSummaryTurn
+                ? clampSummaryEffort(rawUserEffort)
+                : rawUserEffort
+            const clampedTargetEffort = clampSummaryEffort(targetEffort)
+            const preFlushEffortCandidate = isTrailingSummaryTurn
+                ? currentLogicalEffort
+                : isSummaryReq
+                  ? (resolvedUserEffort ?? currentLogicalEffort)
+                  : (resolvedUserEffort ?? currentLogicalEffort ?? clampedTargetEffort)
+            const skipBatchBeforeUser = !isPersistentReasoningEffort(preFlushEffortCandidate)
+            flushCompletedToolBatch(
+                !isSummaryReq && isLiveUserEntry ? true : undefined,
+                skipBatchBeforeUser,
+            )
+            applyReasoningEffort(resolvedUserEffort, !isTrailingSummaryTurn)
+            const effectiveTurnEffort = isTrailingSummaryTurn
+                ? (resolvedUserEffort ?? clampedTargetEffort)
+                : isSummaryReq
+                  ? (resolvedUserEffort ?? currentLogicalEffort)
+                  : (resolvedUserEffort ?? currentLogicalEffort ?? clampedTargetEffort)
+            if (!isSummaryReq && isLiveUserEntry) {
+                persistentTracker.recordLiveBoundaryEffort(
+                    scopedBoundaryKey(`user:${entry.id}`),
+                    effectiveTurnEffort,
+                )
+            }
+            const inheritedPostCompaction = resolvePostCompactionInheritance(
+                entry.id,
+                index + 1,
+                isPersistentReasoningEffort(effectiveTurnEffort),
+            )
+            const continuesPostCompactionOpenTurn = inheritedPostCompaction !== undefined
+            const isNewUserTurn = !inOpenUserTurn && !continuesPostCompactionOpenTurn
+            let budgetAnchorTimestampMs: number | undefined
+            if (inheritedPostCompaction) {
+                currentOpenTurnId = inheritedPostCompaction.turnId
+                budgetAnchorTimestampMs = inheritedPostCompaction.budgetAnchorMs
+                postCompactionTurnAnchor = undefined
+            } else if (isNewUserTurn) {
+                currentOpenTurnId = entry.id
+                postCompactionTurnAnchor = undefined
+                const rawTurnStartMs = isValidPersistentTimestampMs(entry.createdAt)
+                    ? Math.floor(entry.createdAt)
+                    : undefined
+                const recordedTurnAnchor =
+                    activeCompactionId !== undefined
+                        ? persistentTracker.getRecordedTurnBudgetAnchor(entry.id)
+                        : undefined
+                const persistedKeptAnchor =
+                    activeCompactionId !== undefined
+                        ? persistedKeptTurnAnchorByTurnId.get(entry.id)
+                        : undefined
+                let baseAnchorMs = rawTurnStartMs
+                if (recordedTurnAnchor !== undefined) {
+                    baseAnchorMs =
+                        baseAnchorMs !== undefined
+                            ? Math.max(baseAnchorMs, recordedTurnAnchor)
+                            : recordedTurnAnchor
+                }
+                if (persistedKeptAnchor !== undefined) {
+                    baseAnchorMs =
+                        baseAnchorMs !== undefined
+                            ? Math.max(baseAnchorMs, persistedKeptAnchor)
+                            : persistedKeptAnchor
+                }
+                const committedBaseAnchorMs = baseAnchorMs
+                if (baseAnchorMs !== undefined) {
+                    budgetAnchorTimestampMs =
+                        activeCompactionId !== undefined
+                            ? Math.max(
+                                  baseAnchorMs,
+                                  reconstructPreCompactionTurnAnchor(
+                                      index + 1,
+                                      baseAnchorMs,
+                                      isPersistentReasoningEffort(effectiveTurnEffort),
+                                  ),
+                              )
+                            : baseAnchorMs
+                }
+                persistentTracker.seedOpenTurnAnchor(currentOpenTurnId, budgetAnchorTimestampMs)
+                const anchorToPersist =
+                    activeCompactionId === undefined || activeCompactionHasCommittedResponse
+                        ? budgetAnchorTimestampMs
+                        : committedBaseAnchorMs
+                if (
+                    supportsPersistent &&
+                    sessionState &&
+                    recordSnapshots &&
+                    index <= lastCommittedEntryIndex &&
+                    anchorToPersist !== undefined
+                ) {
+                    const existing = sessionState.turnBudgetAnchors.get(currentOpenTurnId)
+                    if (existing === undefined || anchorToPersist > existing) {
+                        sessionState.turnBudgetAnchors.set(
+                            currentOpenTurnId,
+                            anchorToPersist,
+                        )
+                    }
+                    sessionState.lastOpenTurn = {
+                        turnId: currentOpenTurnId,
+                        budgetAnchorMs:
+                            sessionState.turnBudgetAnchors.get(currentOpenTurnId) ??
+                            anchorToPersist,
+                    }
+                }
+            }
+            const userBoundaryKey = scopedBoundaryKey(`user:${entry.id}`)
+            const rawUserTs = isValidPersistentTimestampMs(entry.createdAt)
+                ? Math.floor(entry.createdAt)
+                : undefined
+            let userRenewalCheckTs: number | undefined
+            if (
+                isEntryInPreCompactionTail(index, rawUserTs) &&
+                hasPreCompactionAssistantAfter(index)
+            ) {
+                if (rawUserTs !== undefined) {
+                    lastPreCompactionStepTs =
+                        lastPreCompactionStepTs === undefined
+                            ? rawUserTs
+                            : Math.max(lastPreCompactionStepTs, rawUserTs)
+                }
+                if (!activeCompactionRecoveryIsPersistent) {
+                    userRenewalCheckTs = lastPreCompactionStepTs ?? budgetAnchorTimestampMs ?? rawUserTs
+                }
+            }
+            const effectiveUserTimestampMs =
+                advanceEmittedTimestamp(entry.createdAt) ??
+                (isValidPersistentTimestampMs(entry.createdAt) ? entry.createdAt : undefined)
+            persistentTracker.applyEffortBoundary(
+                input,
+                effectiveTurnEffort,
+                effectiveUserTimestampMs,
+                {
+                    isNewUserTurn,
+                    turnId: currentOpenTurnId ?? entry.id,
+                    boundaryKey: userBoundaryKey,
+                    budgetAnchorTimestampMs,
+                    isLiveTail: isLiveUserEntry,
+                    renewalCheckTimestampMs: userRenewalCheckTs,
+                },
+            )
+            inOpenUserTurn = true
             input.push(item)
+            lastBoundaryAnchorId = entry.id
             continue
         }
 
         if (entry.kind === 'assistant') {
             hasPriorResponse = true
             if (!isReplayableAssistant(entry)) {
+                if (
+                    entry.status === 'error' ||
+                    entry.status === 'aborted' ||
+                    entry.stopReason === 'error' ||
+                    entry.stopReason === 'aborted'
+                ) {
+                    const closingTurnId = currentOpenTurnId
+                    inOpenUserTurn = false
+                    currentOpenTurnId = undefined
+                    postCompactionTurnAnchor = undefined
+                    persistentTracker.notifyOpenTurnClosed(closingTurnId)
+                }
                 continue
             }
             const items = convertAssistantEntry(entry, index, model, plan)
+            const hasToolCalls = entry.content.some((block) => block.type === 'toolCall')
+            let hasMissingToolResult = false
+            if (hasToolCalls) {
+                for (let blockIndex = 0; blockIndex < entry.content.length; blockIndex += 1) {
+                    const block = entry.content[blockIndex]
+                    if (!block || block.type !== 'toolCall') continue
+                    const selected = plan.selectedByBlockKey.get(blockKey(index, blockIndex))
+                    if (selected && !plan.assignedResultByNormalized.has(selected.normalized)) {
+                        hasMissingToolResult = true
+                        break
+                    }
+                }
+            }
+            const turnRemainsOpen =
+                hasToolCalls && !entry.interrupted && !hasMissingToolResult
+
             if (items.length > 0) {
+                const isUncommittedCompactionAssistant =
+                    !isSummaryReq &&
+                    activeCompactionId !== undefined &&
+                    !activeCompactionHasCommittedResponse
+                const boundaryKey = scopedBoundaryKey(`after:${lastBoundaryAnchorId}`)
+                const assistantEffort = mapEffortToRequestValue(entry.reasoningEffort, model)
+                const assistantEffectiveCandidate =
+                    assistantEffort ?? currentLogicalEffort ?? targetEffort
+                const assistantOverridesToolBatch =
+                    persistentTracker.hasRecordedBoundarySnapshot(boundaryKey) ||
+                    willReasoningEffortChange(assistantEffort) ||
+                    persistentTracker.needsSyncForEffort(assistantEffectiveCandidate, boundaryKey)
+                flushCompletedToolBatch(
+                    isUncommittedCompactionAssistant ? true : false,
+                    assistantOverridesToolBatch,
+                )
+                const inheritedPostCompaction = resolvePostCompactionInheritance(
+                    `assistant:${entry.id}`,
+                    index + 1,
+                    isPersistentReasoningEffort(assistantEffectiveCandidate),
+                )
+                let budgetAnchorTimestampMs: number | undefined
+                if (inheritedPostCompaction) {
+                    currentOpenTurnId = inheritedPostCompaction.turnId
+                    budgetAnchorTimestampMs = inheritedPostCompaction.budgetAnchorMs
+                    postCompactionTurnAnchor = undefined
+                } else if (!inOpenUserTurn) {
+                    currentOpenTurnId = `assistant:${entry.id}`
+                }
                 // Rebuild the update sent at the boundary before this response.
-                applyReasoningEffort(mapEffortToRequestValue(entry.reasoningEffort, model))
+                const rawAssistantTs = isValidPersistentTimestampMs(entry.createdAt)
+                    ? Math.floor(entry.createdAt)
+                    : undefined
+                const isPreCompactionAssistant = isEntryInPreCompactionTail(index, rawAssistantTs)
+                const assistantRenewalCheckTs =
+                    !activeCompactionRecoveryIsPersistent && isPreCompactionAssistant
+                        ? (lastPreCompactionStepTs ?? budgetAnchorTimestampMs ?? rawAssistantTs)
+                        : undefined
+                const changed = applyReasoningEffort(assistantEffort)
+                const effectiveAssistantEffort =
+                    assistantEffort ?? currentLogicalEffort ?? targetEffort
+                if (
+                    changed ||
+                    persistentTracker.needsSyncForEffort(effectiveAssistantEffort, boundaryKey)
+                ) {
+                    persistentTracker.applyEffortBoundary(
+                        input,
+                        effectiveAssistantEffort,
+                        lastEmittedTimestampMs ?? entry.createdAt,
+                        {
+                            isNewUserTurn: false,
+                            turnId: currentOpenTurnId ?? `assistant:${entry.id}`,
+                            boundaryKey,
+                            budgetAnchorTimestampMs,
+                            isLiveTail: isUncommittedCompactionAssistant,
+                            renewalCheckTimestampMs: assistantRenewalCheckTs,
+                        },
+                    )
+                }
+                if (isPreCompactionAssistant && rawAssistantTs !== undefined) {
+                    lastPreCompactionStepTs =
+                        lastPreCompactionStepTs === undefined
+                            ? rawAssistantTs
+                            : Math.max(lastPreCompactionStepTs, rawAssistantTs)
+                }
                 input.push(...items)
+                lastBoundaryAnchorId = entry.id
+                advanceEmittedTimestamp(entry.createdAt)
+            }
+            inOpenUserTurn = turnRemainsOpen
+            if (!turnRemainsOpen) {
+                const closingTurnId = currentOpenTurnId
+                currentOpenTurnId = undefined
+                postCompactionTurnAnchor = undefined
+                persistentTracker.notifyOpenTurnClosed(closingTurnId)
             }
             continue
         }
@@ -758,12 +1668,85 @@ export function convertConversationToCodexInput(
                 continue
             }
             input.push(convertToolResultEntry(entry, model, normalized))
+            lastBoundaryAnchorId = entry.id
+            pendingToolBatchLastId = entry.id
+            pendingToolBatchIsLive =
+                !isSummaryReq &&
+                (index > lastCommittedEntryIndex ||
+                    (activeCompactionId !== undefined && !activeCompactionHasCommittedResponse))
+            if (isValidPersistentTimestampMs(entry.createdAt)) {
+                const safeToolTs = Math.floor(entry.createdAt)
+                if (isEntryInPreCompactionTail(index, safeToolTs)) {
+                    lastPreCompactionStepTs =
+                        lastPreCompactionStepTs === undefined
+                            ? safeToolTs
+                            : Math.max(lastPreCompactionStepTs, safeToolTs)
+                }
+                advanceEmittedTimestamp(safeToolTs)
+                pendingToolBatchTimestampMs =
+                    pendingToolBatchTimestampMs === undefined
+                        ? safeToolTs
+                        : Math.max(pendingToolBatchTimestampMs, safeToolTs)
+            }
             continue
         }
 
         if (entry.kind === 'compaction') {
+            flushCompletedToolBatch()
             hasPriorResponse = true
+            inOpenUserTurn = false
+            currentOpenTurnId = undefined
+            const validOpenTurnStartedAt = isValidPersistentTimestampMs(entry.openTurnStartedAt)
+                ? Math.floor(entry.openTurnStartedAt)
+                : undefined
+            const openTurnUserKeptInTail =
+                typeof entry.openTurnId === 'string' &&
+                entry.openTurnId.length > 0 &&
+                entries
+                    .slice(index + 1)
+                    .some(
+                        (candidate) =>
+                            candidate?.kind === 'user' && candidate.id === entry.openTurnId,
+                    )
+            if (openTurnUserKeptInTail && entry.openTurnId) {
+                postCompactionTurnAnchor = undefined
+                if (validOpenTurnStartedAt !== undefined) {
+                    persistedKeptTurnAnchorByTurnId.set(entry.openTurnId, validOpenTurnStartedAt)
+                }
+            } else {
+                postCompactionTurnAnchor =
+                    entry.openTurnId || validOpenTurnStartedAt !== undefined
+                        ? {
+                              turnId: entry.openTurnId,
+                              budgetAnchorMs: validOpenTurnStartedAt,
+                          }
+                        : undefined
+            }
             input.push(convertCompactionEntry(entry))
+            lastBoundaryAnchorId = entry.id
+            activeCompactionId = entry.id
+            activeCompactionTimestampMs = isValidPersistentTimestampMs(entry.createdAt)
+                ? Math.floor(entry.createdAt)
+                : lastEmittedTimestampMs
+            activeCompactionLastKeptIndex = resolveCompactionLastKeptIndex(
+                index,
+                entry.lastKeptEntryId,
+            )
+            activeCompactionHasCommittedResponse = hasCommittedPostCompactionResponse(
+                index,
+                activeCompactionTimestampMs,
+                activeCompactionLastKeptIndex,
+            )
+            if (!activeCompactionHasCommittedResponse) {
+                persistentTracker.purgeUncommittedCompactionEpoch(entry.id)
+            }
+            lastPreCompactionStepTs = undefined
+            activeCompactionRecoveryIsPersistent = resolvePostCompactionRecoveryPersistent(
+                index,
+                activeCompactionTimestampMs,
+                activeCompactionLastKeptIndex,
+            )
+            advanceEmittedTimestamp(entry.createdAt)
             if (
                 canUpdateConfiguration &&
                 currentEffectiveEffort !== undefined &&
@@ -778,6 +1761,120 @@ export function convertConversationToCodexInput(
     }
 
     // The active setting takes effect on this request, even without a new user turn.
-    applyReasoningEffort(targetEffort)
+    const isSummaryRequest = Boolean(options?.isSummaryRequest)
+    const effectiveTargetEffort = clampSummaryEffort(targetEffort)
+    const tailEffectiveEffortCandidate = isSummaryRequest
+        ? effectiveTargetEffort
+        : effectiveTargetEffort ?? currentLogicalEffort
+    const tailBoundaryKey = scopedBoundaryKey(`after:${lastBoundaryAnchorId}`)
+    const tailNeedsPersistentSync =
+        input.length > 0 &&
+        persistentTracker.needsLiveTailSync(tailEffectiveEffortCandidate, tailBoundaryKey)
+    const tailWillChangeEffort = willReasoningEffortChange(effectiveTargetEffort)
+    const tailOverridesToolBatch = tailWillChangeEffort || tailNeedsPersistentSync
+
+    flushCompletedToolBatch(true, tailOverridesToolBatch)
+
+    const tailChanged = applyReasoningEffort(effectiveTargetEffort)
+    const tailEffectiveEffort = isSummaryRequest
+        ? effectiveTargetEffort
+        : effectiveTargetEffort ?? currentLogicalEffort
+    if (
+        tailChanged ||
+        tailNeedsPersistentSync ||
+        (input.length > 0 &&
+            persistentTracker.needsLiveTailSync(tailEffectiveEffort, tailBoundaryKey))
+    ) {
+        const inheritedTail = resolvePostCompactionInheritance(tailBoundaryKey)
+        if (inheritedTail) {
+            currentOpenTurnId = inheritedTail.turnId
+        }
+        persistentTracker.recordLiveBoundaryEffort(tailBoundaryKey, tailEffectiveEffort, true)
+        persistentTracker.applyEffortBoundary(
+            input,
+            tailEffectiveEffort,
+            lastEmittedTimestampMs,
+            {
+                isNewUserTurn: false,
+                turnId: currentOpenTurnId ?? tailBoundaryKey,
+                boundaryKey: tailBoundaryKey,
+                budgetAnchorTimestampMs: inheritedTail?.budgetAnchorMs,
+                isLiveTail: true,
+            },
+        )
+    } else {
+        persistentTracker.clearUncommittedBoundary(tailBoundaryKey)
+        if (!isSummaryReq && tailEffectiveEffort) {
+            persistentTracker.recordLiveBoundaryEffort(tailBoundaryKey, tailEffectiveEffort, true)
+        }
+    }
+
+    if (supportsPersistent && sessionState && recordSnapshots) {
+        const entriesTouchPersistent =
+            isPersistentReasoningEffort(mappedBaseEffort) ||
+            isPersistentReasoningEffort(targetEffort) ||
+            entries.some(
+                (e) =>
+                    (e?.kind === 'user' || e?.kind === 'assistant') &&
+                    isPersistentReasoningEffort(
+                        mapEffortToRequestValue(e.reasoningEffort, model) ?? e.reasoningEffort,
+                    ),
+            )
+        const hasCorePersistentData =
+            sessionState.boundaries.size > 0 ||
+            sessionState.turnBudgetAnchors.size > 0 ||
+            sessionState.lastOpenTurn !== null ||
+            Boolean(sessionState.pendingLiveTurnAnchor)
+        if (!hasCorePersistentData && !entriesTouchPersistent) {
+            sessionState.liveBoundaryEfforts.clear()
+            sessionState.lastTailEffort = null
+            sessionState.seenEntryIds.clear()
+        } else {
+            const liveEntryIds = new Set<string>()
+            for (const e of entries) {
+                if (e?.id) liveEntryIds.add(e.id)
+            }
+            sessionState.seenEntryIds.clear()
+            for (const id of liveEntryIds) {
+                sessionState.seenEntryIds.add(id)
+            }
+            for (const key of Array.from(sessionState.boundaries.keys())) {
+                const { compactionEpochId, refId } = parsePersistentBoundaryKey(key)
+                if (
+                    (compactionEpochId !== undefined && !liveEntryIds.has(compactionEpochId)) ||
+                    (refId !== 'start' && !liveEntryIds.has(refId))
+                ) {
+                    sessionState.boundaries.delete(key)
+                }
+            }
+            for (const key of Array.from(sessionState.liveBoundaryEfforts.keys())) {
+                const { compactionEpochId, refId } = parsePersistentBoundaryKey(key)
+                if (
+                    (compactionEpochId !== undefined && !liveEntryIds.has(compactionEpochId)) ||
+                    (refId !== 'start' && !liveEntryIds.has(refId))
+                ) {
+                    sessionState.liveBoundaryEfforts.delete(key)
+                }
+            }
+            if (sessionState.lastTailEffort) {
+                const { compactionEpochId, refId } = parsePersistentBoundaryKey(
+                    sessionState.lastTailEffort.boundaryKey,
+                )
+                if (
+                    (compactionEpochId !== undefined && !liveEntryIds.has(compactionEpochId)) ||
+                    (refId !== 'start' && !liveEntryIds.has(refId))
+                ) {
+                    sessionState.lastTailEffort = null
+                }
+            }
+            const activeOpenTurnId = sessionState.lastOpenTurn?.turnId
+            for (const turnId of Array.from(sessionState.turnBudgetAnchors.keys())) {
+                if (!liveEntryIds.has(turnId) && turnId !== activeOpenTurnId) {
+                    sessionState.turnBudgetAnchors.delete(turnId)
+                }
+            }
+        }
+    }
+
     return input
 }

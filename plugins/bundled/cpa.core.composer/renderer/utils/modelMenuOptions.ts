@@ -44,13 +44,25 @@ export function getReasoningOptions(
         .map(({ option }) => option)
 }
 
+function pickNonPersistentDefaultOption(
+    options: readonly ModelReasoningOption[],
+): ModelReasoningOption | undefined {
+    if (options.length === 0) return undefined
+    const nonPersistent = options.filter(
+        (opt) =>
+            String(opt.id ?? (opt as any).value ?? '').trim().toLowerCase() !== 'persistent' &&
+            String(opt.requestValue ?? '').trim().toLowerCase() !== 'persistent',
+    )
+    const pool = nonPersistent.length > 0 ? nonPersistent : options
+    const midIndex = Math.floor(pool.length / 2)
+    return pool[midIndex]
+}
+
 export function getDefaultReasoningOption(
     model: ModelCatalogEntry | undefined,
 ): ModelReasoningOption | undefined {
     const options = getReasoningOptions(model)
-    if (options.length === 0) return undefined
-    const midIndex = Math.floor(options.length / 2)
-    return options[midIndex]
+    return pickNonPersistentDefaultOption(options)
 }
 
 export function getDefaultReasoningLevel(
@@ -96,10 +108,7 @@ export function normalizeModelPreferences(
         return { reasoningLevel: reasoningLevel || 'off', speed: 'standard' }
     }
     const reasoningOptions = filterReasoningOptionsBySettings(model, modelSettings)
-    const defaultOption =
-        reasoningOptions.length > 0
-            ? reasoningOptions[Math.floor(reasoningOptions.length / 2)]
-            : undefined
+    const defaultOption = pickNonPersistentDefaultOption(reasoningOptions)
     const defaultReasoning = defaultOption ? defaultOption.id : 'off'
     const nextReasoningLevel = reasoningOptions.length === 0
         ? 'off'

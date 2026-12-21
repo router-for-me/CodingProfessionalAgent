@@ -303,7 +303,13 @@ export function formatReasoningEffort(
     const raw = effort.level.toLowerCase().trim()
     let levelKey = 'settings.profile.reasoning.low'
     let defaultLevelName = 'Low'
-    if (raw === 'medium') {
+    if (raw === 'off' || raw === 'none') {
+        levelKey = 'settings.profile.reasoning.off'
+        defaultLevelName = 'Off'
+    } else if (raw === 'minimal') {
+        levelKey = 'settings.profile.reasoning.minimal'
+        defaultLevelName = 'Minimal'
+    } else if (raw === 'medium') {
         levelKey = 'settings.profile.reasoning.medium'
         defaultLevelName = 'Medium'
     } else if (raw === 'high') {
@@ -317,6 +323,15 @@ export function formatReasoningEffort(
     ) {
         levelKey = 'settings.profile.reasoning.veryHigh'
         defaultLevelName = 'Very High'
+    } else if (raw === 'max') {
+        levelKey = 'settings.profile.reasoning.max'
+        defaultLevelName = 'Max'
+    } else if (raw === 'ultra') {
+        levelKey = 'settings.profile.reasoning.ultra'
+        defaultLevelName = 'Ultra'
+    } else if (raw === 'persistent') {
+        levelKey = 'settings.profile.reasoning.persistent'
+        defaultLevelName = 'Persistent'
     }
     const levelName =
         typeof tOrIsZh === 'function'

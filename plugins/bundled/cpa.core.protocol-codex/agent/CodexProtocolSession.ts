@@ -16,6 +16,11 @@ import {
     CodexConnectionManager,
     type CodexConnectionMode,
 } from './codexConnectionManager.js'
+import {
+    clonePersistentSessionState,
+    createPersistentSessionState,
+    type PersistentSessionState,
+} from './persistentMode.js'
 import type { CodexRequestSpeed } from './codexRequest.js'
 import type { NativeBridge } from './types.js'
 import { isGeminiModelId } from '../shared/gemini.js'
@@ -47,12 +52,17 @@ export class CodexProtocolSession implements ProtocolSession {
     private readonly manager: CodexConnectionManager
     private readonly ownsManager: boolean
     private readonly searchConfig: { baseUrl: string; apiKey: string; transport?: GeminiSearchTransport }
+    private readonly isSubAgent: boolean
+    private readonly connectionNamespace?: string
     private activeController: AbortController | null = null
     private disposed = false
     private baseReasoningEffort?: string
+    private readonly fallbackPersistentState: PersistentSessionState = createPersistentSessionState()
 
     constructor(options: CodexProtocolSessionOptions) {
         this.id = options.sessionId
+        this.isSubAgent = Boolean(options.isSubAgent)
+        this.connectionNamespace = options.connectionNamespace
         const bridge = resolveNativeBridge(options.bridge)
         const canonicalBaseUrl = canonicalizeBaseUrl(options.baseUrl)
         this.searchConfig = { baseUrl: canonicalBaseUrl, apiKey: options.apiKey, transport: options.geminiSearchTransport }
@@ -78,6 +88,7 @@ export class CodexProtocolSession implements ProtocolSession {
             sessionId: options.sessionId,
             connectionManager: this.manager,
             connectionNamespace: options.connectionNamespace,
+            isSubAgent: this.isSubAgent,
             generateRequestId: options.generateRequestId,
             now: options.now,
             firstEventTimeoutMs: options.firstEventTimeoutMs,
@@ -122,6 +133,7 @@ export class CodexProtocolSession implements ProtocolSession {
                       | undefined,
                   promptCacheKey: options.promptCacheKey,
                   maxOutputTokens: options.maxOutputTokens,
+                  ...(options.isSummary !== undefined ? { isSummary: options.isSummary } : {}),
               }
             : undefined
 
@@ -167,10 +179,23 @@ export class CodexProtocolSession implements ProtocolSession {
             effectiveBaseReasoningEffort = input.baseReasoningEffort
         }
 
+        const rawPersistentState =
+            typeof (this.manager as any).getPersistentSessionState === 'function'
+                ? this.manager.getPersistentSessionState(this.id, this.connectionNamespace)
+                : this.fallbackPersistentState
+        const effectivePersistentState = isSessionSharedCache
+            ? isIsolated
+                ? clonePersistentSessionState(rawPersistentState)
+                : rawPersistentState
+            : undefined
+
         const clientInput = {
             ...input,
             baseReasoningEffort: effectiveBaseReasoningEffort,
             speed: input.speed as CodexRequestSpeed | undefined,
+            isSubAgent: this.isSubAgent,
+            persistentSessionState: effectivePersistentState,
+            recordPersistentInstructionSnapshots: !isIsolated,
         }
 
         try {

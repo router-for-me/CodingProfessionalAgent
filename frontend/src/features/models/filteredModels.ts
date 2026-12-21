@@ -33,8 +33,14 @@ export function getDefaultReasoningLevel(
 ): string {
     const options = getReasoningOptions(model)
     if (options.length === 0) return 'off'
-    const midIndex = Math.floor(options.length / 2)
-    return options[midIndex]?.id ?? 'off'
+    const nonPersistent = options.filter(
+        (opt) =>
+            opt.id.trim().toLowerCase() !== 'persistent' &&
+            opt.requestValue.trim().toLowerCase() !== 'persistent',
+    )
+    const pool = nonPersistent.length > 0 ? nonPersistent : options
+    const midIndex = Math.floor(pool.length / 2)
+    return pool[midIndex]?.id ?? 'off'
 }
 
 export function normalizeModelPreferences(

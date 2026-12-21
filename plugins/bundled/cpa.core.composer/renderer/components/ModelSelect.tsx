@@ -18,6 +18,7 @@ import { AdvancedMenu, type ActiveSubmenu } from './AdvancedMenu.js'
 import { Gemini4PeriodicTablePicker } from './Gemini4PeriodicTablePicker.js'
 import { ModelMenu } from './ModelMenu.js'
 import { rendererEventBus } from '@/plugins/platform/eventBus'
+import { REASONING_LABEL_KEYS } from '../types.js'
 import { isGemini4Model, isGemini4PeriodicTableEnabled } from '../utils/gemini4PeriodicTable.js'
 import {
     commitModelSelection,
@@ -670,18 +671,38 @@ function getReasoningLabel(
 ): string {
     const defaultLabels: Record<string, string> = {
         off: 'Off',
+        minimal: 'Minimal',
         low: 'Low',
         medium: 'Medium',
         high: 'High',
         xhigh: 'Very High',
         'extra-high': 'Very High',
         max: 'Max',
+        persistent: 'Persistent',
         auto: 'Auto',
         default: 'Default',
     }
-    const defaultLabel = defaultLabels[option.id] ?? (option as any).fallbackLabel ?? option.id
-    if (!option.labelKey) return defaultLabel
-    return translate(option.labelKey, {
+    const rawId = String(option.id ?? (option as any).value ?? '')
+    const normalizedId = rawId.trim().toLowerCase()
+    const rawFallback =
+        ((option as any).fallbackLabel as string | undefined) ??
+        ((option as any).label as string | undefined)
+    const hasCustomFallback =
+        Boolean(rawFallback) && rawFallback!.trim().toLowerCase() !== normalizedId
+    const knownDefault = Object.prototype.hasOwnProperty.call(defaultLabels, normalizedId)
+        ? defaultLabels[normalizedId]
+        : Object.prototype.hasOwnProperty.call(defaultLabels, rawId)
+          ? defaultLabels[rawId]
+          : undefined
+    const knownLabelKey = Object.prototype.hasOwnProperty.call(REASONING_LABEL_KEYS, normalizedId)
+        ? REASONING_LABEL_KEYS[normalizedId]
+        : undefined
+    const defaultLabel = hasCustomFallback
+        ? rawFallback!
+        : knownDefault ?? rawFallback ?? rawId
+    const labelKey = option.labelKey ?? (!hasCustomFallback ? knownLabelKey : undefined)
+    if (!labelKey) return defaultLabel
+    return translate(labelKey, {
         defaultValue: defaultLabel,
     })
 }

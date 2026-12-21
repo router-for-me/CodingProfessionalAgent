@@ -740,6 +740,97 @@ describe('compactConversation', () => {
         expect(calls.every((call) => call.input.reasoningEffort === 'max')).toBe(
             true,
         )
+
+        // Even when fastContextCompaction is false, autonomous 'persistent' mode must never be used for summarization
+        const persistentSummaryModel: ModelCatalogEntry = {
+            ...summaryModel,
+            reasoningLevels: [
+                { id: 'low', requestValue: 'low' },
+                { id: 'high', requestValue: 'high' },
+                { id: 'persistent', requestValue: 'persistent' },
+            ],
+        }
+        const { client: pClient, calls: pCalls } = makeSummaryClient({ usage: usage(5) })
+        await compactConversation(entries, {
+            client: pClient,
+            model: persistentSummaryModel,
+            sessionId: 's-persistent',
+            reasoningEffort: 'persistent',
+            fastContextCompaction: false,
+            settings: {
+                ...DEFAULT_COMPACTION_SETTINGS,
+                keepRecentTokens: 100,
+            },
+            summaryRetryDelaysMs: [],
+        })
+        expect(pCalls.length).toBeGreaterThanOrEqual(1)
+        expect(pCalls.every((call) => call.input.reasoningEffort === 'high')).toBe(true)
+
+        // Split-turn mid-turn compaction preserves enclosing open turn ID & original start timestamp
+        const splitEntries: ConversationEntry[] = [
+            {
+                id: 'u-long-turn',
+                sessionId: 's-split',
+                createdAt: 1_700_000_000_000,
+                kind: 'user',
+                content: [{ type: 'text', text: 'Start persistent multi-step task' }],
+            },
+            {
+                id: 'a-step-1',
+                sessionId: 's-split',
+                createdAt: 1_700_000_010_000,
+                kind: 'assistant',
+                model: persistentSummaryModel.id,
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-1', name: 'bash', arguments: {} }],
+            },
+            {
+                id: 'tr-step-1',
+                sessionId: 's-split',
+                createdAt: 1_700_000_020_000,
+                kind: 'toolResult',
+                toolCallId: 'tc-1',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'X'.repeat(30_000) }],
+            },
+            {
+                id: 'a-step-2',
+                sessionId: 's-split',
+                createdAt: 1_700_000_030_000,
+                kind: 'assistant',
+                model: persistentSummaryModel.id,
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-2', name: 'bash', arguments: {} }],
+            },
+            {
+                id: 'tr-step-2',
+                sessionId: 's-split',
+                createdAt: 1_700_000_040_000,
+                kind: 'toolResult',
+                toolCallId: 'tc-2',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'recent tool output' }],
+            },
+        ]
+        const splitCompacted = await compactConversation(splitEntries, {
+            client: pClient,
+            model: persistentSummaryModel,
+            sessionId: 's-split',
+            reasoningEffort: 'persistent',
+            settings: {
+                ...DEFAULT_COMPACTION_SETTINGS,
+                keepRecentTokens: 200,
+            },
+            now: () => 1_700_000_500_000,
+            summaryRetryDelaysMs: [],
+        })
+        expect(splitCompacted.entry.firstKeptEntryId).toBe('a-step-2')
+        expect(splitCompacted.entry.openTurnId).toBe('u-long-turn')
+        expect(splitCompacted.entry.openTurnStartedAt).toBe(1_700_000_000_000)
     })
 
     it('passes fast speed down to summary stream when speed is fast', async () => {
@@ -780,6 +871,27 @@ describe('compactConversation', () => {
         expect(resolveSummaryReasoningEffort(summaryModel, 'medium')).toBe('medium')
         expect(resolveSummaryReasoningEffort(summaryModel, 'DeepCustom')).toBe('DeepCustom')
         expect(resolveSummaryReasoningEffort(summaryModel, 'max')).toBe('low')
+        expect(
+            resolveSummaryReasoningEffort(
+                {
+                    ...summaryModel,
+                    reasoningLevels: [
+                        ...summaryModel.reasoningLevels,
+                        { id: 'persistent', requestValue: 'persistent' },
+                    ],
+                },
+                'persistent',
+            ),
+        ).toBe('low')
+        expect(
+            resolveSummaryReasoningEffort(
+                {
+                    ...summaryModel,
+                    reasoningLevels: [{ id: 'persistent', requestValue: 'persistent' }],
+                },
+                'persistent',
+            ),
+        ).toBeUndefined()
         expect(
             resolveSummaryReasoningEffort(
                 {
@@ -2433,5 +2545,1055 @@ describe('cached compaction (pi-cached-compaction semantics)', () => {
             expect(estimatedTotalInputTokens + maxOut).toBeLessThanOrEqual(smallWindowModel.contextWindow!)
         }
         expect(result.entry.summary).toContain('small-win-ok')
+    })
+
+    it('preserves openTurnId and openTurnStartedAt when mid-turn compaction cuts at an injected steer user message', async () => {
+        const steerModel: ModelCatalogEntry = {
+            ...model,
+            id: 'gpt-6.3-astra',
+            reasoningLevels: [
+                { id: 'high', requestValue: 'high' },
+                { id: 'persistent', requestValue: 'persistent' },
+            ],
+        }
+        const { client } = makeClient((call) => {
+            const isPrefix = promptTextOf(call).includes('PREFIX of a turn')
+            return assistant(
+                isPrefix ? 'steer-prefix' : 'steer-history',
+                isPrefix ? validTurnPrefix('steer-ok') : validSummary('steer-ok'),
+                { model: steerModel.id, usage: usage(20) },
+            )
+        })
+        const entries: ConversationEntry[] = [
+            {
+                id: 'u-root',
+                sessionId: 's-steer',
+                createdAt: 1_700_000_000_000,
+                kind: 'user',
+                content: [{ type: 'text', text: 'Long running persistent task' }],
+            },
+            {
+                id: 'a-tool-1',
+                sessionId: 's-steer',
+                createdAt: 1_700_000_010_000,
+                kind: 'assistant',
+                model: steerModel.id,
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-steer-1', name: 'bash', arguments: {} }],
+            },
+            {
+                id: 'tr-tool-1',
+                sessionId: 's-steer',
+                createdAt: 1_700_000_020_000,
+                kind: 'toolResult',
+                toolCallId: 'tc-steer-1',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'Y'.repeat(30_000) }],
+            },
+            {
+                id: 'u-steer-cut',
+                sessionId: 's-steer',
+                createdAt: 1_700_003_000_000,
+                kind: 'user',
+                content: [{ type: 'text', text: 'Additional steer instruction mid-turn' }],
+            },
+        ]
+        const compacted = await compactConversation(entries, {
+            client,
+            model: steerModel,
+            sessionId: 's-steer',
+            reasoningEffort: 'persistent',
+            settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 100 },
+            now: () => 1_700_003_010_000,
+            summaryRetryDelaysMs: [],
+        })
+        expect(compacted.entry.firstKeptEntryId).toBe('u-steer-cut')
+        expect(compacted.entry.openTurnId).toBe('u-root')
+        expect(compacted.entry.openTurnStartedAt).toBe(1_700_000_000_000)
+
+        // Reasoning alias { id: 'long', requestValue: 'persistent' } is downgraded on both fast and full-quality summaries
+        const aliasModel: ModelCatalogEntry = {
+            ...model,
+            id: 'gpt-6.3-astra',
+            reasoningLevels: [
+                { id: 'low', requestValue: 'low' },
+                { id: 'high', requestValue: 'high' },
+                { id: 'long', requestValue: 'persistent' },
+            ],
+        }
+        expect(resolveSummaryReasoningEffort(aliasModel, 'long')).toBe('low')
+        const { client: aliasClient, calls: aliasCalls } = makeClient(() =>
+            assistant('alias-sum', validSummary('alias-ok'), {
+                model: aliasModel.id,
+                usage: usage(20),
+            }),
+        )
+        await compactConversation(entries, {
+            client: aliasClient,
+            model: aliasModel,
+            sessionId: 's-alias-full',
+            reasoningEffort: 'long',
+            fastContextCompaction: false,
+            settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 100 },
+            now: () => 1_700_003_020_000,
+            summaryRetryDelaysMs: [],
+        })
+        expect(aliasCalls.every((c) => c.input.reasoningEffort === 'high')).toBe(true)
+
+        // Mid-turn compaction after a 1h persistent deadline renewal persists the renewed openTurnStartedAt
+        const refreshingModel: ModelCatalogEntry = {
+            ...steerModel,
+            persistentConfig: {
+                instructions: 'Persistent mode.',
+                turnBudget: {
+                    instructions: '2h budget, 1h refresh.',
+                    deadlineTemplate: 'Current time: {{ current_time }}. Deadline: {{ deadline }}.',
+                    budgetSeconds: 7200,
+                    refreshIntervalSeconds: 3600,
+                },
+            },
+        }
+        const renewedEntries: ConversationEntry[] = [
+            {
+                id: 'u-r-root',
+                sessionId: 's-renew',
+                createdAt: 1_700_000_000_000, // 08:00 equivalent
+                kind: 'user',
+                reasoningEffort: 'persistent',
+                content: [{ type: 'text', text: 'x'.repeat(2_000) }],
+            },
+            {
+                id: 'a-r-1',
+                sessionId: 's-renew',
+                createdAt: 1_700_000_060_000,
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'persistent',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-r-1', name: 'bash', arguments: { command: 'ls' } }],
+            },
+            {
+                id: 'tr-r-0905',
+                sessionId: 's-renew',
+                createdAt: 1_700_003_900_000, // +65m -> renews anchor!
+                kind: 'toolResult',
+                toolCallId: 'tc-r-1',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'y'.repeat(2_000) }],
+            },
+            {
+                id: 'u-r-steer-cut',
+                sessionId: 's-renew',
+                createdAt: 1_700_004_080_000, // +68m (< 60m after 65m renewal)
+                kind: 'user',
+                reasoningEffort: 'persistent',
+                content: [{ type: 'text', text: 'Keep working' }],
+            },
+        ]
+        const { client: renewClient } = makeSummaryClient({ usage: usage(20) })
+        const renewedCompacted = await compactConversation(renewedEntries, {
+            client: renewClient,
+            model: refreshingModel,
+            sessionId: 's-renew',
+            reasoningEffort: 'persistent',
+            settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 100 },
+            now: () => 1_700_004_200_000, // +70m
+            summaryRetryDelaysMs: [],
+        })
+        expect(renewedCompacted.entry.firstKeptEntryId).toBe('u-r-steer-cut')
+        expect(renewedCompacted.entry.openTurnId).toBe('u-r-root')
+        expect(renewedCompacted.entry.openTurnStartedAt).toBe(1_700_003_900_000)
+
+        // Chained compactions: first full-turn compaction at +70m (09:10) keeping u-r-root (renewed at +65m / 09:05), followed by second split compaction at +75m keeps 09:05 (never extends to 09:10)
+        const firstFullComp: ConversationEntry = {
+            id: 'comp-first-full',
+            sessionId: 's-renew',
+            createdAt: 1_700_004_200_000, // +70m (09:10)
+            kind: 'compaction',
+            summary: validSummary('first-full'),
+            firstKeptEntryId: 'u-r-root',
+        }
+        const chainedInput: ConversationEntry[] = [
+            firstFullComp,
+            ...renewedEntries.slice(0, 3), // u-r-root (08:00), a-r-1 (08:01), tr-r-0905 (09:05)
+            {
+                id: 'u-r-steer-2',
+                sessionId: 's-renew',
+                createdAt: 1_700_004_440_000, // +74m (09:14)
+                kind: 'user',
+                reasoningEffort: 'persistent',
+                content: [{ type: 'text', text: 'Second steer before 10:05' }],
+            },
+        ]
+        const secondSplitCompacted = await compactConversation(chainedInput, {
+            client: renewClient,
+            model: refreshingModel,
+            sessionId: 's-renew',
+            reasoningEffort: 'persistent',
+            settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 100 },
+            now: () => 1_700_004_500_000, // +75m (09:15)
+            summaryRetryDelaysMs: [],
+        })
+        expect(secondSplitCompacted.entry.firstKeptEntryId).toBe('u-r-steer-2')
+        expect(secondSplitCompacted.entry.openTurnId).toBe('u-r-root')
+        expect(secondSplitCompacted.entry.openTurnStartedAt).toBe(1_700_003_900_000)
+
+        // Cut landing directly on an assistant entry that switched persistent -> high (09:05) before switching back to persistent (09:10) records 09:10 (never 09:05)
+        const cutAtHighAssistantEntries: ConversationEntry[] = [
+            {
+                id: 'u-ch-root',
+                sessionId: 's-cut-high',
+                createdAt: 1_700_000_000_000, // 08:00
+                kind: 'user',
+                reasoningEffort: 'persistent',
+                content: [{ type: 'text', text: 'x'.repeat(3_000) }],
+            },
+            {
+                id: 'a-ch-1',
+                sessionId: 's-cut-high',
+                createdAt: 1_700_000_060_000, // 08:01
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'persistent',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-ch-1', name: 'bash', arguments: { command: 'ls' } }],
+            },
+            {
+                id: 'tr-ch-0905',
+                sessionId: 's-cut-high',
+                createdAt: 1_700_003_900_000, // 09:05 (switched to high on next request, so NOT renewed at 09:05!)
+                kind: 'toolResult',
+                toolCallId: 'tc-ch-1',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'y'.repeat(3_000) }],
+            },
+            {
+                id: 'a-ch-high',
+                sessionId: 's-cut-high',
+                createdAt: 1_700_003_960_000, // 09:06 (switched to high!)
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'high',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-ch-2', name: 'bash', arguments: { command: 'pwd' } }],
+            },
+            {
+                id: 'tr-ch-0910',
+                sessionId: 's-cut-high',
+                createdAt: 1_700_004_200_000, // 09:10
+                kind: 'toolResult',
+                toolCallId: 'tc-ch-2',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'ok' }],
+            },
+            {
+                id: 'a-ch-pers',
+                sessionId: 's-cut-high',
+                createdAt: 1_700_004_260_000, // 09:11 (switched back to persistent at 09:10 boundary!)
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'persistent',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-ch-3', name: 'bash', arguments: { command: 'date' } }],
+            },
+            {
+                id: 'tr-ch-0912',
+                sessionId: 's-cut-high',
+                createdAt: 1_700_004_320_000, // 09:12
+                kind: 'toolResult',
+                toolCallId: 'tc-ch-3',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'done' }],
+            },
+        ]
+        const cutAtHighCompacted = await compactConversation(cutAtHighAssistantEntries, {
+            client: renewClient,
+            model: refreshingModel,
+            sessionId: 's-cut-high',
+            reasoningEffort: 'persistent',
+            settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 200 },
+            now: () => 1_700_004_500_000, // 09:15
+            summaryRetryDelaysMs: [],
+        })
+        expect(cutAtHighCompacted.entry.firstKeptEntryId).toBe('a-ch-high')
+        expect(cutAtHighCompacted.entry.openTurnId).toBe('u-ch-root')
+        expect(cutAtHighCompacted.entry.openTurnStartedAt).toBe(1_700_004_200_000) // 09:10, NOT 09:05!
+
+        // Two consecutive full-turn compactions with identical keepRecentTokens=600: comp1 at 09:10 renews 08:00 -> 09:10, tool at 09:20, comp2 at 09:30 still keeping u-2f-open in full persists 09:10!
+        const twoFullBase: ConversationEntry[] = [
+            {
+                id: 'u-old-closed',
+                sessionId: 's-2full',
+                createdAt: 1_699_990_000_000,
+                kind: 'user',
+                reasoningEffort: 'persistent',
+                content: [{ type: 'text', text: 'z'.repeat(4_000) }],
+            },
+            {
+                id: 'a-old-closed',
+                sessionId: 's-2full',
+                createdAt: 1_699_990_060_000,
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'persistent',
+                status: 'done',
+                stopReason: 'stop',
+                content: [{ type: 'text', text: 'done' }],
+            },
+            {
+                id: 'u-mid-closed',
+                sessionId: 's-2full',
+                createdAt: 1_699_995_000_000,
+                kind: 'user',
+                reasoningEffort: 'persistent',
+                content: [{ type: 'text', text: 'm'.repeat(1_400) }],
+            },
+            {
+                id: 'a-mid-closed',
+                sessionId: 's-2full',
+                createdAt: 1_699_995_060_000,
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'persistent',
+                status: 'done',
+                stopReason: 'stop',
+                content: [{ type: 'text', text: 'mid-done' }],
+            },
+            {
+                id: 'u-2f-open',
+                sessionId: 's-2full',
+                createdAt: 1_700_000_000_000, // 08:00
+                kind: 'user',
+                reasoningEffort: 'persistent',
+                content: [{ type: 'text', text: 't'.repeat(1_200) }],
+            },
+            {
+                id: 'a-2f-1',
+                sessionId: 's-2full',
+                createdAt: 1_700_000_060_000, // 08:01
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'persistent',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-2f-1', name: 'bash', arguments: { command: 'ls' } }],
+            },
+            {
+                id: 'tr-2f-0850',
+                sessionId: 's-2full',
+                createdAt: 1_700_003_000_000, // 08:50 (< 1h, no renewal yet)
+                kind: 'toolResult',
+                toolCallId: 'tc-2f-1',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'ok' }],
+            },
+        ]
+        const comp1Full = await compactConversation(twoFullBase, {
+            client: renewClient,
+            model: refreshingModel,
+            sessionId: 's-2full',
+            reasoningEffort: 'persistent',
+            settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 600 },
+            now: () => 1_700_004_200_000, // 09:10 (>= 1h from 08:00 -> recovery renews to 09:10!)
+            summaryRetryDelaysMs: [],
+        })
+        expect(comp1Full.entry.firstKeptEntryId).toBe('u-mid-closed')
+        expect(comp1Full.entry.openTurnId).toBe('u-2f-open')
+        expect(comp1Full.entry.openTurnStartedAt).toBe(1_700_000_000_000)
+
+        const afterComp1Context: ConversationEntry[] = [
+            ...buildCompactedContext(comp1Full.entries),
+            {
+                id: 'a-2f-2',
+                sessionId: 's-2full',
+                createdAt: 1_700_004_320_000, // 09:12
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'persistent',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-2f-2', name: 'bash', arguments: { command: 'pwd' } }],
+            },
+            {
+                id: 'tr-2f-0920',
+                sessionId: 's-2full',
+                createdAt: 1_700_004_800_000, // 09:20 (< 1h from 09:10!)
+                kind: 'toolResult',
+                toolCallId: 'tc-2f-2',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'r'.repeat(1_400) }],
+            },
+        ]
+        const comp2Full = await compactConversation(afterComp1Context, {
+            client: renewClient,
+            model: refreshingModel,
+            sessionId: 's-2full',
+            reasoningEffort: 'persistent',
+            settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 600 },
+            now: () => 1_700_005_400_000, // 09:30 (still keeps u-2f-open in full!)
+            summaryRetryDelaysMs: [],
+        })
+        expect(comp2Full.entry.firstKeptEntryId).toBe('u-2f-open')
+        expect(comp2Full.entry.openTurnId).toBe('u-2f-open')
+        expect(comp2Full.entry.openTurnStartedAt).toBe(1_700_004_200_000) // 09:10 preserved!
+
+        // Consecutive split-turn compactions: 08:00 persistent -> 09:10 compact in high -> 09:20 switch back to persistent -> 09:30 split-compact in persistent => 09:20 anchor (never 09:10!)
+        const splitSeqBase: ConversationEntry[] = [
+            {
+                id: 'u-seq',
+                sessionId: 's-seq',
+                createdAt: 1_700_000_000_000, // 08:00
+                kind: 'user',
+                reasoningEffort: 'persistent',
+                content: [{ type: 'text', text: 'p'.repeat(4_000) }],
+            },
+            {
+                id: 'a-seq-1',
+                sessionId: 's-seq',
+                createdAt: 1_700_000_060_000, // 08:01
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'persistent',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-seq-1', name: 'bash', arguments: { command: 'ls' } }],
+            },
+            {
+                id: 'tr-seq-1',
+                sessionId: 's-seq',
+                createdAt: 1_700_000_300_000, // 08:05
+                kind: 'toolResult',
+                toolCallId: 'tc-seq-1',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'x'.repeat(2_000) }],
+            },
+            {
+                id: 'a-seq-2-high',
+                sessionId: 's-seq',
+                createdAt: 1_700_001_800_000, // 08:30
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'high',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-seq-2', name: 'bash', arguments: { command: 'pwd' } }],
+            },
+            {
+                id: 'tr-seq-2',
+                sessionId: 's-seq',
+                createdAt: 1_700_002_100_000, // 08:35
+                kind: 'toolResult',
+                toolCallId: 'tc-seq-2',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'y'.repeat(800) }],
+            },
+        ]
+        const seqComp1 = await compactConversation(splitSeqBase, {
+            client: renewClient,
+            model: refreshingModel,
+            sessionId: 's-seq',
+            reasoningEffort: 'high',
+            settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 200 },
+            now: () => 1_700_004_200_000, // 09:10 in high mode
+            summaryRetryDelaysMs: [],
+        })
+        expect(seqComp1.entry.firstKeptEntryId).toBe('a-seq-2-high')
+        expect(seqComp1.entry.openTurnId).toBe('u-seq')
+        expect(seqComp1.entry.openTurnStartedAt).toBe(1_700_000_000_000) // 08:00
+
+        const seqAfterComp1: ConversationEntry[] = [
+            ...seqComp1.entries,
+            {
+                id: 'a-seq-3-high',
+                sessionId: 's-seq',
+                createdAt: 1_700_004_320_000, // 09:12 in high mode
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'high',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-seq-3', name: 'bash', arguments: { command: 'whoami' } }],
+            },
+            {
+                id: 'tr-seq-3',
+                sessionId: 's-seq',
+                createdAt: 1_700_004_800_000, // 09:20 tool result before switching back to persistent
+                kind: 'toolResult',
+                toolCallId: 'tc-seq-3',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'z'.repeat(2_000) }],
+            },
+            {
+                id: 'a-seq-4-pers',
+                sessionId: 's-seq',
+                createdAt: 1_700_004_860_000, // 09:21 back in persistent (renewed at 09:20!)
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'persistent',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-seq-4', name: 'bash', arguments: { command: 'date' } }],
+            },
+            {
+                id: 'tr-seq-4',
+                sessionId: 's-seq',
+                createdAt: 1_700_005_100_000, // 09:25
+                kind: 'toolResult',
+                toolCallId: 'tc-seq-4',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'w'.repeat(800) }],
+            },
+        ]
+        const seqComp2 = await compactConversation(seqAfterComp1, {
+            client: renewClient,
+            model: refreshingModel,
+            sessionId: 's-seq',
+            reasoningEffort: 'persistent',
+            settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 200 },
+            now: () => 1_700_005_400_000, // 09:30
+            summaryRetryDelaysMs: [],
+        })
+        expect(seqComp2.entry.firstKeptEntryId).toBe('a-seq-4-pers')
+        expect(seqComp2.entry.openTurnId).toBe('u-seq')
+        expect(seqComp2.entry.openTurnStartedAt).toBe(1_700_004_800_000) // 09:20 (NOT 09:10!)
+
+        // Tail tool completion at 09:05 followed immediately by switching to 'high' and compacting: does NOT prematurely renew at 09:05!
+        const tailSwitchEntries: ConversationEntry[] = [
+            {
+                id: 'u-tail-sw',
+                sessionId: 's-tail-sw',
+                createdAt: 1_700_000_000_000, // 08:00
+                kind: 'user',
+                reasoningEffort: 'persistent',
+                content: [{ type: 'text', text: 'q'.repeat(4_000) }],
+            },
+            {
+                id: 'a-tail-sw-1',
+                sessionId: 's-tail-sw',
+                createdAt: 1_700_000_060_000, // 08:01
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'persistent',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-tail-1', name: 'bash', arguments: { command: 'ls' } }],
+            },
+            {
+                id: 'tr-tail-sw-1',
+                sessionId: 's-tail-sw',
+                createdAt: 1_700_000_120_000, // 08:02
+                kind: 'toolResult',
+                toolCallId: 'tc-tail-1',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'm'.repeat(2_000) }],
+            },
+            {
+                id: 'a-tail-sw-2',
+                sessionId: 's-tail-sw',
+                createdAt: 1_700_000_180_000, // 08:03
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'persistent',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-tail-2', name: 'bash', arguments: { command: 'pwd' } }],
+            },
+            {
+                id: 'tr-tail-sw-0905',
+                sessionId: 's-tail-sw',
+                createdAt: 1_700_003_900_000, // 09:05 (>= 1h, but user switched to high!)
+                kind: 'toolResult',
+                toolCallId: 'tc-tail-2',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'n'.repeat(800) }],
+            },
+        ]
+        const tailSwitchComp = await compactConversation(tailSwitchEntries, {
+            client: renewClient,
+            model: refreshingModel,
+            sessionId: 's-tail-sw',
+            reasoningEffort: 'high',
+            settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 200 },
+            now: () => 1_700_003_960_000, // 09:06
+            summaryRetryDelaysMs: [],
+        })
+        expect(tailSwitchComp.entry.openTurnId).toBe('u-tail-sw')
+        expect(tailSwitchComp.entry.openTurnStartedAt).toBe(1_700_000_000_000) // stays 08:00 (NOT 09:05!)
+
+        // Consecutive compactions where post-compaction switch back to 'persistent' comes from a user steer message at 09:20 (after 09:10 high compaction) => 09:20 anchor (never 09:10!)
+        const steerAfterHighComp1: ConversationEntry[] = [
+            ...seqComp1.entries,
+            {
+                id: 'u-seq-steer-0920',
+                sessionId: 's-seq',
+                createdAt: 1_700_004_800_000, // 09:20 user steer switching back to persistent
+                kind: 'user',
+                reasoningEffort: 'persistent',
+                content: [{ type: 'text', text: 'Continue in persistent mode'.repeat(80) }],
+            },
+            {
+                id: 'a-seq-steer-pers',
+                sessionId: 's-seq',
+                createdAt: 1_700_004_860_000, // 09:21
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'persistent',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-seq-st', name: 'bash', arguments: { command: 'ls' } }],
+            },
+            {
+                id: 'tr-seq-steer',
+                sessionId: 's-seq',
+                createdAt: 1_700_005_100_000, // 09:25
+                kind: 'toolResult',
+                toolCallId: 'tc-seq-st',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'k'.repeat(800) }],
+            },
+        ]
+        const steerSeqComp2 = await compactConversation(steerAfterHighComp1, {
+            client: renewClient,
+            model: refreshingModel,
+            sessionId: 's-seq',
+            reasoningEffort: 'persistent',
+            settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 200 },
+            now: () => 1_700_005_400_000, // 09:30
+            summaryRetryDelaysMs: [],
+        })
+        expect(steerSeqComp2.entry.openTurnId).toBe('u-seq')
+        expect(steerSeqComp2.entry.openTurnStartedAt).toBe(1_700_004_800_000) // 09:20 (NOT 09:10!)
+        expect(steerSeqComp2.entry.lastKeptEntryId).toBe('tr-seq-steer')
+
+        // Split cut at a 09:02 persistent assistant (pre-cut tool at 08:59 < 1h) + same-ms 09:06 high recovery -> second compaction at 09:30 records 09:20 (never 09:02 or 09:06!)
+        const cut0902Base: ConversationEntry[] = [
+            {
+                id: 'u-0902-root',
+                sessionId: 's-0902',
+                createdAt: 1_700_000_000_000, // 08:00
+                kind: 'user',
+                reasoningEffort: 'high',
+                content: [{ type: 'text', text: 'h'.repeat(4_000) }],
+            },
+            {
+                id: 'a-0801-h',
+                sessionId: 's-0902',
+                createdAt: 1_700_000_060_000, // 08:01
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'high',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-0801', name: 'bash', arguments: { command: 'ls' } }],
+            },
+            {
+                id: 'tr-0859-h',
+                sessionId: 's-0902',
+                createdAt: 1_700_003_540_000, // 08:59 (< 1h before switching to persistent!)
+                kind: 'toolResult',
+                toolCallId: 'tc-0801',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'a'.repeat(2_000) }],
+            },
+            {
+                id: 'a-0902-pers',
+                sessionId: 's-0902',
+                createdAt: 1_700_003_720_000, // 09:02 assistant finishes streaming
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'persistent',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-0902', name: 'bash', arguments: { command: 'pwd' } }],
+            },
+            {
+                id: 'tr-0905-pers',
+                sessionId: 's-0902',
+                createdAt: 1_700_003_900_000, // 09:05 tool completes -> user switches to high
+                kind: 'toolResult',
+                toolCallId: 'tc-0902',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'b'.repeat(800) }],
+            },
+        ]
+        const cut0902Comp1 = await compactConversation(cut0902Base, {
+            client: renewClient,
+            model: refreshingModel,
+            sessionId: 's-0902',
+            reasoningEffort: 'high',
+            settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 200 },
+            now: () => 1_700_003_960_000, // 09:06
+            summaryRetryDelaysMs: [],
+        })
+        expect(cut0902Comp1.entry.firstKeptEntryId).toBe('a-0902-pers')
+        expect(cut0902Comp1.entry.lastKeptEntryId).toBe('tr-0905-pers')
+        expect(cut0902Comp1.entry.openTurnStartedAt).toBe(1_700_000_000_000) // 08:00
+
+        const cut0902AfterComp1: ConversationEntry[] = [
+            ...cut0902Comp1.entries,
+            {
+                id: 'a-0906-samems-high',
+                sessionId: 's-0902',
+                createdAt: 1_700_003_960_000, // exact same millisecond 09:06 as cut0902Comp1!
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'high',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-0906', name: 'bash', arguments: { command: 'whoami' } }],
+            },
+            {
+                id: 'tr-0920-high',
+                sessionId: 's-0902',
+                createdAt: 1_700_004_800_000, // 09:20
+                kind: 'toolResult',
+                toolCallId: 'tc-0906',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'c'.repeat(2_000) }],
+            },
+            {
+                id: 'a-0921-back-pers',
+                sessionId: 's-0902',
+                createdAt: 1_700_004_860_000, // 09:21 back in persistent
+                kind: 'assistant',
+                model: refreshingModel.id,
+                reasoningEffort: 'persistent',
+                status: 'done',
+                stopReason: 'toolUse',
+                content: [{ type: 'toolCall', id: 'tc-0921', name: 'bash', arguments: { command: 'date' } }],
+            },
+            {
+                id: 'tr-0925-pers',
+                sessionId: 's-0902',
+                createdAt: 1_700_005_100_000, // 09:25
+                kind: 'toolResult',
+                toolCallId: 'tc-0921',
+                toolName: 'bash',
+                isError: false,
+                content: [{ type: 'text', text: 'd'.repeat(800) }],
+            },
+        ]
+        const cut0902Comp2 = await compactConversation(cut0902AfterComp1, {
+            client: renewClient,
+            model: refreshingModel,
+            sessionId: 's-0902',
+            reasoningEffort: 'persistent',
+            settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 200 },
+            now: () => 1_700_005_400_000, // 09:30
+            summaryRetryDelaysMs: [],
+        })
+        expect(cut0902Comp2.entry.openTurnId).toBe('u-0902-root')
+        expect(cut0902Comp2.entry.openTurnStartedAt).toBe(1_700_004_800_000) // 09:20 (NOT 09:02 or 09:06!)
+
+        // 08:00 start in 'high' -> 09:05 unanswered steer -> 09:10 compact in 'high' (keeping steer) -> switch to 'persistent' & respond at 09:12 -> 09:15 compact2 must persist 09:10 (never 09:05!)
+        const steerComp1 = await compactConversation(
+            [
+                {
+                    id: 'u-0800-high',
+                    sessionId: 's-steer-consec',
+                    createdAt: 1_700_000_000_000, // 08:00
+                    kind: 'user',
+                    reasoningEffort: 'high',
+                    content: [{ type: 'text', text: 'Start in high' }],
+                },
+                {
+                    id: 'a-0801-high',
+                    sessionId: 's-steer-consec',
+                    createdAt: 1_700_000_060_000, // 08:01
+                    kind: 'assistant',
+                    model: refreshingModel.id,
+                    reasoningEffort: 'high',
+                    status: 'done',
+                    stopReason: 'toolUse',
+                    content: [{ type: 'toolCall', id: 'tc-sh-1', name: 'bash', arguments: { command: 'ls' } }],
+                },
+                {
+                    id: 'tr-0802-high',
+                    sessionId: 's-steer-consec',
+                    createdAt: 1_700_000_120_000, // 08:02
+                    kind: 'toolResult',
+                    toolCallId: 'tc-sh-1',
+                    toolName: 'bash',
+                    isError: false,
+                    content: [{ type: 'text', text: 'x'.repeat(8_000) }],
+                },
+                {
+                    id: 'u-0905-unanswered-steer',
+                    sessionId: 's-steer-consec',
+                    createdAt: 1_700_003_900_000, // 09:05
+                    kind: 'user',
+                    content: [{ type: 'text', text: 'Unanswered steer before comp1' }],
+                },
+            ],
+            {
+                client: renewClient,
+                model: refreshingModel,
+                sessionId: 's-steer-consec',
+                reasoningEffort: 'high',
+                settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 100 },
+                now: () => 1_700_004_200_000, // 09:10
+                summaryRetryDelaysMs: [],
+            },
+        )
+        expect(steerComp1.entry.firstKeptEntryId).toBe('u-0905-unanswered-steer')
+        expect(steerComp1.entry.lastKeptEntryId).toBe('u-0905-unanswered-steer')
+        expect(steerComp1.entry.openTurnStartedAt).toBe(1_700_000_000_000) // 08:00
+
+        const steerComp2 = await compactConversation(
+            [
+                ...steerComp1.entries,
+                {
+                    id: 'a-0912-pers',
+                    sessionId: 's-steer-consec',
+                    createdAt: 1_700_004_320_000, // 09:12 in persistent
+                    kind: 'assistant',
+                    model: refreshingModel.id,
+                    reasoningEffort: 'persistent',
+                    status: 'done',
+                    stopReason: 'toolUse',
+                    content: [{ type: 'toolCall', id: 'tc-sh-2', name: 'bash', arguments: { command: 'pwd' } }],
+                },
+                {
+                    id: 'tr-0913-pers',
+                    sessionId: 's-steer-consec',
+                    createdAt: 1_700_004_380_000, // 09:13
+                    kind: 'toolResult',
+                    toolCallId: 'tc-sh-2',
+                    toolName: 'bash',
+                    isError: false,
+                    content: [{ type: 'text', text: 'y'.repeat(6_000) }],
+                },
+            ],
+            {
+                client: renewClient,
+                model: refreshingModel,
+                sessionId: 's-steer-consec',
+                reasoningEffort: 'persistent',
+                settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 100 },
+                now: () => 1_700_004_500_000, // 09:15
+                summaryRetryDelaysMs: [],
+            },
+        )
+        expect(steerComp2.entry.openTurnId).toBe('u-0800-high')
+        expect(steerComp2.entry.openTurnStartedAt).toBe(1_700_004_200_000) // 09:10 recovery time (NOT 09:05!)
+
+        // First compaction invoked WITH reasoningEffort='persistent' while an unanswered 09:05 steer is kept must NOT prematurely commit 09:05 before recovery succeeds
+        const steerComp1InPers = await compactConversation(
+            [
+                {
+                    id: 'u-0800-high-p',
+                    sessionId: 's-steer-first-pers',
+                    createdAt: 1_700_000_000_000, // 08:00
+                    kind: 'user',
+                    reasoningEffort: 'high',
+                    content: [{ type: 'text', text: 'Start in high' }],
+                },
+                {
+                    id: 'a-0801-high-p',
+                    sessionId: 's-steer-first-pers',
+                    createdAt: 1_700_000_060_000, // 08:01
+                    kind: 'assistant',
+                    model: refreshingModel.id,
+                    reasoningEffort: 'high',
+                    status: 'done',
+                    stopReason: 'toolUse',
+                    content: [{ type: 'toolCall', id: 'tc-shp-1', name: 'bash', arguments: { command: 'ls' } }],
+                },
+                {
+                    id: 'tr-0802-high-p',
+                    sessionId: 's-steer-first-pers',
+                    createdAt: 1_700_000_120_000, // 08:02
+                    kind: 'toolResult',
+                    toolCallId: 'tc-shp-1',
+                    toolName: 'bash',
+                    isError: false,
+                    content: [{ type: 'text', text: 'x'.repeat(8_000) }],
+                },
+                {
+                    id: 'u-0905-unanswered-steer-p',
+                    sessionId: 's-steer-first-pers',
+                    createdAt: 1_700_003_900_000, // 09:05
+                    kind: 'user',
+                    content: [{ type: 'text', text: 'Unanswered steer before persistent comp1' }],
+                },
+            ],
+            {
+                client: renewClient,
+                model: refreshingModel,
+                sessionId: 's-steer-first-pers',
+                reasoningEffort: 'persistent',
+                settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 100 },
+                now: () => 1_700_004_200_000, // 09:10
+                summaryRetryDelaysMs: [],
+            },
+        )
+        expect(steerComp1InPers.entry.firstKeptEntryId).toBe('u-0905-unanswered-steer-p')
+        expect(steerComp1InPers.entry.openTurnStartedAt).toBe(1_700_000_000_000) // stays 08:00 (NOT 09:05!)
+
+        // Cached compaction invalidates and falls back to isolated summary when persistent capability was revoked mid-session after persistent turns
+        const { client: revokedCapClient, calls: revokedCapCalls } = makeSummaryClient({
+            usage: usage(20),
+        })
+        const revokedHighOnlyModel: ModelCatalogEntry = {
+            ...model,
+            id: 'gpt-6.3-astra',
+            reasoningLevels: [
+                { id: 'low', requestValue: 'low' },
+                { id: 'high', requestValue: 'high' },
+            ],
+        }
+        const persHistoryEntries: ConversationEntry[] = [
+            {
+                id: 'u-rc-1',
+                sessionId: 's-revoked-cache',
+                createdAt: 1_700_000_000_000,
+                kind: 'user',
+                reasoningEffort: 'persistent',
+                content: [{ type: 'text', text: 'x'.repeat(15_000) }],
+            },
+            {
+                id: 'a-rc-1',
+                sessionId: 's-revoked-cache',
+                createdAt: 1_700_000_010_000,
+                kind: 'assistant',
+                model: revokedHighOnlyModel.id,
+                reasoningEffort: 'persistent',
+                status: 'done',
+                stopReason: 'stop',
+                content: [{ type: 'text', text: 'y'.repeat(15_000) }],
+            },
+            {
+                id: 'u-rc-2',
+                sessionId: 's-revoked-cache',
+                createdAt: 1_700_000_020_000,
+                kind: 'user',
+                reasoningEffort: 'high',
+                content: [{ type: 'text', text: 'Continue in high' }],
+            },
+        ]
+        // Control check: when persistent capability IS still supported, cached compaction IS used
+        const { client: intactCapClient, calls: intactCapCalls } = makeSummaryClient({
+            usage: usage(20),
+        })
+        await compactConversation(persHistoryEntries, {
+            client: intactCapClient,
+            model: refreshingModel,
+            sessionId: 's-revoked-cache',
+            sessionSystemPrompt: 'Sys',
+            reasoningEffort: 'high',
+            fastContextCompaction: false,
+            cachedContext: {
+                modelId: refreshingModel.id,
+                systemPrompt: 'Sys',
+                requestEntries: persHistoryEntries.slice(0, 2),
+                lastCachedAt: 1_700_000_015_000,
+                cacheExpiresAt: 1_700_000_300_000,
+            },
+            settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 100 },
+            now: () => 1_700_000_030_000,
+            summaryRetryDelaysMs: [],
+        })
+        expect(intactCapCalls[0]?.options?.promptCacheKey).toBe('s-revoked-cache')
+
+        // Once persistent capability is revoked, cached compaction is invalidated and falls back to isolated summary
+        await compactConversation(persHistoryEntries, {
+            client: revokedCapClient,
+            model: revokedHighOnlyModel,
+            sessionId: 's-revoked-cache',
+            sessionSystemPrompt: 'Sys',
+            reasoningEffort: 'high',
+            fastContextCompaction: false,
+            cachedContext: {
+                modelId: revokedHighOnlyModel.id,
+                systemPrompt: 'Sys',
+                requestEntries: persHistoryEntries.slice(0, 2),
+                lastCachedAt: 1_700_000_015_000,
+                cacheExpiresAt: 1_700_000_300_000,
+            },
+            settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 100 },
+            now: () => 1_700_000_030_000,
+            summaryRetryDelaysMs: [],
+        })
+        expect(revokedCapCalls.length).toBe(1)
+        // Must have fallen back to isolated summary (single synthetic user entry, NOT sharing session promptCacheKey)
+        expect(revokedCapCalls[0]?.input.entries.length).toBe(1)
+        expect(revokedCapCalls[0]?.options?.promptCacheKey).not.toBe('s-revoked-cache')
+
+        // Also invalidates cached compaction when all retained entries are 'high' but cachedContext.baseReasoningEffort was 'persistent'
+        const { client: basePersRevokedClient, calls: basePersRevokedCalls } = makeSummaryClient({
+            usage: usage(20),
+        })
+        const highOnlyEntriesAfterComp: ConversationEntry[] = [
+            {
+                id: 'u-bpr-1',
+                sessionId: 's-base-pers-revoked',
+                createdAt: 1_700_000_000_000,
+                kind: 'user',
+                reasoningEffort: 'high',
+                content: [{ type: 'text', text: 'x'.repeat(15_000) }],
+            },
+            {
+                id: 'a-bpr-1',
+                sessionId: 's-base-pers-revoked',
+                createdAt: 1_700_000_010_000,
+                kind: 'assistant',
+                model: revokedHighOnlyModel.id,
+                reasoningEffort: 'high',
+                status: 'done',
+                stopReason: 'stop',
+                content: [{ type: 'text', text: 'y'.repeat(15_000) }],
+            },
+            {
+                id: 'u-bpr-2',
+                sessionId: 's-base-pers-revoked',
+                createdAt: 1_700_000_020_000,
+                kind: 'user',
+                reasoningEffort: 'high',
+                content: [{ type: 'text', text: 'More in high' }],
+            },
+        ]
+        await compactConversation(highOnlyEntriesAfterComp, {
+            client: basePersRevokedClient,
+            model: revokedHighOnlyModel,
+            sessionId: 's-base-pers-revoked',
+            sessionSystemPrompt: 'Sys',
+            reasoningEffort: 'high',
+            fastContextCompaction: false,
+            cachedContext: {
+                modelId: revokedHighOnlyModel.id,
+                systemPrompt: 'Sys',
+                baseReasoningEffort: 'persistent',
+                requestEntries: highOnlyEntriesAfterComp.slice(0, 2),
+                lastCachedAt: 1_700_000_015_000,
+                cacheExpiresAt: 1_700_000_300_000,
+            },
+            settings: { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 100 },
+            now: () => 1_700_000_030_000,
+            summaryRetryDelaysMs: [],
+        })
+        expect(basePersRevokedCalls[0]?.input.entries.length).toBe(1)
+        expect(basePersRevokedCalls[0]?.options?.promptCacheKey).not.toBe('s-base-pers-revoked')
     })
 })

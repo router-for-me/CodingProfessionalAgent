@@ -1153,4 +1153,60 @@ describe('ModelSelect', () => {
             Object.defineProperty(window, 'innerHeight', { value: originalHeight, configurable: true })
         }
     })
+
+    it('localizes persistent reasoning level in ModelSelect trigger and ReasoningMenu across en and zh-CN', async () => {
+        const user = userEvent.setup()
+        const prevLang = i18n.language
+        modelsState = [
+            {
+                id: 'gpt-6.3-astra',
+                label: 'GPT-6.3-Astra',
+                supportsFast: true,
+                reasoningLevels: [
+                    { id: 'high', requestValue: 'high', labelKey: 'composer.reasoning.high' },
+                    // Legacy cached shape without labelKey to verify fallback localization too
+                    { id: 'persistent', requestValue: 'persistent', fallbackLabel: 'persistent' },
+                ],
+                input: ['text'],
+                contextWindow: 272_000,
+                maxTokens: 32_768,
+            },
+        ]
+        settingsState = {
+            ...settingsState,
+            modelId: 'gpt-6.3-astra',
+            reasoningLevel: 'persistent',
+        }
+
+        try {
+            await act(async () => {
+                await i18n.changeLanguage('en')
+            })
+            const { unmount } = render(<ModelSelect />)
+            const enTrigger = screen.getByRole('button', { name: 'Model' })
+            expect(enTrigger).toHaveTextContent('GPT-6.3-Astra')
+            expect(enTrigger).toHaveTextContent('Persistent')
+            unmount()
+
+            await act(async () => {
+                await i18n.changeLanguage('zh-CN')
+            })
+            render(<ModelSelect />)
+            const zhTrigger = screen.getByRole('button', { name: '模型' })
+            expect(zhTrigger).toHaveTextContent('GPT-6.3-Astra')
+            expect(zhTrigger).toHaveTextContent('持久')
+
+            await user.click(zhTrigger)
+            await user.click(screen.getByRole('menuitem', { name: '高级' }))
+            await user.click(screen.getByRole('menuitem', { name: /推理强度/ }))
+            expect(screen.getByRole('menuitemradio', { name: '持久' })).toHaveAttribute(
+                'aria-checked',
+                'true',
+            )
+        } finally {
+            await act(async () => {
+                await i18n.changeLanguage(prevLang)
+            })
+        }
+    })
 })

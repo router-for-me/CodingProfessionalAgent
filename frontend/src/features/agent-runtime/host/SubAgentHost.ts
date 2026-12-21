@@ -911,6 +911,7 @@ const KNOWN_REASONING_EFFORTS: ReadonlySet<string> = new Set([
     'xhigh',
     'max',
     'ultra',
+    'persistent',
 ])
 
 /**
@@ -975,7 +976,13 @@ export function resolveChildReasoning(
         )
         if (fallbackMatch) return fallbackMatch.requestValue ?? fallbackMatch.id
     }
-    return levels[0]?.requestValue ?? levels[0]?.id
+    const nonPersistent = levels.find(
+        (option) =>
+            option.id?.toLowerCase() !== 'persistent' &&
+            option.requestValue?.toLowerCase() !== 'persistent',
+    )
+    const defaultOption = nonPersistent ?? levels[0]
+    return defaultOption?.requestValue ?? defaultOption?.id
 }
 
 export function resolveCatalogModel(
@@ -998,11 +1005,28 @@ export function resolveCatalogModel(
     )
     if (match) return match
 
-    return {
+    const next: ModelCatalogEntry = {
         ...fallback,
         id: requested,
         label: requested,
     }
+    if (next.persistentConfig !== undefined) {
+        delete next.persistentConfig
+    }
+    if (next.cpaCapabilities !== undefined) {
+        delete next.cpaCapabilities
+    }
+    if (Array.isArray(next.reasoningLevels)) {
+        const filteredLevels = next.reasoningLevels.filter(
+            (option) =>
+                option.id?.toLowerCase() !== 'persistent' &&
+                option.requestValue?.toLowerCase() !== 'persistent',
+        )
+        if (filteredLevels.length !== next.reasoningLevels.length) {
+            next.reasoningLevels = filteredLevels
+        }
+    }
+    return next
 }
 
 export class SubAgentHost {

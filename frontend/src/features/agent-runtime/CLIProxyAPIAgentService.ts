@@ -940,6 +940,9 @@ export function adaptCodexClientToProtocolClient(
                       connectionMode: (streamOpts as any).connectionMode,
                       promptCacheKey: streamOpts.promptCacheKey,
                       maxOutputTokens: streamOpts.maxOutputTokens,
+                      ...(streamOpts.isSummary !== undefined
+                          ? { isSummary: streamOpts.isSummary }
+                          : {}),
                   }
                 : undefined
             return client.stream(input, signal, codexOpts)
@@ -991,6 +994,8 @@ export class CLIProxyAPIAgentService implements AgentService {
 
     private runtimeInfo: RuntimeInfo | null = null
     private connectionManager: ProtocolConnectionManager | null = null
+    /** Per-provider root connection managers isolated within the active (baseUrl, apiKey) namespace. */
+    private readonly connectionManagersByProvider = new Map<string, ProtocolConnectionManager>()
     /** Opaque namespace token for the current (baseUrl, apiKey) identity — never a key hash. */
     private connectionNamespace: string | null = null
     /** Exact auth config bound to the current namespace (for rotate-on-change). */
@@ -1737,7 +1742,12 @@ export class CLIProxyAPIAgentService implements AgentService {
                 // Same config as the active owner → allow; different → typed reject.
                 this.assertActiveAllowsConfig(baseUrl, apiKey)
 
-                await this.ensureAuthNamespace(baseUrl, apiKey, signal)
+                await this.ensureAuthNamespace(
+                    baseUrl,
+                    apiKey,
+                    signal,
+                    this.resolveEffectiveProtocolProviderId(prepared.protocolProviderId),
+                )
 
                 // Reconfirm after possible dispose wait.
                 throwIfAborted(signal)
@@ -2609,9 +2619,12 @@ export class CLIProxyAPIAgentService implements AgentService {
 
         const controller = new AbortController()
         const unlink = linkAbortSignals(request.signal, controller)
+        const effectiveProviderId = this.resolveEffectiveProtocolProviderId(
+            prepared.protocolProviderId,
+        )
         // Child runs must not reuse the parent's session socket / namespace.
         // A dedicated manager keeps the child's model on its own upstream connection.
-        const manager = this.createConnectionManager(this.bridge) ?? null
+        const manager = this.createConnectionManager(this.bridge, effectiveProviderId) ?? null
         const namespace = this.generateId()
         let modelInvoker: RunScopedModelInvoker | undefined
         const op = {
@@ -2625,12 +2638,13 @@ export class CLIProxyAPIAgentService implements AgentService {
         try {
             throwIfAborted(controller.signal)
             this.assertNotDisposed()
-
             const client = this.createClientInstance({
                 bridge: this.bridge,
                 apiKey: prepared.apiKey,
                 baseUrl: prepared.baseUrl,
                 sessionId: request.sessionId,
+                protocolProviderId: effectiveProviderId,
+                isSubAgent: true,
                 now: this.now,
                 generateRequestId: this.generateId,
                 connectionManager: manager ?? undefined,
@@ -2742,6 +2756,7 @@ export class CLIProxyAPIAgentService implements AgentService {
                     baseUrl: prepared.baseUrl,
                     sessionId: `${parentSessionId}:isolated:${invocationId}`,
                     protocolProviderId: providerId,
+                    isSubAgent: true,
                     now: this.now,
                     generateRequestId: this.generateId,
                     connectionManager: manager ?? undefined,
@@ -3791,16 +3806,24 @@ export class CLIProxyAPIAgentService implements AgentService {
         while (this.drainingWarmers.size > 0) {
             await Promise.allSettled(Array.from(this.drainingWarmers))
         }
-        if (this.connectionManager) {
-            const manager = this.connectionManager
+        if (this.connectionManager || this.connectionManagersByProvider.size > 0) {
+            const managersToDispose = new Set<ProtocolConnectionManager>(
+                this.connectionManagersByProvider.values(),
+            )
+            if (this.connectionManager) {
+                managersToDispose.add(this.connectionManager)
+            }
+            this.connectionManagersByProvider.clear()
             this.connectionManager = null
             this.connectionNamespace = null
             this.connectionAuth = null
-            if (typeof manager.dispose === 'function') {
-                try {
-                    await manager.dispose()
-                } catch {
-                    // observe dispose failures; never leave unhandled rejections
+            for (const manager of managersToDispose) {
+                if (typeof manager.dispose === 'function') {
+                    try {
+                        await manager.dispose()
+                    } catch {
+                        // observe dispose failures; never leave unhandled rejections
+                    }
                 }
             }
         }
@@ -3894,46 +3917,55 @@ export class CLIProxyAPIAgentService implements AgentService {
     }
 
     /**
-     * Rotate/install the connection manager for exact (baseUrl, apiKey).
+     * Rotate/install the connection manager for exact (baseUrl, apiKey), isolated per providerId
+     * so concurrent sessions on different protocol providers never dispose each other's sockets.
      * Must be called while holding configMutex.
-     *
-     * Prepare-path active awareness lives in prepare() so stream/compact can
-     * still install a manager for their own prepared config.
-     *
-     * Old dispose may hang: wait is abortable + bounded by disposeTimeoutMs.
-     * Caller abort releases the mutex (via caller finally) while background
-     * disposal continues; new managers are never the disposing old instance.
      */
     private async ensureAuthNamespace(
         baseUrl: string,
         apiKey: string,
         signal?: AbortSignal,
+        providerId?: string,
     ): Promise<{ manager: ProtocolConnectionManager | null; namespace: string }> {
         this.assertNotDisposed()
         throwIfAborted(signal)
 
         const authChanged = !this.authMatches(baseUrl, apiKey)
+        const providerKey = providerId ?? ''
 
-        // Same exact config: reuse manager/namespace (no dispose).
-        if (!authChanged && this.connectionManager && this.connectionNamespace) {
+        // Same exact auth & already-created provider manager: reuse without disposing anything.
+        if (
+            !authChanged &&
+            this.connectionNamespace &&
+            this.connectionManagersByProvider.has(providerKey)
+        ) {
+            const existing = this.connectionManagersByProvider.get(providerKey) ?? null
+            this.connectionManager = existing
             return {
-                manager: this.connectionManager,
+                manager: existing,
                 namespace: this.connectionNamespace,
             }
         }
 
-        if (authChanged && this.connectionManager) {
-            const previous = this.connectionManager
+        if (authChanged && (this.connectionManager || this.connectionManagersByProvider.size > 0)) {
+            const previousManagers = new Set<ProtocolConnectionManager>(
+                this.connectionManagersByProvider.values(),
+            )
+            if (this.connectionManager) {
+                previousManagers.add(this.connectionManager)
+            }
             const previousApiKey = this.connectionAuth?.apiKey ?? ''
-            // Drop refs immediately so nothing reuses the disposing manager.
+            // Drop refs immediately so nothing reuses the disposing managers.
+            this.connectionManagersByProvider.clear()
             this.connectionManager = null
             this.connectionNamespace = null
             this.connectionAuth = null
 
-            const disposePromise = this.trackBackgroundDispose(
-                previous,
-                [apiKey, previousApiKey],
-            )
+            const disposePromise = Promise.all(
+                Array.from(previousManagers).map((mgr) =>
+                    this.trackBackgroundDispose(mgr, [apiKey, previousApiKey]),
+                ),
+            ).then(() => undefined)
 
             // Abortable + bounded wait. On abort: throw (caller releases mutex);
             // disposal keeps running in the background. On timeout: proceed to
@@ -3947,13 +3979,22 @@ export class CLIProxyAPIAgentService implements AgentService {
             // Opaque service-assigned token — never a hash of the API key.
             this.connectionNamespace = this.generateId()
             this.sessionCachedContexts.clear()
-        }
-        if (!this.connectionManager || authChanged) {
-            this.connectionManager = this.createConnectionManager(this.bridge) ?? null
             this.connectionAuth = { baseUrl, apiKey }
         }
+
+        let manager = this.connectionManagersByProvider.get(providerKey) ?? null
+        if (!this.connectionManagersByProvider.has(providerKey)) {
+            manager = this.createConnectionManager(this.bridge, providerId) ?? null
+            if (manager) {
+                this.connectionManagersByProvider.set(providerKey, manager)
+            }
+            if (!this.connectionAuth) {
+                this.connectionAuth = { baseUrl, apiKey }
+            }
+        }
+        this.connectionManager = manager
         return {
-            manager: this.connectionManager,
+            manager,
             namespace: this.connectionNamespace,
         }
     }
@@ -4054,6 +4095,7 @@ export class CLIProxyAPIAgentService implements AgentService {
                 prepared.baseUrl,
                 prepared.apiKey,
                 signal,
+                this.resolveEffectiveProtocolProviderId(prepared.protocolProviderId),
             )
         } finally {
             release()

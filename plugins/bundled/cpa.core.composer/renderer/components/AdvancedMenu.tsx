@@ -2,7 +2,7 @@ import { useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronRight, ChevronUp, cn, useTranslation } from '@cpa/plugin-ui'
 import type { ModelCatalogEntry, ModelReasoningOption, ReasoningLevel, Speed } from '@cpa/plugin-api'
-import { FALLBACK_MODEL_CATALOG, type ActiveSubmenu } from '../types.js'
+import { FALLBACK_MODEL_CATALOG, REASONING_LABEL_KEYS, type ActiveSubmenu } from '../types.js'
 import { ModelOptionsMenu } from './ModelOptionsMenu.js'
 import { ReasoningMenu } from './ReasoningMenu.js'
 import { SpeedMenu } from './SpeedMenu.js'
@@ -118,16 +118,36 @@ export function AdvancedMenu({
             option.id === reasoningLevel ||
             option.requestValue === reasoningLevel,
     )
+    const currentReasoningNormalizedId = String(
+        (currentReasoning as any)?.id ?? (currentReasoning as any)?.value ?? '',
+    )
+        .trim()
+        .toLowerCase()
+    const currentReasoningRawFallback = (currentReasoning as any)?.fallbackLabel as
+        | string
+        | undefined
+    const currentReasoningHasCustomFallback =
+        Boolean(currentReasoningRawFallback) &&
+        currentReasoningRawFallback!.trim().toLowerCase() !== currentReasoningNormalizedId
+    const currentReasoningKnownKey = Object.prototype.hasOwnProperty.call(
+        REASONING_LABEL_KEYS,
+        currentReasoningNormalizedId,
+    )
+        ? REASONING_LABEL_KEYS[currentReasoningNormalizedId]
+        : undefined
+    const currentReasoningLabelKey =
+        (currentReasoning as any)?.labelKey ??
+        (!currentReasoningHasCustomFallback ? currentReasoningKnownKey : undefined)
     const currentReasoningLabel = currentReasoning
-        ? (currentReasoning as any).labelKey
-            ? t((currentReasoning as any).labelKey, {
+        ? currentReasoningLabelKey
+            ? t(currentReasoningLabelKey, {
                   defaultValue:
-                      (currentReasoning as any).fallbackLabel ??
+                      currentReasoningRawFallback ??
                       (currentReasoning as any).label ??
                       (currentReasoning as any).value ??
                       (currentReasoning as any).id,
               })
-            : (currentReasoning as any).fallbackLabel ??
+            : currentReasoningRawFallback ??
               (currentReasoning as any).label ??
               (currentReasoning as any).value ??
               (currentReasoning as any).id

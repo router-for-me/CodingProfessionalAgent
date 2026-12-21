@@ -743,4 +743,46 @@ describe('migrateLegacyMessages', () => {
         ])
         expect(projectConversation(migrated, { isBotSession: true })).toEqual([])
     })
+
+    it('preserves assistant.interrupted and compaction openTurnId/openTurnStartedAt across live and restart hydration', () => {
+        const raw = [
+            {
+                id: 'a-int',
+                sessionId: 's-persist',
+                createdAt: 100,
+                kind: 'assistant',
+                version: 1,
+                content: [{ type: 'toolCall', id: 'c1', name: 'bash', arguments: {} }],
+                status: 'done',
+                stopReason: 'toolUse',
+                interrupted: true,
+                reasoningEffort: 'persistent',
+            },
+            {
+                id: 'comp-open',
+                sessionId: 's-persist',
+                createdAt: 200,
+                kind: 'compaction',
+                version: 1,
+                summary: 'Compacted summary',
+                firstKeptEntryId: 'a-int',
+                openTurnId: 'u-root',
+                openTurnStartedAt: 50,
+            },
+        ]
+        for (const mode of ['live', 'restart'] as const) {
+            const hydrated = migrateLegacyMessages('s-persist', JSON.parse(JSON.stringify(raw)), { mode })
+            expect(hydrated).toHaveLength(2)
+            expect(hydrated[0]).toMatchObject({
+                kind: 'assistant',
+                interrupted: true,
+                reasoningEffort: 'persistent',
+            })
+            expect(hydrated[1]).toMatchObject({
+                kind: 'compaction',
+                openTurnId: 'u-root',
+                openTurnStartedAt: 50,
+            })
+        }
+    })
 })

@@ -152,5 +152,29 @@ describe('SubagentRolesSection', () => {
         // Options should include Determined by model and standard levels
         expect(screen.getByRole('option', { name: 'Determined by model' })).toBeInTheDocument()
         expect(screen.getByRole('option', { name: 'High' })).toBeInTheDocument()
+        expect(screen.queryByRole('option', { name: 'Persistent' })).toBeNull()
+    })
+
+    it('does not re-append persistent reasoningEffort when the selected model is uncataloged or lacks persistent support', () => {
+        const onChange = vi.fn()
+        render(
+            <SubagentRolesSection
+                roles={[
+                    {
+                        id: 'r-stale-pers',
+                        name: 'Stale Persistent Role',
+                        description: 'Previously saved with persistent',
+                        modelId: 'uncataloged-model',
+                        reasoningEffort: 'persistent',
+                    },
+                ]}
+                onChange={onChange}
+            />,
+        )
+
+        const reasoningCombobox = screen.getByRole('combobox', { name: 'Reasoning Effort' })
+        expect(reasoningCombobox).toHaveTextContent('Determined by model')
+        fireEvent.click(reasoningCombobox)
+        expect(screen.queryByRole('option', { name: 'Persistent' })).toBeNull()
     })
 })

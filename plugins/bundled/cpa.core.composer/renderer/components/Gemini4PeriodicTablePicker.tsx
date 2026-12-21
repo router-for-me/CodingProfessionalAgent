@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from 'react-dom'
 import { Check, Sparkles, X, cn, useTranslation, useWorkspaceVisible } from '@cpa/plugin-ui'
 import type { ModelCatalogEntry, ModelReasoningOption, ModelSettingsConfig } from '@cpa/plugin-api'
+import { REASONING_LABEL_KEYS } from '../types.js'
 import {
     PERIODIC_ELEMENTS,
     PERIODIC_SERIES_PLACEHOLDERS,
@@ -50,6 +51,7 @@ const DEFAULT_REASONING_LABELS: Record<string, string> = {
     xhigh: 'Extra high',
     'extra-high': 'Extra high',
     max: 'Max',
+    persistent: 'Persistent',
     auto: 'Auto',
     default: 'Default',
 }
@@ -58,9 +60,29 @@ function getReasoningOptionLabel(
     translate: (key: string, options?: { defaultValue?: string }) => string,
     option: ModelReasoningOption,
 ): string {
-    const fallback = DEFAULT_REASONING_LABELS[option.id] ?? option.fallbackLabel ?? option.id
-    if (!option.labelKey) return fallback
-    return translate(option.labelKey, { defaultValue: fallback })
+    const rawId = String(option.id ?? (option as any).value ?? '')
+    const normalizedId = rawId.trim().toLowerCase()
+    const rawFallback =
+        option.fallbackLabel ?? ((option as any).label as string | undefined)
+    const hasCustomFallback =
+        Boolean(rawFallback) && rawFallback!.trim().toLowerCase() !== normalizedId
+    const knownDefault = Object.prototype.hasOwnProperty.call(
+        DEFAULT_REASONING_LABELS,
+        normalizedId,
+    )
+        ? DEFAULT_REASONING_LABELS[normalizedId]
+        : Object.prototype.hasOwnProperty.call(DEFAULT_REASONING_LABELS, rawId)
+          ? DEFAULT_REASONING_LABELS[rawId]
+          : undefined
+    const knownLabelKey = Object.prototype.hasOwnProperty.call(REASONING_LABEL_KEYS, normalizedId)
+        ? REASONING_LABEL_KEYS[normalizedId]
+        : undefined
+    const fallback = hasCustomFallback
+        ? rawFallback!
+        : knownDefault ?? rawFallback ?? rawId
+    const labelKey = option.labelKey ?? (!hasCustomFallback ? knownLabelKey : undefined)
+    if (!labelKey) return fallback
+    return translate(labelKey, { defaultValue: fallback })
 }
 
 function resolveHorizontalAnchorElement(

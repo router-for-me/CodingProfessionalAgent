@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ConversationEntry, ModelCatalogEntry, ProtocolStreamInput } from '@cpa/plugin-api'
 import { CodexClient } from './codexClient.js'
+import { CodexConnectionManager } from './codexConnectionManager.js'
 import { CodexProtocolSession } from './CodexProtocolSession.js'
 import { buildCodexRequest } from './codexRequest.js'
+import { PERSISTENT_REPLACEMENT_NOTICE } from './persistentMode.js'
 
 const model: ModelCatalogEntry = {
     id: 'reasoning-model', label: 'Reasoning Model', supportsFast: false,
@@ -126,5 +128,122 @@ describe('CodexProtocolSession reasoning effort', () => {
         await preTurnCompactSession.dispose()
         expect(stream.mock.calls[3]?.[0].baseReasoningEffort).toBe('low')
         expect(stream.mock.calls[4]?.[0].baseReasoningEffort).toBe('high')
+    })
+
+    it('preserves historical persistent prefixes across freshly created CodexProtocolSession instances sharing a CodexConnectionManager across 3 turns', async () => {
+        const builtBodies: ReturnType<typeof buildCodexRequest>[] = []
+        vi.spyOn(CodexClient.prototype, 'stream').mockImplementation(async function* (input) {
+            builtBodies.push(
+                buildCodexRequest({
+                    model: input.model,
+                    sessionId: 's-persist',
+                    systemPrompt: input.systemPrompt,
+                    entries: input.entries,
+                    reasoningEffort: input.reasoningEffort,
+                    baseReasoningEffort: input.baseReasoningEffort,
+                    persistentSessionState: input.persistentSessionState,
+                    recordPersistentInstructionSnapshots: input.recordPersistentInstructionSnapshots,
+                }),
+            )
+            return input.seed
+        })
+        const sharedManager = new CodexConnectionManager({} as any)
+        const baseTs = Date.UTC(2026, 3, 20, 8, 0, 0)
+
+        const modelV1: ModelCatalogEntry = {
+            ...model,
+            id: 'gpt-6.3-astra',
+            reasoningLevels: [
+                { id: 'high', requestValue: 'high' },
+                { id: 'persistent', requestValue: 'persistent' },
+            ],
+            persistentConfig: {
+                instructions: 'Persistent V1 instructions.',
+                turnBudget: {
+                    instructions: 'Budget V1.',
+                    deadlineTemplate: 'Deadline: {{ deadline }}.',
+                    budgetSeconds: 7200,
+                    refreshIntervalSeconds: 0,
+                },
+            },
+        }
+        const modelV2: ModelCatalogEntry = {
+            ...modelV1,
+            persistentConfig: {
+                instructions: 'Persistent V2 instructions.',
+                turnBudget: {
+                    instructions: 'Budget V2.',
+                    deadlineTemplate: 'Deadline: {{ deadline }}.',
+                    budgetSeconds: 14400,
+                    refreshIntervalSeconds: 0,
+                },
+            },
+        }
+
+        const u1: ConversationEntry = {
+            id: 'u1', sessionId: 's-persist', createdAt: baseTs, kind: 'user',
+            reasoningEffort: 'persistent', content: [{ type: 'text', text: 'Turn 1' }],
+        }
+        const a1: ConversationEntry = {
+            id: 'a1', sessionId: 's-persist', createdAt: baseTs + 5_000, kind: 'assistant',
+            reasoningEffort: 'persistent', model: modelV1.id, status: 'done', stopReason: 'stop',
+            content: [{ type: 'text', text: 'Reply 1' }],
+        }
+        const u2: ConversationEntry = {
+            id: 'u2', sessionId: 's-persist', createdAt: baseTs + 60_000, kind: 'user',
+            reasoningEffort: 'persistent', content: [{ type: 'text', text: 'Turn 2 still V1' }],
+        }
+        const a2: ConversationEntry = {
+            id: 'a2', sessionId: 's-persist', createdAt: baseTs + 65_000, kind: 'assistant',
+            reasoningEffort: 'persistent', model: modelV1.id, status: 'done', stopReason: 'stop',
+            content: [{ type: 'text', text: 'Reply 2' }],
+        }
+        const u3: ConversationEntry = {
+            id: 'u3', sessionId: 's-persist', createdAt: baseTs + 120_000, kind: 'user',
+            reasoningEffort: 'persistent', content: [{ type: 'text', text: 'Turn 3 under V2' }],
+        }
+
+        const makeOwnedTurnSession = () =>
+            new CodexProtocolSession({
+                sessionId: 's-persist',
+                baseUrl: 'https://proxy.test/v1',
+                apiKey: 'key',
+                bridge: {},
+                connectionManager: sharedManager,
+                connectionNamespace: 'ns-1',
+            })
+
+        // Turn 1: fresh session instance (V1)
+        const s1 = makeOwnedTurnSession()
+        await collectStream(s1, { ...streamInput([u1], 'persistent'), model: modelV1 })
+        await s1.dispose()
+
+        // Turn 2: brand-new session instance sharing manager (still V1 -> deduped, must ALSO record u2 snapshot!)
+        const s2 = makeOwnedTurnSession()
+        await collectStream(s2, { ...streamInput([u1, a1, u2], 'persistent'), model: modelV1 })
+        await s2.dispose()
+
+        // Turn 3: brand-new session instance sharing manager (catalog updated to V2 + 4h budget)
+        const s3 = makeOwnedTurnSession()
+        await collectStream(s3, { ...streamInput([u1, a1, u2, a2, u3], 'persistent'), model: modelV2 })
+        await s3.dispose()
+
+        const [body1, body2, body3] = builtBodies
+        expect(body2!.input.slice(0, body1!.input.length)).toEqual(body1!.input)
+        // Turn 3 MUST preserve Turn 2's entire prefix (including Turn 2's 2h deadline and V1 dedupe)!
+        expect(body3!.input.slice(0, body2!.input.length)).toEqual(body2!.input)
+
+        const turn3DeltaDev = body3!.input
+            .slice(body2!.input.length)
+            .filter((item: any) => item.role === 'developer')
+            .map((item: any) => item.content[0].text as string)
+
+        expect(turn3DeltaDev).toContain(
+            `<persistent_mode>\n${PERSISTENT_REPLACEMENT_NOTICE}\n\nPersistent V2 instructions.\n</persistent_mode>`,
+        )
+        expect(turn3DeltaDev.some((text) => text.includes('Budget V2.') && text.includes('2026-04-20 12:02:00 UTC'))).toBe(true)
+
+        sharedManager.closeSession('s-persist')
+        await sharedManager.dispose()
     })
 })

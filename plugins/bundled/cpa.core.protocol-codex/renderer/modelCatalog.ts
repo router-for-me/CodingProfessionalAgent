@@ -1,4 +1,10 @@
-import type { ModelCatalogEntry, ModelInputModality, ModelReasoningOption } from '@cpa/plugin-api'
+import type {
+    ModelCatalogEntry,
+    ModelInputModality,
+    ModelPersistentConfig,
+    ModelPersistentTurnBudget,
+    ModelReasoningOption,
+} from '@cpa/plugin-api'
 import { isGeminiModelId } from '../shared/gemini.js'
 
 const MODEL_CATALOG_TIMEOUT_MS = 60_000
@@ -11,6 +17,7 @@ const CANONICAL_REASONING_ORDER = [
     'high',
     'xhigh',
     'max',
+    'persistent',
 ] as const
 
 const REASONING_LABEL_KEYS = new Map<string, string>([
@@ -22,6 +29,7 @@ const REASONING_LABEL_KEYS = new Map<string, string>([
     ['xhigh', 'composer.reasoning.xhigh'],
     ['max', 'composer.reasoning.max'],
     ['ultra', 'composer.reasoning.ultra'],
+    ['persistent', 'composer.reasoning.persistent'],
 ])
 
 const CANONICAL_EFFORT_ALIASES = new Map<string, string>([
@@ -68,6 +76,83 @@ function positiveNumber(value: unknown, fallback: number): number {
 function parseCpaCapabilities(value: unknown): ModelCatalogEntry['cpaCapabilities'] {
     if (!isRecord(value) || typeof value.web_search !== 'boolean') return undefined
     return { webSearch: value.web_search }
+}
+
+function parsePersistentTurnBudget(value: unknown): ModelPersistentTurnBudget | undefined {
+    if (!isRecord(value)) return undefined
+    const instructions = typeof value.instructions === 'string' ? value.instructions.trim() : ''
+    const deadlineTemplate =
+        typeof value.deadline_template === 'string' ? value.deadline_template.trim() : ''
+    const maxU32Seconds = 0xffff_ffff
+    const budgetSeconds =
+        typeof value.budget_seconds === 'number' &&
+        Number.isInteger(value.budget_seconds) &&
+        value.budget_seconds > 0 &&
+        value.budget_seconds <= maxU32Seconds
+            ? value.budget_seconds
+            : 0
+    const rawRefresh = value.refresh_interval_seconds
+    const refreshValid =
+        rawRefresh === undefined ||
+        rawRefresh === null ||
+        (typeof rawRefresh === 'number' &&
+            Number.isInteger(rawRefresh) &&
+            rawRefresh >= 0 &&
+            rawRefresh <= maxU32Seconds)
+    const refreshIntervalSeconds =
+        typeof rawRefresh === 'number' &&
+        Number.isInteger(rawRefresh) &&
+        rawRefresh >= 0 &&
+        rawRefresh <= maxU32Seconds
+            ? rawRefresh
+            : 0
+
+    if (
+        !instructions ||
+        !deadlineTemplate ||
+        !/\{\{\s*deadline\s*\}\}/.test(deadlineTemplate) ||
+        budgetSeconds <= 0 ||
+        !refreshValid
+    ) {
+        return undefined
+    }
+
+    return {
+        instructions,
+        deadlineTemplate,
+        budgetSeconds,
+        refreshIntervalSeconds,
+    }
+}
+
+function parsePersistentConfig(
+    modelMessages: unknown,
+    hasPersistentLevel: boolean,
+): ModelPersistentConfig | undefined {
+    if (!isRecord(modelMessages)) {
+        return hasPersistentLevel ? { turnBudget: null } : undefined
+    }
+    const instructions =
+        typeof modelMessages.persistent_instructions === 'string'
+            ? modelMessages.persistent_instructions
+            : undefined
+    const hasTurnBudgetField = Object.prototype.hasOwnProperty.call(
+        modelMessages,
+        'persistent_turn_budget',
+    )
+    let turnBudget: ModelPersistentTurnBudget | null | undefined
+    if (hasTurnBudgetField) {
+        turnBudget = parsePersistentTurnBudget(modelMessages.persistent_turn_budget) ?? null
+    } else if (hasPersistentLevel || instructions !== undefined) {
+        turnBudget = null
+    }
+    if (instructions === undefined && turnBudget === undefined) {
+        return undefined
+    }
+    return {
+        ...(instructions !== undefined ? { instructions } : {}),
+        ...(turnBudget !== undefined ? { turnBudget } : {}),
+    }
 }
 
 function reasoningOptions(value: unknown): readonly ModelReasoningOption[] {
@@ -163,13 +248,19 @@ export function parseModelCatalog(payload: unknown): readonly ModelCatalogEntry[
         const cpaCapabilities = isGeminiModelId(id)
             ? { webSearch: true }
             : parseCpaCapabilities(rawModel.cpa_capabilities)
+        const parsedReasoningLevels = reasoningOptions(rawModel.supported_reasoning_levels)
+        const hasPersistentLevel = parsedReasoningLevels.some(
+            (level) => level.id === 'persistent' || level.requestValue === 'persistent',
+        )
+        const persistentConfig = parsePersistentConfig(rawModel.model_messages, hasPersistentLevel)
         return [{
             id,
             label,
             ...(description ? { description } : {}),
             ...(cpaCapabilities ? { cpaCapabilities } : {}),
+            ...(persistentConfig ? { persistentConfig } : {}),
             supportsFast: Array.isArray(rawModel.service_tiers) && rawModel.service_tiers.length > 0,
-            reasoningLevels: reasoningOptions(rawModel.supported_reasoning_levels),
+            reasoningLevels: parsedReasoningLevels,
             input: parseInputModalities(rawModel.input_modalities),
             contextWindow: positiveNumber(
                 rawModel.context_window,

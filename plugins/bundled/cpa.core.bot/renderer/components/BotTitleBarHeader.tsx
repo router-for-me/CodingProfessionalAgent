@@ -2,6 +2,7 @@ import { useMemo } from 'react'
 import { cn, useModelCatalog, useSessions, useTranslation } from '@cpa/plugin-ui'
 import { hasBotConnectionError } from '../../shared/botTypes.js'
 import { useBotStore } from '../stores/botStore.js'
+import { formatBotReasoningEffortLabel } from '../utils/reasoningLabels.js'
 
 export interface BotTitleBarHeaderProps {
     sessionId?: string | null
@@ -34,8 +35,10 @@ export function BotTitleBarHeader({ sessionId, sessionTitle }: BotTitleBarHeader
     const displayName = bot?.name || sessionTitle || session?.title || ''
     const modelId = bot?.modelId ?? session?.modelId ?? ''
     const reasoningEffort = bot?.reasoningEffort ?? session?.reasoningEffort ?? null
-    const modelLabel = modelId
-        ? (models.find((m) => m.id === modelId)?.label ?? modelId)
+    const matchedModel = modelId ? models.find((m) => m.id === modelId) : undefined
+    const modelLabel = modelId ? (matchedModel?.label ?? modelId) : ''
+    const reasoningLabel = reasoningEffort
+        ? formatBotReasoningEffortLabel(reasoningEffort, matchedModel, t)
         : ''
     const hasConnectionError = hasBotConnectionError(bot)
     const connectionTooltip = hasConnectionError
@@ -69,8 +72,8 @@ export function BotTitleBarHeader({ sessionId, sessionTitle }: BotTitleBarHeader
                         className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]"
                     >
                         <span>{modelLabel}</span>
-                        {reasoningEffort ? (
-                            <span className="text-[var(--text-muted)]">· {reasoningEffort}</span>
+                        {reasoningLabel ? (
+                            <span className="text-[var(--text-muted)]">· {reasoningLabel}</span>
                         ) : null}
                     </span>
                     <span

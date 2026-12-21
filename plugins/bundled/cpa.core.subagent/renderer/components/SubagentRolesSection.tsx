@@ -51,13 +51,14 @@ export function getReasoningOptionsForModel(
         const mapped: CustomSelectOption<string>[] = matchedModel.reasoningLevels
             .filter((lvl) => lvl.id.trim().toLowerCase() !== 'ultra')
             .map((lvl) => {
-                let label = lvl.fallbackLabel || lvl.id
+                const normalizedId = lvl.id.trim().toLowerCase()
+                let label = lvl.fallbackLabel || (normalizedId === 'persistent' ? 'Persistent' : lvl.id)
                 if (lvl.labelKey) {
                     const tr = t(lvl.labelKey)
                     if (tr && tr !== lvl.labelKey) label = tr
                 } else {
-                    const tr = t(`composer.reasoning.${lvl.id}`, lvl.id)
-                    if (tr) label = tr
+                    const tr = t(`composer.reasoning.${normalizedId}`, label)
+                    if (tr && tr !== `composer.reasoning.${normalizedId}`) label = tr
                 }
                 return {
                     value: lvl.id,
@@ -98,7 +99,11 @@ function SubagentRoleCard({
 
     const roleReasoningOptions = useMemo(() => {
         const opts = getReasoningOptionsForModel(role.modelId, rawCatalogModels, t)
-        if (role.reasoningEffort && !opts.some((opt) => opt.value === role.reasoningEffort)) {
+        if (
+            role.reasoningEffort &&
+            role.reasoningEffort.trim().toLowerCase() !== 'persistent' &&
+            !opts.some((opt) => opt.value === role.reasoningEffort)
+        ) {
             opts.push({
                 value: role.reasoningEffort,
                 label: t(`composer.reasoning.${role.reasoningEffort}`, role.reasoningEffort),
@@ -106,6 +111,12 @@ function SubagentRoleCard({
         }
         return opts
     }, [role.modelId, role.reasoningEffort, rawCatalogModels, t])
+
+    const effectiveReasoningEffort = roleReasoningOptions.some(
+        (opt) => opt.value === role.reasoningEffort,
+    )
+        ? role.reasoningEffort
+        : 'default'
 
     const handleModelChange = (nextModelId: string) => {
         const nextReasoningOptions = getReasoningOptionsForModel(nextModelId, rawCatalogModels, t)
@@ -205,7 +216,7 @@ function SubagentRoleCard({
                         {t('settings.subagents.roles.reasoning', '思考量')}
                     </label>
                     <CustomSelect<string>
-                        value={role.reasoningEffort}
+                        value={effectiveReasoningEffort}
                         options={roleReasoningOptions}
                         onChange={(val) => onUpdate({ reasoningEffort: val })}
                         ariaLabel={t(

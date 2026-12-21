@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { HostServicesProvider } from '@cpa/plugin-ui'
+import { HostServicesProvider, I18nextProvider } from '@cpa/plugin-ui'
 import type { HostServices, ModelCatalogEntry, ModelCatalogService, SettingsService } from '@cpa/plugin-api'
 import { ModelsSection, DEFAULT_MODEL_SETTINGS } from './ModelsSection.js'
 
@@ -645,5 +645,51 @@ describe('ModelsSection', () => {
             )
         })
         expect(refreshButton).not.toBeDisabled()
+    })
+
+    it('localizes persistent reasoning effort in the model list across English and Simplified Chinese (including legacy cached entries without labelKey)', async () => {
+        mockSettings.modelSettings.enableAll = false
+        currentModels = [
+            {
+                id: 'gpt-6.3-astra',
+                label: 'GPT-6.3-Astra',
+                supportsFast: true,
+                reasoningLevels: [
+                    { id: 'high', requestValue: 'high', labelKey: 'composer.reasoning.high', fallbackLabel: 'High' },
+                    // Simulate legacy cached_models.json entry without labelKey
+                    { id: 'persistent', requestValue: 'persistent', fallbackLabel: 'persistent' },
+                ],
+                input: ['text', 'image'],
+                contextWindow: 272_000,
+                maxTokens: 32_768,
+            },
+        ]
+
+        const { default: appI18n } = await import('@/i18n')
+        const localI18n = appI18n.cloneInstance({ lng: 'en' })
+        try {
+            await appI18n.changeLanguage('en')
+            await localI18n.changeLanguage('en')
+
+            const { unmount } = renderWithServices(
+                <I18nextProvider i18n={localI18n}>
+                    <ModelsSection />
+                </I18nextProvider>,
+            )
+            expect(screen.getByRole('checkbox', { name: 'Persistent' })).toBeInTheDocument()
+            unmount()
+
+            await act(async () => {
+                await localI18n.changeLanguage('zh-CN')
+            })
+            renderWithServices(
+                <I18nextProvider i18n={localI18n}>
+                    <ModelsSection />
+                </I18nextProvider>,
+            )
+            expect(screen.getByRole('checkbox', { name: '持久' })).toBeInTheDocument()
+        } finally {
+            await appI18n.changeLanguage('en')
+        }
     })
 })

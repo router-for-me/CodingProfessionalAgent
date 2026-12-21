@@ -92,11 +92,21 @@ describe('model catalog parser', () => {
                 { effort: 'low', description: 'ignored by the UI label' },
                 'medium',
                 { effort: 'high' },
+                'persistent',
                 'xhigh',
                 'max',
                 'ultra',
                 'minimal',
             ],
+            model_messages: {
+                persistent_instructions: 'Persistent mode body',
+                persistent_turn_budget: {
+                    instructions: 'Budget body',
+                    deadline_template: 'Deadline: {{ deadline }}',
+                    budget_seconds: 86400,
+                    refresh_interval_seconds: 43200,
+                },
+            },
         }])
 
         expect(model.reasoningLevels).toEqual([
@@ -106,8 +116,68 @@ describe('model catalog parser', () => {
             expect.objectContaining({ id: 'high', requestValue: 'HIGH', labelKey: 'composer.reasoning.high' }),
             expect.objectContaining({ id: 'xhigh', requestValue: 'xhigh', labelKey: 'composer.reasoning.xhigh' }),
             expect.objectContaining({ id: 'max', requestValue: 'max', labelKey: 'composer.reasoning.max' }),
+            expect.objectContaining({ id: 'persistent', requestValue: 'persistent', labelKey: 'composer.reasoning.persistent' }),
         ])
+        expect(model.persistentConfig).toEqual({
+            instructions: 'Persistent mode body',
+            turnBudget: {
+                instructions: 'Budget body',
+                deadlineTemplate: 'Deadline: {{ deadline }}',
+                budgetSeconds: 86400,
+                refreshIntervalSeconds: 43200,
+            },
+        })
         expect(model.reasoningLevels.map((level) => level.id)).not.toContain('ultra')
+
+        const [omittedBudget, invalidBudget, missingMessages, overflowBudget] = parseModelCatalog([
+            {
+                id: 'omitted-budget',
+                supported_reasoning_levels: ['low', 'persistent'],
+                model_messages: {
+                    persistent_instructions: 'Instructions without turn budget',
+                },
+            },
+            {
+                id: 'invalid-budget',
+                supported_reasoning_levels: ['low', 'persistent'],
+                model_messages: {
+                    persistent_turn_budget: {
+                        instructions: 'Invalid deadline template',
+                        deadline_template: 'missing placeholder',
+                        budget_seconds: 3600,
+                    },
+                },
+            },
+            {
+                id: 'missing-messages',
+                supported_reasoning_levels: ['low', 'persistent'],
+                model_messages: null,
+            },
+            {
+                id: 'overflow-budget',
+                supported_reasoning_levels: ['low', 'persistent'],
+                model_messages: {
+                    persistent_turn_budget: {
+                        instructions: 'Overflow seconds',
+                        deadline_template: 'Due {{ deadline }}',
+                        budget_seconds: 1e15,
+                    },
+                },
+            },
+        ])
+        expect(omittedBudget.persistentConfig).toEqual({
+            instructions: 'Instructions without turn budget',
+            turnBudget: null,
+        })
+        expect(invalidBudget.persistentConfig).toEqual({
+            turnBudget: null,
+        })
+        expect(missingMessages.persistentConfig).toEqual({
+            turnBudget: null,
+        })
+        expect(overflowBudget.persistentConfig).toEqual({
+            turnBudget: null,
+        })
     })
 
     it('merges none and off while retaining the first request value', () => {

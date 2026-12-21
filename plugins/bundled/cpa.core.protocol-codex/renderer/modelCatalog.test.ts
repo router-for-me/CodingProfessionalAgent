@@ -210,4 +210,89 @@ describe('protocol-codex model catalog', () => {
         expect(models[0]?.reasoningLevels.map((level) => level.id)).toEqual(['low', 'high'])
         expect(models[0]?.supportsFast).toBe(true)
     })
+
+    it('parses persistent reasoning level and model_messages persistent configuration', () => {
+        const [astra, invalidBudget, missingMessages, overflowBudget] = parseModelCatalog({
+            models: [
+                {
+                    slug: 'gpt-6.3-astra',
+                    display_name: 'GPT-6.3-Astra',
+                    supported_reasoning_levels: [
+                        { effort: 'persistent', description: 'Keep working on long-running tasks' },
+                        { effort: 'low' },
+                        { effort: 'xhigh' },
+                        { effort: 'max' },
+                    ],
+                    model_messages: {
+                        persistent_instructions: 'Work persistently.',
+                        persistent_turn_budget: {
+                            instructions: 'Use 24h budget.',
+                            deadline_template: 'The task deadline is {{ deadline }}.',
+                            budget_seconds: 86400,
+                            refresh_interval_seconds: 43200,
+                        },
+                    },
+                },
+                {
+                    slug: 'bad-budget',
+                    supported_reasoning_levels: ['low', 'persistent'],
+                    model_messages: {
+                        persistent_turn_budget: {
+                            instructions: 'Budget without placeholder',
+                            deadline_template: 'No deadline token here',
+                            budget_seconds: 3600,
+                        },
+                    },
+                },
+                {
+                    slug: 'missing-messages',
+                    supported_reasoning_levels: ['low', 'persistent'],
+                },
+                {
+                    slug: 'overflow-budget',
+                    supported_reasoning_levels: ['low', 'persistent'],
+                    model_messages: {
+                        persistent_instructions: 'Has instructions',
+                        persistent_turn_budget: {
+                            instructions: 'Huge budget',
+                            deadline_template: 'Due {{ deadline }}',
+                            budget_seconds: 1e15,
+                        },
+                    },
+                },
+            ],
+        })
+
+        expect(astra.reasoningLevels.map((level) => level.id)).toEqual([
+            'low',
+            'xhigh',
+            'max',
+            'persistent',
+        ])
+        expect(astra.reasoningLevels[3]).toEqual({
+            id: 'persistent',
+            requestValue: 'persistent',
+            labelKey: 'composer.reasoning.persistent',
+            description: 'Keep working on long-running tasks',
+        })
+        expect(astra.persistentConfig).toEqual({
+            instructions: 'Work persistently.',
+            turnBudget: {
+                instructions: 'Use 24h budget.',
+                deadlineTemplate: 'The task deadline is {{ deadline }}.',
+                budgetSeconds: 86400,
+                refreshIntervalSeconds: 43200,
+            },
+        })
+        expect(invalidBudget.persistentConfig).toEqual({
+            turnBudget: null,
+        })
+        expect(missingMessages.persistentConfig).toEqual({
+            turnBudget: null,
+        })
+        expect(overflowBudget.persistentConfig).toEqual({
+            instructions: 'Has instructions',
+            turnBudget: null,
+        })
+    })
 })

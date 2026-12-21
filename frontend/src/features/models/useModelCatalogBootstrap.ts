@@ -1,13 +1,16 @@
 import { useEffect, useRef } from 'react'
 import { useModelCatalogStore } from '@/stores/modelCatalogStore'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { refreshModelCatalog } from '@/features/models/modelCatalogService'
+import {
+    invalidateActiveModelCatalog,
+    refreshModelCatalog,
+    resetActiveModelCatalog,
+} from '@/features/models/modelCatalogService'
 
 const MODEL_CATALOG_REFRESH_DEBOUNCE_MS = 400
 
 export function useModelCatalogBootstrap(): void {
     const cliProxyApi = useSettingsStore((state) => state.settings.cliProxyApi)
-    const reset = useModelCatalogStore((state) => state.reset)
     const lastConfigRef = useRef<{ baseUrl: string; apiKey: string } | null>(null)
 
     useEffect(() => {
@@ -16,7 +19,7 @@ export function useModelCatalogBootstrap(): void {
 
         if (!baseUrl || !apiKey) {
             lastConfigRef.current = null
-            reset()
+            resetActiveModelCatalog()
             return
         }
 
@@ -38,6 +41,13 @@ export function useModelCatalogBootstrap(): void {
             return
         }
 
+        if (!isSameConfig && lastConfigRef.current !== null) {
+            // Immediately bump requestGeneration and strip endpoint-scoped capabilities/instructions
+            // so in-flight responses for the old config cannot land during debounce and fast A->B->A re-fetches A.
+            lastConfigRef.current = { baseUrl, apiKey }
+            invalidateActiveModelCatalog()
+        }
+
         const timer = window.setTimeout(() => {
             lastConfigRef.current = { baseUrl, apiKey }
             void refreshModelCatalog({ baseUrl, apiKey })
@@ -46,5 +56,5 @@ export function useModelCatalogBootstrap(): void {
         return () => {
             window.clearTimeout(timer)
         }
-    }, [cliProxyApi.baseUrl, cliProxyApi.apiKey, reset])
+    }, [cliProxyApi.baseUrl, cliProxyApi.apiKey])
 }

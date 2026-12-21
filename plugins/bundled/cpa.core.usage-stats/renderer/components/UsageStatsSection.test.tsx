@@ -82,7 +82,9 @@ describe('UsageStatsSection helpers', () => {
             expect(formatReasoningEffort({ level: 'high', percentage: 40 }, false, 'None')).toBe('High · 40%')
             expect(formatReasoningEffort({ level: 'very_high', percentage: 37 }, false, 'None')).toBe('Very High · 37%')
             expect(formatReasoningEffort({ level: 'xhigh', percentage: 50 }, false, 'None')).toBe('Very High · 50%')
-            expect(formatReasoningEffort({ level: 'low', percentage: 15 }, (k, opt) => i18n.t(k, { ...opt, lng: 'zh-CN' }), 'None')).not.toBe('Low · 15%')
+            expect(formatReasoningEffort({ level: 'persistent', percentage: 30 }, false, 'None')).toBe('Persistent · 30%')
+            expect(formatReasoningEffort({ level: 'persistent', percentage: 30 }, (k, opt) => String(i18n.t(k, { ...opt, lng: 'zh-CN' })), 'None')).toBe('持久 · 30%')
+            expect(formatReasoningEffort({ level: 'low', percentage: 15 }, (k, opt) => String(i18n.t(k, { ...opt, lng: 'zh-CN' })), 'None')).not.toBe('Low · 15%')
         })
     })
 

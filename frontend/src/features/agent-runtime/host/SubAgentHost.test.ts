@@ -279,6 +279,50 @@ describe('SubAgentHost', () => {
         expect(resolveCatalogModel([model, altModel], undefined, model).id).toBe(
             'parent-model',
         )
+
+        const persistentParent: ModelCatalogEntry = {
+            ...model,
+            id: 'gpt-persistent-parent',
+            label: 'GPT Persistent Parent',
+            reasoningLevels: [
+                { id: 'persistent', requestValue: 'persistent' },
+                { id: 'high', requestValue: 'high' },
+            ],
+            cpaCapabilities: { webSearch: true },
+            persistentConfig: {
+                instructions: 'Persistent instructions',
+                turnBudget: {
+                    instructions: 'Budget instructions',
+                    deadlineTemplate: 'Deadline: {{ deadline }}',
+                    budgetSeconds: 7200,
+                    refreshIntervalSeconds: 3600,
+                },
+            },
+        }
+        const unknownResolved = resolveCatalogModel(
+            [persistentParent],
+            'unknown-custom-model',
+            persistentParent,
+        )
+        expect(unknownResolved.id).toBe('unknown-custom-model')
+        expect(unknownResolved.persistentConfig).toBeUndefined()
+        expect(unknownResolved.cpaCapabilities).toBeUndefined()
+        expect(unknownResolved.reasoningLevels).toEqual([{ id: 'high', requestValue: 'high' }])
+        expect(resolveChildReasoning(unknownResolved, 'persistent', 'persistent')).toBe('high')
+
+        const persistentOnlyParent: ModelCatalogEntry = {
+            ...persistentParent,
+            reasoningLevels: [{ id: 'persistent', requestValue: 'persistent' }],
+        }
+        const unknownFromPersistentOnly = resolveCatalogModel(
+            [persistentOnlyParent],
+            'unknown-only-model',
+            persistentOnlyParent,
+        )
+        expect(unknownFromPersistentOnly.reasoningLevels).toEqual([])
+        expect(
+            resolveChildReasoning(unknownFromPersistentOnly, 'persistent', 'persistent'),
+        ).toBeUndefined()
     })
 
     it('keeps a preferred reasoning effort when the child model advertises it', () => {
@@ -290,6 +334,30 @@ describe('SubAgentHost', () => {
             ),
         ).toBe('high')
         expect(
+            resolveChildReasoning(
+                {
+                    ...model,
+                    reasoningLevels: [
+                        { id: 'persistent', requestValue: 'persistent' },
+                        { id: 'high', requestValue: 'high' },
+                    ],
+                },
+                'medium',
+            ),
+        ).toBe('high')
+        expect(
+            resolveChildReasoning(
+                {
+                    ...model,
+                    reasoningLevels: [
+                        { id: 'high', requestValue: 'high' },
+                        { id: 'persistent', requestValue: 'persistent' },
+                    ],
+                },
+                'persistent',
+            ),
+        ).toBe('persistent')
+        expect(
             resolveChildReasoning({ ...model, reasoningLevels: [] }, 'medium'),
         ).toBeUndefined()
     })
@@ -298,6 +366,10 @@ describe('SubAgentHost', () => {
         expect(parseModelSpec('grok-4.6:xhigh')).toEqual({
             modelId: 'grok-4.6',
             reasoningEffort: 'xhigh',
+        })
+        expect(parseModelSpec('gpt-6.3-astra:persistent')).toEqual({
+            modelId: 'gpt-6.3-astra',
+            reasoningEffort: 'persistent',
         })
         expect(parseModelSpec('gemini-3.7-flash-high:high')).toEqual({
             modelId: 'gemini-3.7-flash-high',

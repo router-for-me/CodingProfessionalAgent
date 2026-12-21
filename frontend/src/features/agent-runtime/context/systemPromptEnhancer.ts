@@ -308,11 +308,15 @@ export function validateEnhancedCorePrompt(
 }
 
 function resolveBuilderReasoningEffort(model: ModelCatalogEntry): string | undefined {
-    const levels = model.reasoningLevels ?? []
+    const levels = (model.reasoningLevels ?? []).filter(
+        (lvl) =>
+            lvl.id.trim().toLowerCase() !== 'persistent' &&
+            lvl.requestValue.trim().toLowerCase() !== 'persistent',
+    )
     if (levels.length === 0) return undefined
     const preferred = ['low', 'medium', 'minimal', 'off']
     for (const target of preferred) {
-        const found = levels.find((lvl) => lvl.id === target)
+        const found = levels.find((lvl) => lvl.id.trim().toLowerCase() === target)
         if (found) return found.requestValue
     }
     return levels[0]?.requestValue

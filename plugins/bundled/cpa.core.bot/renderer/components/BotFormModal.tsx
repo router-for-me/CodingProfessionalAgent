@@ -12,6 +12,10 @@ import {
     useWorkspaceVisible,
 } from '@cpa/plugin-ui'
 import { useBotStore } from '../stores/botStore.js'
+import {
+    formatBotReasoningOptionLabel,
+    pickDefaultBotReasoningId,
+} from '../utils/reasoningLabels.js'
 
 export interface BotFormModalProps {
     capabilityClient?: PluginCapabilityClient
@@ -79,8 +83,13 @@ export function BotFormModal({ capabilityClient }: BotFormModalProps) {
             setName('')
             setModelId(defaultModelId)
             const defaultModel = availableModels.find((m) => m.id === defaultModelId)
-            const firstReasoning = defaultModel?.reasoningLevels?.[0]?.id ?? ''
-            setReasoningEffort(settings?.reasoningLevel ?? firstReasoning)
+            const levels = defaultModel?.reasoningLevels ?? []
+            const preferredGlobal =
+                settings?.reasoningLevel &&
+                levels.some((lvl) => lvl.id === settings.reasoningLevel)
+                    ? settings.reasoningLevel
+                    : ''
+            setReasoningEffort(preferredGlobal || pickDefaultBotReasoningId(levels))
             setSystemPrompt('')
         }
     }, [modalOpen, editingBot, defaultModelId, availableModels, settings?.reasoningLevel])
@@ -124,9 +133,7 @@ export function BotFormModal({ capabilityClient }: BotFormModalProps) {
         const levels = selectedModel?.reasoningLevels ?? []
         return levels.map((lvl) => ({
             value: lvl.id,
-            label: lvl.labelKey
-                ? t(lvl.labelKey, { defaultValue: lvl.id })
-                : lvl.id,
+            label: formatBotReasoningOptionLabel(lvl, t),
         }))
     }, [selectedModel, t])
 
@@ -137,7 +144,7 @@ export function BotFormModal({ capabilityClient }: BotFormModalProps) {
         if (levels.length === 0) {
             setReasoningEffort('')
         } else if (!levels.some((l) => l.id === reasoningEffort)) {
-            setReasoningEffort(levels[0]!.id)
+            setReasoningEffort(pickDefaultBotReasoningId(levels))
         }
     }
 

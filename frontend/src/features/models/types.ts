@@ -1,10 +1,18 @@
 import type {
     ModelCatalogEntry,
     ModelInputModality,
+    ModelPersistentConfig,
+    ModelPersistentTurnBudget,
     ModelReasoningOption,
 } from '@cpa/plugin-api'
 
-export type { ModelCatalogEntry, ModelInputModality, ModelReasoningOption }
+export type {
+    ModelCatalogEntry,
+    ModelInputModality,
+    ModelPersistentConfig,
+    ModelPersistentTurnBudget,
+    ModelReasoningOption,
+}
 
 export interface HttpRequest {
     url: string
@@ -37,6 +45,7 @@ export const CANONICAL_REASONING_ORDER = [
     'high',
     'xhigh',
     'max',
+    'persistent',
 ] as const
 
 const HIDDEN_REASONING_LEVEL_ID = 'ultra'
@@ -54,6 +63,7 @@ const REASONING_LABEL_KEYS: Record<string, string> = {
     xhigh: 'composer.reasoning.xhigh',
     max: 'composer.reasoning.max',
     ultra: 'composer.reasoning.ultra',
+    persistent: 'composer.reasoning.persistent',
 }
 
 export const CANONICAL_REASONING_OPTIONS: readonly ModelReasoningOption[] =

@@ -14,9 +14,10 @@ export const CANONICAL_REASONING_ORDER = [
     'high',
     'xhigh',
     'max',
+    'persistent',
 ] as const
 
-const REASONING_LABEL_KEYS: Record<string, string> = {
+export const REASONING_LABEL_KEYS: Record<string, string> = {
     off: 'composer.reasoning.off',
     minimal: 'composer.reasoning.minimal',
     low: 'composer.reasoning.low',
@@ -25,6 +26,7 @@ const REASONING_LABEL_KEYS: Record<string, string> = {
     xhigh: 'composer.reasoning.xhigh',
     max: 'composer.reasoning.max',
     ultra: 'composer.reasoning.ultra',
+    persistent: 'composer.reasoning.persistent',
 }
 
 export const CANONICAL_REASONING_OPTIONS: readonly ModelReasoningOption[] =

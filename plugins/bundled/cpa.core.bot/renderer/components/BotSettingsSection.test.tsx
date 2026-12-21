@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { HostServicesProvider, I18nextProvider } from '@cpa/plugin-ui'
 import {
     BOT_PRESET_ROLE_ARCHITECT_ID,
@@ -526,5 +526,33 @@ describe('BotSettingsSection', () => {
         expect(invoke).toHaveBeenCalledWith('bot:saveSettings', [
             { op: 'set-enabled', enabled: true },
         ])
+    })
+
+    it('does not re-append persistent reasoningEffort when a Bot role model lacks catalog persistent support', async () => {
+        const { services } = makeServices({
+            revision: 2,
+            subagentRoles: [
+                {
+                    id: BOT_PRESET_ROLE_CODE_ID,
+                    name: '编码',
+                    description: '编码角色',
+                    modelId: 'uncataloged-model',
+                    reasoningEffort: 'persistent',
+                },
+            ],
+        })
+
+        render(
+            <HostServicesProvider services={services}>
+                <BotSettingsSection />
+            </HostServicesProvider>,
+        )
+
+        const codeCard = screen.getByTestId(`bot-role-card-${BOT_PRESET_ROLE_CODE_ID}`)
+        const reasoningCombobox = within(codeCard).getByRole('combobox', { name: '思考量' })
+        expect(reasoningCombobox).toHaveTextContent('由模型决定')
+        fireEvent.click(reasoningCombobox)
+        expect(screen.queryByRole('option', { name: '持久' })).toBeNull()
+        expect(screen.queryByRole('option', { name: 'persistent' })).toBeNull()
     })
 })

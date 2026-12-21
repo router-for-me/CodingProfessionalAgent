@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+    getDefaultReasoningLevel,
     getFilteredModels,
     getReasoningOptions,
     orderModels,
@@ -153,6 +154,23 @@ describe('filteredModels', () => {
         const modelB = result.find((m) => m.id === 'model-b')
         expect(modelA?.contextWindow).toBe(256000)
         expect(modelB?.contextWindow).toBe(128000)
+    })
+
+    it('never auto-defaults to persistent when non-persistent levels exist', () => {
+        const modelWithPersistent: ModelCatalogEntry = {
+            ...mockModels[0]!,
+            reasoningLevels: [
+                { id: 'high', requestValue: 'high' },
+                { id: 'persistent', requestValue: 'persistent' },
+            ],
+        }
+        expect(getDefaultReasoningLevel(modelWithPersistent)).toBe('high')
+        expect(
+            getDefaultReasoningLevel({
+                ...mockModels[0]!,
+                reasoningLevels: [{ id: 'persistent', requestValue: 'persistent' }],
+            }),
+        ).toBe('persistent')
     })
 
     it('does not override contextWindow when enableAll is true', () => {

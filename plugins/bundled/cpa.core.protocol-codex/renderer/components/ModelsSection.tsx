@@ -73,13 +73,58 @@ export function orderModels(
     return ordered
 }
 
+const KNOWN_REASONING_LABEL_KEYS: Readonly<Record<string, string>> = {
+    off: 'composer.reasoning.off',
+    minimal: 'composer.reasoning.minimal',
+    low: 'composer.reasoning.low',
+    medium: 'composer.reasoning.medium',
+    high: 'composer.reasoning.high',
+    xhigh: 'composer.reasoning.xhigh',
+    max: 'composer.reasoning.max',
+    ultra: 'composer.reasoning.ultra',
+    persistent: 'composer.reasoning.persistent',
+}
+
+const KNOWN_REASONING_FALLBACK_LABELS: Readonly<Record<string, string>> = {
+    off: 'Off',
+    minimal: 'Minimal',
+    low: 'Low',
+    medium: 'Medium',
+    high: 'High',
+    xhigh: 'Extra high',
+    max: 'Max',
+    ultra: 'Ultra',
+    persistent: 'Persistent',
+}
+
 function getReasoningLabel(
     translate: (key: string, options?: { defaultValue: string }) => string,
     option: ModelReasoningOption,
 ): string {
-    if (!option.labelKey) return option.fallbackLabel ?? option.id
-    return translate(option.labelKey, {
-        defaultValue: option.fallbackLabel ?? option.id,
+    const rawId = String(option.id ?? (option as any).value ?? '')
+    const normalizedId = rawId.trim().toLowerCase()
+    const hasCustomFallback =
+        Boolean(option.fallbackLabel) &&
+        option.fallbackLabel!.trim().toLowerCase() !== normalizedId
+    const knownLabelKey = Object.prototype.hasOwnProperty.call(
+        KNOWN_REASONING_LABEL_KEYS,
+        normalizedId,
+    )
+        ? KNOWN_REASONING_LABEL_KEYS[normalizedId]
+        : undefined
+    const knownFallback = Object.prototype.hasOwnProperty.call(
+        KNOWN_REASONING_FALLBACK_LABELS,
+        normalizedId,
+    )
+        ? KNOWN_REASONING_FALLBACK_LABELS[normalizedId]
+        : undefined
+    const labelKey = option.labelKey ?? (!hasCustomFallback ? knownLabelKey : undefined)
+    const defaultLabel = hasCustomFallback
+        ? option.fallbackLabel!
+        : knownFallback ?? option.fallbackLabel ?? option.id
+    if (!labelKey) return defaultLabel
+    return translate(labelKey, {
+        defaultValue: defaultLabel,
     })
 }
 

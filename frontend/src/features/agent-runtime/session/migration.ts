@@ -578,6 +578,7 @@ function normalizeCanonicalEntry(
         if (usage) assistant.usage = usage
         const completedAt = asFiniteNumber(item.completedAt)
         if (completedAt !== undefined) assistant.completedAt = completedAt
+        if (item.interrupted === true) assistant.interrupted = true
         return assistant
     }
 
@@ -623,6 +624,9 @@ function normalizeCanonicalEntry(
         const readFiles = asStringArray(item.readFiles)
         const modifiedFiles = asStringArray(item.modifiedFiles)
         const usage = parseUsage(item.usage)
+        const lastKeptEntryId = asNonEmptyString(item.lastKeptEntryId)
+        const openTurnId = asNonEmptyString(item.openTurnId)
+        const openTurnStartedAt = asFiniteNumber(item.openTurnStartedAt)
         return {
             id,
             sessionId: resolvedSessionId,
@@ -632,10 +636,13 @@ function normalizeCanonicalEntry(
             ...(visibility ? { visibility } : {}),
             summary,
             firstKeptEntryId,
+            ...(lastKeptEntryId ? { lastKeptEntryId } : {}),
             ...(tokensBefore !== undefined ? { tokensBefore } : {}),
             ...(readFiles ? { readFiles } : {}),
             ...(modifiedFiles ? { modifiedFiles } : {}),
             ...(usage ? { usage } : {}),
+            ...(openTurnId ? { openTurnId } : {}),
+            ...(openTurnStartedAt !== undefined ? { openTurnStartedAt } : {}),
         }
     }
 

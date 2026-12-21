@@ -870,11 +870,31 @@ export function ScheduledCreateDrawer({
     }, [effectiveModels, modelId])
 
     const availableReasoningLevels = useMemo(() => {
-        if (selectedModel && selectedModel.reasoningLevels && selectedModel.reasoningLevels.length > 0) {
-            return selectedModel.reasoningLevels
+        if (selectedModel) {
+            if (selectedModel.reasoningLevels && selectedModel.reasoningLevels.length > 0) {
+                return selectedModel.reasoningLevels
+            }
+            return CANONICAL_REASONING_OPTIONS.filter((r) => r.id === 'off')
         }
-        return CANONICAL_REASONING_OPTIONS
+        return CANONICAL_REASONING_OPTIONS.filter(
+            (r) =>
+                r.id.trim().toLowerCase() !== 'persistent' &&
+                r.requestValue.trim().toLowerCase() !== 'persistent',
+        )
     }, [selectedModel])
+
+    const effectiveReasoningLevel = useMemo(() => {
+        if (availableReasoningLevels.some((r) => r.id === reasoningLevel)) {
+            return reasoningLevel
+        }
+        const fallback =
+            availableReasoningLevels.find(
+                (r) =>
+                    r.id.trim().toLowerCase() !== 'persistent' &&
+                    r.requestValue.trim().toLowerCase() !== 'persistent',
+            ) ?? availableReasoningLevels[0]
+        return fallback?.id ?? 'off'
+    }, [availableReasoningLevels, reasoningLevel])
 
     const handleModelSelect = (newModelId: string) => {
         setModelId(newModelId)
@@ -884,8 +904,16 @@ export function ScheduledCreateDrawer({
             if (match.reasoningLevels && match.reasoningLevels.length > 0) {
                 const hasCurrent = match.reasoningLevels.some((r) => r.id === reasoningLevel)
                 if (!hasCurrent) {
-                    setReasoningLevel(match.reasoningLevels[0]!.id)
+                    const fallbackOption =
+                        match.reasoningLevels.find(
+                            (r) =>
+                                r.id.trim().toLowerCase() !== 'persistent' &&
+                                r.requestValue.trim().toLowerCase() !== 'persistent',
+                        ) ?? match.reasoningLevels[0]!
+                    setReasoningLevel(fallbackOption.id)
                 }
+            } else {
+                setReasoningLevel('off')
             }
         }
     }
@@ -1001,7 +1029,7 @@ export function ScheduledCreateDrawer({
             projectPath: runIn === 'new-chat' ? (selectedProject?.path || selectedProject?.paths?.[0] || projectPath) : undefined,
             modelId: runIn === 'new-chat' ? (selectedModel?.id ?? modelId) : undefined,
             modelLabel: runIn === 'new-chat' ? (selectedModel?.label ?? modelLabel) : undefined,
-            reasoningLevel: runIn === 'new-chat' ? reasoningLevel : undefined,
+            reasoningLevel: runIn === 'new-chat' ? effectiveReasoningLevel : undefined,
             enabled: editingTask ? editingTask.enabled : true,
         }
 
@@ -1280,25 +1308,42 @@ export function ScheduledCreateDrawer({
 
                             <DrawerSelectRow
                                 label={t('scheduled.drawer.reasoning', 'Reasoning')}
-                                value={reasoningLevel}
-                                options={availableReasoningLevels.map((r) => ({
-                                    value: r.id,
-                                    label: String(
-                                        t(
-                                            r.labelKey || '',
-                                            (r as any).fallbackLabel ||
-                                                (r.id === 'low'
-                                                    ? 'Low'
-                                                    : r.id === 'medium'
-                                                      ? 'Medium'
-                                                      : r.id === 'high'
-                                                        ? 'High'
-                                                        : r.id === 'xhigh'
-                                                          ? 'Very High'
-                                                          : r.id),
-                                        ),
-                                    ),
-                                }))}
+                                value={effectiveReasoningLevel}
+                                options={availableReasoningLevels.map((r) => {
+                                    const normalizedId = r.id.trim().toLowerCase()
+                                    const rawFallback = (r as any).fallbackLabel as string | undefined
+                                    const hasCustomFallback =
+                                        Boolean(rawFallback) &&
+                                        rawFallback!.trim().toLowerCase() !== normalizedId
+                                    const fallbackText = hasCustomFallback
+                                        ? rawFallback!
+                                        : normalizedId === 'off'
+                                          ? 'Off'
+                                          : normalizedId === 'minimal'
+                                            ? 'Minimal'
+                                            : normalizedId === 'low'
+                                              ? 'Low'
+                                              : normalizedId === 'medium'
+                                                ? 'Medium'
+                                                : normalizedId === 'high'
+                                                  ? 'High'
+                                                  : normalizedId === 'xhigh'
+                                                    ? 'Very High'
+                                                    : normalizedId === 'max'
+                                                      ? 'Max'
+                                                      : normalizedId === 'persistent'
+                                                        ? 'Persistent'
+                                                        : rawFallback || r.id
+                                    const key =
+                                        r.labelKey ||
+                                        (!hasCustomFallback
+                                            ? `composer.reasoning.${normalizedId}`
+                                            : '')
+                                    return {
+                                        value: r.id,
+                                        label: key ? String(t(key, fallbackText)) : fallbackText,
+                                    }
+                                })}
                                 onChange={(val) => setReasoningLevel(val)}
                             />
                         </>

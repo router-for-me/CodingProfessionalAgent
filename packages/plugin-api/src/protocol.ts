@@ -27,6 +27,24 @@ export interface ModelReasoningOption {
 
 export type ModelInputModality = 'text' | 'image'
 
+export interface ModelPersistentTurnBudget {
+    readonly instructions: string
+    readonly deadlineTemplate: string
+    readonly budgetSeconds: number
+    readonly refreshIntervalSeconds: number
+}
+
+export interface ModelPersistentConfig {
+    readonly instructions?: string
+    /**
+     * Explicit turn budget parsed from catalog `model_messages.persistent_turn_budget`.
+     * `null` indicates `model_messages` omitted, disabled, or provided an invalid budget
+     * so runtime must not fabricate a fallback budget; `undefined` on `model.persistentConfig`
+     * preserves fallback compatibility for legacy cached catalog entries without `model_messages`.
+     */
+    readonly turnBudget?: ModelPersistentTurnBudget | null
+}
+
 export interface ModelCatalogEntry {
     id: string
     label: string
@@ -39,6 +57,7 @@ export interface ModelCatalogEntry {
     cpaCapabilities?: {
         webSearch?: boolean
     }
+    persistentConfig?: ModelPersistentConfig
 }
 
 // --- Session and Conversation Entry Types ---
@@ -130,6 +149,8 @@ export interface AssistantEntry extends EntryBase {
     stopReason: StopReason
     errorMessage?: string
     status: EntryStatus
+    /** True when the turn was stopped by user interruption after assistant output (e.g. during tool execution). */
+    interrupted?: boolean
     responseId?: string
     completedAt?: number
     /** Raw upstream native-tool output items (never converted to function calls). */
@@ -177,6 +198,12 @@ export interface CompactionEntry extends EntryBase {
     kind: 'compaction'
     summary: string
     firstKeptEntryId: string
+    /** Last retained pre-compaction entry ID distinguishing same-millisecond post-compaction steps. */
+    lastKeptEntryId?: string
+    /** Enclosing open user turn ID preserved across mid-turn compaction cuts. */
+    openTurnId?: string
+    /** Original start timestamp (ms) of the enclosing open user turn before compaction. */
+    openTurnStartedAt?: number
     tokensBefore?: number
     usage?: Usage
     readFiles?: string[]
@@ -274,6 +301,8 @@ export interface ProtocolStreamOptions {
     connectionMode?: string
     promptCacheKey?: string
     maxOutputTokens?: number
+    /** True when the stream is a context summarization request (distinct from 1-token cache warming). */
+    isSummary?: boolean
     signal?: AbortSignal
 }
 
@@ -283,6 +312,7 @@ export interface ProtocolSessionContext {
     baseUrl: string
     sessionId: string
     connectionNamespace?: string
+    isSubAgent?: boolean
     bridge?: unknown
     [key: string]: unknown
 }

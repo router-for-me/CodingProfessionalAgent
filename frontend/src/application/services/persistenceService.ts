@@ -431,6 +431,7 @@ const VALID_REASONING_EFFORTS = new Set<string>([
   'xhigh',
   'max',
   'ultra',
+  'persistent',
 ])
 
 const LEGACY_DEMO_PROJECT_PATHS = new Map([
@@ -1035,6 +1036,7 @@ function sanitizeEntry(value: unknown): ConversationEntry | null {
     if (responseId) entry.responseId = responseId
     const usage = sanitizeUsage(value.usage)
     if (usage) entry.usage = usage
+    if (value.interrupted === true) entry.interrupted = true
     const completedAt = asFiniteNumber(value.completedAt)
     if (completedAt !== undefined) entry.completedAt = completedAt
     const pausedMs = asFiniteNumber(value.pausedMs)
@@ -1086,6 +1088,12 @@ function sanitizeEntry(value: unknown): ConversationEntry | null {
     summary,
     firstKeptEntryId,
   }
+  const lastKeptEntryId = asString(value.lastKeptEntryId)
+  if (lastKeptEntryId) entry.lastKeptEntryId = lastKeptEntryId
+  const openTurnId = asString(value.openTurnId)
+  if (openTurnId) entry.openTurnId = openTurnId
+  const openTurnStartedAt = asFiniteNumber(value.openTurnStartedAt)
+  if (openTurnStartedAt !== undefined) entry.openTurnStartedAt = openTurnStartedAt
   const tokensBefore = asFiniteNumber(value.tokensBefore)
   if (tokensBefore !== undefined) entry.tokensBefore = tokensBefore
   const usage = sanitizeUsage(value.usage)

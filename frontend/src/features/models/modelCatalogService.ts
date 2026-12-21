@@ -19,6 +19,32 @@ function isSameCatalogConfig(
 }
 
 /**
+ * Immediately invalidate any in-flight catalog request generation and strip
+ * endpoint/auth-scoped capabilities and persistent developer instructions.
+ */
+export function invalidateActiveModelCatalog(): void {
+    requestGeneration += 1
+    activeCatalogConfig = undefined
+    const cachedModels = useModelCatalogStore.getState().models
+    useModelCatalogStore.getState().setCatalog({
+        ...(cachedModels.length > 0
+            ? { models: invalidateCachedModelCapabilities(cachedModels) }
+            : {}),
+        status: 'loading',
+        error: null,
+    })
+}
+
+/**
+ * Cancel any in-flight catalog request generation and reset the catalog store.
+ */
+export function resetActiveModelCatalog(): void {
+    requestGeneration += 1
+    activeCatalogConfig = undefined
+    useModelCatalogStore.getState().reset()
+}
+
+/**
  * Orchestrates fetching the remote model catalog and updating the pure modelCatalogStore.
  */
 export async function refreshModelCatalog(
@@ -27,11 +53,11 @@ export async function refreshModelCatalog(
 ): Promise<void> {
     const generation = ++requestGeneration
     const cachedModels = useModelCatalogStore.getState().models
-    const configChanged =
-        activeCatalogConfig !== undefined && !isSameCatalogConfig(activeCatalogConfig, config)
+    const shouldInvalidate =
+        activeCatalogConfig === undefined || !isSameCatalogConfig(activeCatalogConfig, config)
     activeCatalogConfig = { baseUrl: config.baseUrl.trim(), apiKey: config.apiKey }
     useModelCatalogStore.getState().setCatalog({
-        ...(configChanged
+        ...(shouldInvalidate && cachedModels.length > 0
             ? { models: invalidateCachedModelCapabilities(cachedModels) }
             : {}),
         status: 'loading',

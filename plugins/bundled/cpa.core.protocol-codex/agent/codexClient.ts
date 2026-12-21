@@ -20,6 +20,7 @@ import {
     type CodexRequestSpeed,
 } from './codexRequest.js'
 import { parseCodexEvents } from './codexStream.js'
+import type { PersistentSessionState } from './persistentMode.js'
 import type {
     CodexInputItem,
     CodexToolDefinition,
@@ -48,6 +49,7 @@ export interface CodexClientOptions {
      * Never derived from the API key. Omitted -> manager default namespace.
      */
     connectionNamespace?: string
+    isSubAgent?: boolean
     /** Configurable watchdog deadline before the first substantive protocol event arrives. */
     firstEventTimeoutMs?: number
     /** Configurable watchdog deadline between subsequent events once streaming starts. */
@@ -70,6 +72,10 @@ export interface CodexClientStreamInput {
     /** Base reasoning effort pinned for request-level reasoning.effort to preserve prompt cache. */
     baseReasoningEffort?: string
     speed?: CodexRequestSpeed | string
+    isSubAgent?: boolean
+    persistentSessionState?: PersistentSessionState
+    persistentInstructionSnapshots?: Map<string, string | null>
+    recordPersistentInstructionSnapshots?: boolean
     /** Mutable assistant entry updated by the stream parser. */
     seed: AssistantEntry
 }
@@ -86,6 +92,8 @@ export interface CodexClientStreamOptions {
      * Must remain unset for normal session turns.
      */
     maxOutputTokens?: number
+    /** True when the request is a context summarization stream (distinct from cache warming). */
+    isSummary?: boolean
 }
 
 function isCodexInputItem(value: unknown): value is CodexInputItem {
@@ -137,6 +145,7 @@ export class CodexClient {
     private readonly apiKey: string
     private readonly baseUrl: string
     private readonly sessionId: string
+    private readonly isSubAgent: boolean
     private readonly manager: CodexConnectionManager
     private readonly now: () => number
     private readonly generateRequestId: () => string
@@ -150,6 +159,7 @@ export class CodexClient {
         this.apiKey = options.apiKey
         this.baseUrl = options.baseUrl
         this.sessionId = options.sessionId
+        this.isSubAgent = Boolean(options.isSubAgent)
         this.connectionNamespace = options.connectionNamespace
         this.now = options.now ?? (() => Date.now())
         this.firstEventTimeoutMs =
@@ -318,7 +328,12 @@ export class CodexClient {
             reasoningEffort: input.reasoningEffort,
             baseReasoningEffort: input.baseReasoningEffort,
             speed: input.speed as CodexRequestSpeed | undefined,
+            isSubAgent: input.isSubAgent ?? this.isSubAgent,
+            persistentSessionState: input.persistentSessionState,
+            persistentInstructionSnapshots: input.persistentInstructionSnapshots,
+            recordPersistentInstructionSnapshots: input.recordPersistentInstructionSnapshots,
             maxOutputTokens: options?.maxOutputTokens,
+            isSummary: options?.isSummary,
         }
         const fullBody = buildCodexRequest(buildInput)
 

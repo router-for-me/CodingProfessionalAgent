@@ -85,9 +85,10 @@ export const CANONICAL_REASONING_ORDER = [
     'high',
     'xhigh',
     'max',
+    'persistent',
 ] as const
 
-const REASONING_LABEL_KEYS: Record<string, string> = {
+export const REASONING_LABEL_KEYS: Record<string, string> = {
     off: 'composer.reasoning.off',
     minimal: 'composer.reasoning.minimal',
     low: 'composer.reasoning.low',
@@ -96,6 +97,7 @@ const REASONING_LABEL_KEYS: Record<string, string> = {
     xhigh: 'composer.reasoning.xhigh',
     max: 'composer.reasoning.max',
     ultra: 'composer.reasoning.ultra',
+    persistent: 'composer.reasoning.persistent',
 }
 
 export const CANONICAL_REASONING_OPTIONS: readonly ModelReasoningOption[] =
@@ -105,6 +107,9 @@ export const CANONICAL_REASONING_OPTIONS: readonly ModelReasoningOption[] =
         labelKey: REASONING_LABEL_KEYS[effort],
     }))
 
+export const FALLBACK_REASONING_OPTIONS: readonly ModelReasoningOption[] =
+    CANONICAL_REASONING_OPTIONS.filter((option) => option.id !== 'persistent')
+
 export const FALLBACK_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
     {
         id: 'gpt-5-codex',
@@ -112,7 +117,7 @@ export const FALLBACK_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
         contextWindow: 200_000,
         maxTokens: 16_384,
         supportsFast: true,
-        reasoningLevels: CANONICAL_REASONING_OPTIONS,
+        reasoningLevels: FALLBACK_REASONING_OPTIONS,
         input: ['text', 'image'],
     },
     {
@@ -121,7 +126,7 @@ export const FALLBACK_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
         contextWindow: 200_000,
         maxTokens: 16_384,
         supportsFast: false,
-        reasoningLevels: CANONICAL_REASONING_OPTIONS,
+        reasoningLevels: FALLBACK_REASONING_OPTIONS,
         input: ['text', 'image'],
     },
 ]

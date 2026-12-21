@@ -1,5 +1,6 @@
 import { Check, cn, useTranslation } from '@cpa/plugin-ui'
 import type { ModelReasoningOption } from '@cpa/plugin-api'
+import { REASONING_LABEL_KEYS } from '../types.js'
 
 export interface ReasoningMenuProps {
     options: readonly ModelReasoningOption[]
@@ -42,13 +43,32 @@ export function ReasoningMenu({
             </h2>
             {options.length > 0 ? (
                 options.map((option) => {
-                    const selected = option.id === reasoningLevel
-                    const label = option.labelKey
-                        ? t(option.labelKey, { defaultValue: option.fallbackLabel ?? option.id })
-                        : option.fallbackLabel ?? option.id
+                    const rawId = String(option.id ?? (option as any).value ?? '')
+                    const selected = rawId === reasoningLevel
+                    const normalizedId = rawId.trim().toLowerCase()
+                    const rawFallback =
+                        option.fallbackLabel ?? ((option as any).label as string | undefined)
+                    const hasCustomFallback =
+                        Boolean(rawFallback) && rawFallback!.trim().toLowerCase() !== normalizedId
+                    const knownLabelKey = Object.prototype.hasOwnProperty.call(
+                        REASONING_LABEL_KEYS,
+                        normalizedId,
+                    )
+                        ? REASONING_LABEL_KEYS[normalizedId]
+                        : undefined
+                    const labelKey =
+                        option.labelKey ?? (!hasCustomFallback ? knownLabelKey : undefined)
+                    const defaultLabel = hasCustomFallback
+                        ? rawFallback!
+                        : normalizedId === 'persistent'
+                          ? 'Persistent'
+                          : rawFallback ?? rawId
+                    const label = labelKey
+                        ? t(labelKey, { defaultValue: defaultLabel })
+                        : defaultLabel
                     return (
                         <button
-                            key={option.id}
+                            key={rawId}
                             type="button"
                             role="menuitemradio"
                             aria-checked={selected}
@@ -56,7 +76,7 @@ export function ReasoningMenu({
                             aria-disabled={disabled || undefined}
                             onClick={() => {
                                 if (disabled) return
-                                onSelect(option.id)
+                                onSelect(rawId)
                             }}
                             className={cn(
                                 'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px]',

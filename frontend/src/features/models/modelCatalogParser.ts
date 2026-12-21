@@ -4,16 +4,35 @@ import {
     isHiddenReasoningLevel,
     type ModelCatalogEntry,
     type ModelInputModality,
+    type ModelPersistentConfig,
+    type ModelPersistentTurnBudget,
     type ModelReasoningOption,
 } from './types'
 
 export { ModelCatalogFormatError } from './types'
 
-/** Remove endpoint/auth-scoped flags from an unscoped persisted catalog. */
+/** Remove endpoint/auth-scoped flags and developer instructions from an unscoped persisted catalog. */
 export function invalidateCachedModelCapabilities(
     models: readonly ModelCatalogEntry[],
 ): readonly ModelCatalogEntry[] {
-    return models.map(({ cpaCapabilities: _capabilities, ...model }) => model)
+    return models.map(
+        ({
+            cpaCapabilities: _capabilities,
+            persistentConfig: _persistentConfig,
+            ...model
+        }) => ({
+            ...model,
+            ...(model.reasoningLevels
+                ? {
+                      reasoningLevels: model.reasoningLevels.filter(
+                          (lvl) =>
+                              lvl.id.trim().toLowerCase() !== 'persistent' &&
+                              lvl.requestValue.trim().toLowerCase() !== 'persistent',
+                      ),
+                  }
+                : {}),
+        }),
+    )
 }
 
 const REASONING_LABEL_KEYS = new Map<string, string>([
@@ -25,6 +44,7 @@ const REASONING_LABEL_KEYS = new Map<string, string>([
     ['xhigh', 'composer.reasoning.xhigh'],
     ['max', 'composer.reasoning.max'],
     ['ultra', 'composer.reasoning.ultra'],
+    ['persistent', 'composer.reasoning.persistent'],
 ])
 
 const CANONICAL_EFFORT_ALIASES = new Map<string, string>([
@@ -64,6 +84,83 @@ function positiveNumber(value: unknown, fallback: number): number {
 function parseCpaCapabilities(value: unknown): ModelCatalogEntry['cpaCapabilities'] {
     if (!isRecord(value) || typeof value.web_search !== 'boolean') return undefined
     return { webSearch: value.web_search }
+}
+
+function parsePersistentTurnBudget(value: unknown): ModelPersistentTurnBudget | undefined {
+    if (!isRecord(value)) return undefined
+    const instructions = typeof value.instructions === 'string' ? value.instructions.trim() : ''
+    const deadlineTemplate =
+        typeof value.deadline_template === 'string' ? value.deadline_template.trim() : ''
+    const maxU32Seconds = 0xffff_ffff
+    const budgetSeconds =
+        typeof value.budget_seconds === 'number' &&
+        Number.isInteger(value.budget_seconds) &&
+        value.budget_seconds > 0 &&
+        value.budget_seconds <= maxU32Seconds
+            ? value.budget_seconds
+            : 0
+    const rawRefresh = value.refresh_interval_seconds
+    const refreshValid =
+        rawRefresh === undefined ||
+        rawRefresh === null ||
+        (typeof rawRefresh === 'number' &&
+            Number.isInteger(rawRefresh) &&
+            rawRefresh >= 0 &&
+            rawRefresh <= maxU32Seconds)
+    const refreshIntervalSeconds =
+        typeof rawRefresh === 'number' &&
+        Number.isInteger(rawRefresh) &&
+        rawRefresh >= 0 &&
+        rawRefresh <= maxU32Seconds
+            ? rawRefresh
+            : 0
+
+    if (
+        !instructions ||
+        !deadlineTemplate ||
+        !/\{\{\s*deadline\s*\}\}/.test(deadlineTemplate) ||
+        budgetSeconds <= 0 ||
+        !refreshValid
+    ) {
+        return undefined
+    }
+
+    return {
+        instructions,
+        deadlineTemplate,
+        budgetSeconds,
+        refreshIntervalSeconds,
+    }
+}
+
+function parsePersistentConfig(
+    modelMessages: unknown,
+    hasPersistentLevel: boolean,
+): ModelPersistentConfig | undefined {
+    if (!isRecord(modelMessages)) {
+        return hasPersistentLevel ? { turnBudget: null } : undefined
+    }
+    const instructions =
+        typeof modelMessages.persistent_instructions === 'string'
+            ? modelMessages.persistent_instructions
+            : undefined
+    const hasTurnBudgetField = Object.prototype.hasOwnProperty.call(
+        modelMessages,
+        'persistent_turn_budget',
+    )
+    let turnBudget: ModelPersistentTurnBudget | null | undefined
+    if (hasTurnBudgetField) {
+        turnBudget = parsePersistentTurnBudget(modelMessages.persistent_turn_budget) ?? null
+    } else if (hasPersistentLevel || instructions !== undefined) {
+        turnBudget = null
+    }
+    if (instructions === undefined && turnBudget === undefined) {
+        return undefined
+    }
+    return {
+        ...(instructions !== undefined ? { instructions } : {}),
+        ...(turnBudget !== undefined ? { turnBudget } : {}),
+    }
 }
 
 function reasoningOptions(value: unknown): readonly ModelReasoningOption[] {
@@ -150,13 +247,19 @@ export function parseModelCatalog(payload: unknown): readonly ModelCatalogEntry[
         const label = firstNonBlankString(rawModel.display_name, rawModel.name) ?? id
         const description = firstNonBlankString(rawModel.description, rawModel.summary)
         const cpaCapabilities = parseCpaCapabilities(rawModel.cpa_capabilities)
+        const parsedReasoningLevels = reasoningOptions(rawModel.supported_reasoning_levels)
+        const hasPersistentLevel = parsedReasoningLevels.some(
+            (level) => level.id === 'persistent' || level.requestValue === 'persistent',
+        )
+        const persistentConfig = parsePersistentConfig(rawModel.model_messages, hasPersistentLevel)
         return [{
             id,
             label,
             ...(description ? { description } : {}),
             ...(cpaCapabilities ? { cpaCapabilities } : {}),
+            ...(persistentConfig ? { persistentConfig } : {}),
             supportsFast: Array.isArray(rawModel.service_tiers) && rawModel.service_tiers.length > 0,
-            reasoningLevels: reasoningOptions(rawModel.supported_reasoning_levels),
+            reasoningLevels: parsedReasoningLevels,
             input: parseInputModalities(rawModel.input_modalities),
             contextWindow: positiveNumber(
                 rawModel.context_window,

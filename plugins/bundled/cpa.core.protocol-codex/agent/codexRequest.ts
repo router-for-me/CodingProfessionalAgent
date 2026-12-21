@@ -8,6 +8,10 @@ import {
     mapEffortToRequestValue,
     supportsConfigurationUpdate,
 } from './codexMessages'
+import {
+    isPersistentReasoningEffort, toCodexWireReasoningEffort,
+    type PersistentSessionState,
+} from './persistentMode'
 import type {
     CodexFunctionTool,
     CodexNativeTool,
@@ -32,11 +36,17 @@ export interface BuildCodexRequestInput {
     baseReasoningEffort?: string
     speed?: CodexRequestSpeed
     previousResponseId?: string
+    isSubAgent?: boolean
+    persistentSessionState?: PersistentSessionState
+    persistentInstructionSnapshots?: Map<string, string | null>
+    recordPersistentInstructionSnapshots?: boolean
     /**
      * Summary-only output budget. When positive, sets wire `max_output_tokens`.
      * Normal agent turns must leave this unset so the field is omitted.
      */
     maxOutputTokens?: number
+    /** Explicit context summarization marker (never set by 1-token cache warming). */
+    isSummary?: boolean
 }
 
 function convertTools(tools: readonly CodexToolDefinition[]): CodexFunctionTool[] {
@@ -116,18 +126,43 @@ export function buildCodexRequest(input: BuildCodexRequestInput): CodexResponseC
         baseReasoningEffort: explicitBaseEffort,
         speed,
         previousResponseId,
+        isSubAgent,
+        persistentSessionState,
+        persistentInstructionSnapshots,
+        recordPersistentInstructionSnapshots,
         maxOutputTokens,
+        isSummary,
     } = input
 
+    const isSummaryRequest = Boolean(isSummary)
     const canUpdateConfiguration = supportsConfigurationUpdate(model)
+    const rawCurrentEffort = mapEffortToRequestValue(reasoningEffort, model)
+    const currentEffort =
+        isSummaryRequest && isPersistentReasoningEffort(rawCurrentEffort)
+            ? undefined
+            : rawCurrentEffort
     const resolvedBaseEffort = resolveBaseReasoningEffort(
-        entries, model, reasoningEffort, explicitBaseEffort,
+        entries,
+        model,
+        isSummaryRequest && isPersistentReasoningEffort(rawCurrentEffort)
+            ? undefined
+            : reasoningEffort,
+        explicitBaseEffort,
     )
-    const currentEffort = mapEffortToRequestValue(reasoningEffort, model)
+    const toolNames =
+        tools && tools.length > 0
+            ? new Set(tools.map((tool) => tool.name))
+            : undefined
 
     const codexInput = convertConversationToCodexInput(entries, model, {
         baseReasoningEffort: resolvedBaseEffort,
         targetReasoningEffort: currentEffort,
+        toolNames,
+        isSubAgent,
+        isSummaryRequest,
+        persistentSessionState,
+        persistentInstructionSnapshots,
+        recordPersistentInstructionSnapshots,
     })
 
     if (developerPrompt && developerPrompt.trim().length > 0) {
@@ -177,8 +212,9 @@ export function buildCodexRequest(input: BuildCodexRequestInput): CodexResponseC
 
     const requestEffort = canUpdateConfiguration ? resolvedBaseEffort : currentEffort
     if (shouldIncludeReasoning(requestEffort)) {
+        const wireEffort = toCodexWireReasoningEffort(requestEffort) ?? requestEffort
         body.reasoning = {
-            effort: requestEffort,
+            effort: wireEffort,
             summary: 'auto',
         }
     }

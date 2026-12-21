@@ -5,6 +5,10 @@
  */
 
 import { CODEX_STREAM_CLOSED_BEFORE_COMPLETED } from './codexStream.js'
+import {
+    createPersistentSessionState,
+    type PersistentSessionState,
+} from './persistentMode.js'
 import type {
     CodexInputItem,
     CodexResponseCreate,
@@ -621,6 +625,10 @@ export class CodexConnectionManager {
     private readonly closedKeys = new Set<string>()
     /** Logical sessionId → last connection identity (evict on config change). */
     private readonly logicalSessionKeys = new Map<string, string>()
+    /** Persistent-mode boundary & budget anchor state keyed by connection identity. */
+    private readonly persistentStates = new Map<string, PersistentSessionState>()
+    /** Logical sessionId → last persistent-state cache key for deterministic close cleanup. */
+    private readonly persistentSessionKeys = new Map<string, string>()
     /** All live sockets including isolated — dispose closes every entry once. */
     private readonly liveSockets = new Set<LiveSocket>()
     /** Pre-open attempts tracked before bridge open resolves (dispose + late cleanup). */
@@ -650,10 +658,81 @@ export class CodexConnectionManager {
             options.cancelCleanupTimeoutMs ?? CANCEL_CLEANUP_TIMEOUT_MS
     }
 
+    /**
+     * Retrieve or initialize session-scoped persistent-mode snapshot state so
+     * prefix templates and turn budget anchors survive across per-turn protocol instances.
+     */
+    private static readonly MAX_PERSISTENT_STATES = 128
+
+    private prunePersistentStates(retainKey?: string): void {
+        for (const [key, candidate] of Array.from(this.persistentStates.entries())) {
+            if (key === retainKey) continue
+            const isEmpty =
+                candidate.boundaries.size === 0 &&
+                candidate.turnBudgetAnchors.size === 0 &&
+                candidate.seenEntryIds.size === 0 &&
+                candidate.liveBoundaryEfforts.size === 0 &&
+                candidate.lastOpenTurn === null &&
+                !candidate.pendingLiveTurnAnchor &&
+                !candidate.lastTailEffort
+            if (isEmpty) {
+                this.persistentStates.delete(key)
+            }
+        }
+        for (const [sid, mappedKey] of Array.from(this.persistentSessionKeys.entries())) {
+            if (!this.persistentStates.has(mappedKey)) {
+                this.persistentSessionKeys.delete(sid)
+            }
+        }
+        while (this.persistentStates.size > CodexConnectionManager.MAX_PERSISTENT_STATES) {
+            const oldestKey = this.persistentStates.keys().next().value
+            if (oldestKey === undefined || oldestKey === retainKey) break
+            this.persistentStates.delete(oldestKey)
+        }
+    }
+
+    getPersistentSessionState(
+        sessionId: string,
+        connectionNamespace?: string,
+    ): PersistentSessionState {
+        const cacheKey = buildConnectionCacheKey(
+            connectionNamespace ?? DEFAULT_CONNECTION_NAMESPACE,
+            sessionId,
+        )
+        const prevKey = this.persistentSessionKeys.get(sessionId)
+        if (prevKey && prevKey !== cacheKey) {
+            this.persistentStates.delete(prevKey)
+            this.persistentSessionKeys.delete(sessionId)
+        }
+        let state = this.persistentStates.get(cacheKey)
+        if (state) {
+            // Refresh LRU order on active access
+            this.persistentStates.delete(cacheKey)
+            this.persistentStates.set(cacheKey, state)
+            this.persistentSessionKeys.set(sessionId, cacheKey)
+            this.prunePersistentStates(cacheKey)
+            return state
+        }
+        this.prunePersistentStates()
+        state = createPersistentSessionState()
+        this.persistentStates.set(cacheKey, state)
+        this.persistentSessionKeys.set(sessionId, cacheKey)
+        this.prunePersistentStates(cacheKey)
+        return state
+    }
+
     /** Force-close and drop a cached session socket by logical session id (any identity). */
     closeSession(sessionId: string): void {
+        const persistentKey = this.persistentSessionKeys.get(sessionId)
+        if (persistentKey) {
+            this.persistentStates.delete(persistentKey)
+            this.persistentSessionKeys.delete(sessionId)
+        }
+        this.persistentStates.delete(sessionId)
+
         const identity = this.logicalSessionKeys.get(sessionId)
         if (identity) {
+            this.persistentStates.delete(identity)
             const entry = this.sessions.get(identity)
             if (entry) {
                 void this.closeSocket(entry, { cancel: true })
@@ -691,6 +770,8 @@ export class CodexConnectionManager {
         }
         this.locks.clear()
         this.logicalSessionKeys.clear()
+        this.persistentStates.clear()
+        this.persistentSessionKeys.clear()
 
         // Unified close: sessions + isolated leases tracked in liveSockets.
         const sockets = new Set<LiveSocket>([
@@ -758,6 +839,7 @@ export class CodexConnectionManager {
     private evictStaleIdentity(sessionId: string, nextKey: string): void {
         const prevKey = this.logicalSessionKeys.get(sessionId)
         if (prevKey && prevKey !== nextKey) {
+            this.persistentStates.delete(prevKey)
             const prev = this.sessions.get(prevKey)
             if (prev) {
                 void this.closeSocket(prev, { cancel: true })

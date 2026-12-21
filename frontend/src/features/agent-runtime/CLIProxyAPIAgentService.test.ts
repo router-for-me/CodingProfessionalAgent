@@ -9899,5 +9899,44 @@ function createWorktreePrepareInput(
 
             await service.dispose()
         })
+
+        it('forwards explicit isSummary in adaptCodexClientToProtocolClient without adding undefined keys when omitted', async () => {
+            const rawStream = vi.fn().mockImplementation(async function* () {
+                return
+            })
+            const adapted = adaptCodexClientToProtocolClient({ stream: rawStream })
+            const dummyInput = {} as any
+
+            for await (const _ev of adapted.stream(dummyInput, {
+                connectionMode: 'isolated',
+                promptCacheKey: 'k1',
+                maxOutputTokens: 1,
+            })) {
+                // drain
+            }
+            expect(rawStream).toHaveBeenLastCalledWith(dummyInput, expect.any(AbortSignal), {
+                connectionMode: 'isolated',
+                promptCacheKey: 'k1',
+                maxOutputTokens: 1,
+            })
+            expect(
+                Object.prototype.hasOwnProperty.call(rawStream.mock.calls[0]?.[2], 'isSummary'),
+            ).toBe(false)
+
+            for await (const _ev of adapted.stream(dummyInput, {
+                connectionMode: 'isolated',
+                promptCacheKey: 'k1',
+                maxOutputTokens: 2048,
+                isSummary: true,
+            })) {
+                // drain
+            }
+            expect(rawStream).toHaveBeenLastCalledWith(dummyInput, expect.any(AbortSignal), {
+                connectionMode: 'isolated',
+                promptCacheKey: 'k1',
+                maxOutputTokens: 2048,
+                isSummary: true,
+            })
+        })
     })
 })

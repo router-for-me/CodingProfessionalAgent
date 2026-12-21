@@ -13,9 +13,15 @@ export function resolveChildReasoning(
     const direct = model.reasoningLevels.find((level) => level.id === preferred)
     if (direct) return direct.id
   }
-  const defaultLevel = model.reasoningLevels.find((level) => (level as any).isDefault)
+  const nonPersistent = model.reasoningLevels.filter(
+    (level) =>
+      level.id.trim().toLowerCase() !== 'persistent' &&
+      level.requestValue.trim().toLowerCase() !== 'persistent',
+  )
+  const pool = nonPersistent.length > 0 ? nonPersistent : model.reasoningLevels
+  const defaultLevel = pool.find((level) => (level as any).isDefault)
   if (defaultLevel) return defaultLevel.id
-  return model.reasoningLevels[0]?.id
+  return pool[0]?.id
 }
 
 export function resolveSubAgentModelLabel(
@@ -42,10 +48,15 @@ export function resolveSubAgentReasoningLabel(
     const translated = t(option.labelKey)
     if (translated && translated !== option.labelKey) return translated
   }
-  if (option?.fallbackLabel) return option.fallbackLabel
-  const key = `composer.reasoning.${effort}`
+  const normalizedEffort = (option?.id ?? effort).trim().toLowerCase()
+  const hasCustomFallback =
+    Boolean(option?.fallbackLabel) &&
+    option!.fallbackLabel!.trim().toLowerCase() !== normalizedEffort
+  if (hasCustomFallback) return option!.fallbackLabel
+  const key = `composer.reasoning.${normalizedEffort}`
   const translated = t(key)
-  return translated && translated !== key ? translated : effort
+  if (translated && translated !== key) return translated
+  return option?.fallbackLabel ?? (normalizedEffort === 'persistent' ? 'Persistent' : effort)
 }
 
 export function subAgentDisplayMeta(

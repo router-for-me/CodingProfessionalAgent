@@ -405,7 +405,7 @@ describe('cpa.core.bot UI components & Composer convergence', () => {
         expect(screen.getByTestId('bot-titlebar-header')).toBeInTheDocument()
         expect(screen.getByTestId('bot-titlebar-name')).toHaveTextContent('API Monitor')
         expect(screen.getByTestId('bot-titlebar-model-badge')).toHaveTextContent('Claude Sonnet 4.5')
-        expect(screen.getByTestId('bot-titlebar-model-badge')).toHaveTextContent('medium')
+        expect(screen.getByTestId('bot-titlebar-model-badge')).toHaveTextContent('Medium')
         const titlebarDot = screen.getByTestId('bot-titlebar-connection-dot')
         expect(titlebarDot).toHaveAttribute('data-status', 'connected')
         expect(titlebarDot.className).toContain('bg-[var(--accent-green')
