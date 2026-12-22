@@ -369,6 +369,87 @@ describe('cpa.core.session-manager main entry', () => {
         }
     })
 
+    it('serves compact Bot pages without changing normal snapshots or losing notification results', async () => {
+        let read: any
+        let service!: SessionService
+        await sessionManagerMainEntry.activate({
+            options: { dbPath: ':memory:' },
+            register(contribution: any) {
+                if (contribution.id === 'session:get') read = contribution.value
+                if (contribution.id === 'sessionService') service = contribution.value.create()
+            },
+        } as any)
+        const get = (id: string, options?: object) => read.invoke({}, options ? [id, options] : [id])
+        const options = { view: 'bot-chat-v1' }
+        try {
+            const large = 'x'.repeat(600_000)
+            const entries = [
+                { kind: 'user', id: 'u1', content: [{ type: 'text', text: large }] },
+                { kind: 'user', id: 'u2', content: [{ type: 'text', text: large }] },
+                { kind: 'user', id: 'wake', visibility: 'internal', content: [{ type: 'text', text: '[System notice] ' + large }] },
+                {
+                    kind: 'assistant', id: 'a', visibility: 'internal', usage: { totalTokens: 109 },
+                    content: [
+                        { type: 'thinking', thinking: large },
+                        { type: 'toolCall', id: 'read', name: 'read', arguments: { hidden: large } },
+                        { type: 'toolCall', id: 'notify', name: 'bot_notify_user', arguments: { message: 'done' } },
+                    ],
+                },
+                { kind: 'toolResult', id: 'r1', toolName: 'read', toolCallId: 'read', content: [{ type: 'text', text: large }], displayMetadata: { text: large, nestedTools: [large] } },
+                { kind: 'toolResult', id: 'r2', toolCallId: 'notify', isError: true, displayMetadata: { message: 'failed' } },
+                { kind: 'assistant', id: 'answer', visibility: 'visible', content: [{ type: 'text', text: 'reply' }] },
+            ]
+            await service.set('bot', {
+                botId: 'b1', entries, systemPrompt: 'private prompt',
+                subAgents: [{ id: 'worker', name: 'Worker', parentSessionId: 'bot', sessionId: 'child', status: 'running', rolePrompt: large, lastMessage: large, createdAt: 1, updatedAt: 2 }],
+            })
+            const page = await get('bot', options)
+            expect(page.nextBeforeIndex).toBe(1)
+            expect(page.entries.map((e: any) => e.id)).toEqual(['u2', 'wake', 'a', 'r1', 'r2', 'answer'])
+            expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(610_000)
+            expect(page.systemPrompt).toBeUndefined()
+            expect(page.entries[1].content[0].text).toMatch(/^\[System notice\] /)
+            expect(page.entries[2]).toMatchObject({ visibility: 'internal', usage: { totalTokens: 109 } })
+            expect(page.entries[2].content).toContainEqual(entries[3]!.content![2])
+            expect(page.entries[4]).toMatchObject(entries[5]!)
+            expect(page.entries[5]).toMatchObject(entries[6]!)
+            expect(page.subAgents[0].id).toBe('worker')
+            const older = await get('bot', { ...options, beforeIndex: page.nextBeforeIndex })
+            expect(older.entries).toMatchObject([entries[0]])
+            expect(older.nextBeforeIndex).toBeUndefined()
+            expect(older.subAgents).toBeUndefined()
+            const agents = await get('bot', { view: 'subagents-v1' })
+            expect(agents.entries).toBeUndefined()
+            expect(agents.subAgents[0].rolePrompt).toBeUndefined()
+            expect(agents.subAgents[0].lastMessage).toBeUndefined()
+            expect(agents.subAgents[0].id).toBe('worker')
+            const full = await get('bot')
+            expect(full.entries).toEqual(entries)
+            expect(page.botId).toBe('b1')
+            expect(page.historyVersion).toBeDefined()
+            expect(older.historyVersion).toBe(page.historyVersion)
+            await service.set('bot', {
+                botId: 'b1', entries: [entries[0]], expectedEntriesRevision: full.entriesRevision,
+                removedEntryIds: entries.slice(1).map((entry) => entry.id),
+            })
+            const truncated = await get('bot', options)
+            expect(truncated.historyVersion).not.toBe(page.historyVersion)
+            const revision = await service.set('bot', {
+                botId: 'b1', entries: entries.slice(0, 2), expectedEntriesRevision: (await get('bot')).entriesRevision,
+            })
+            const appended = await get('bot', options)
+            expect(appended.historyVersion).toBe(truncated.historyVersion)
+            await service.set('bot', {
+                botId: 'b1', entries: [entries[0]], expectedEntriesRevision: revision, removedEntryIds: ['u2'],
+            })
+            expect((await get('bot', options)).historyVersion).not.toBe(appended.historyVersion)
+            await service.set('normal', { entries: [{ kind: 'toolResult', id: 'ordinary', content: [{ type: 'text', text: 'keep' }] }] })
+            expect(await get('normal', options)).toEqual(await get('normal'))
+        } finally {
+            service.close()
+        }
+    })
+
     it('persists subagents.cleared_at via session:clearSubAgents, preserves it across stale writes, resets on reactivation, and broadcasts subagent state', async () => {
         const registeredRpcs = new Map<string, any>()
         let sessionService: SessionService | undefined

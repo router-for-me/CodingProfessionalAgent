@@ -76,6 +76,51 @@ export interface SessionFilePayload {
   model?: string
 }
 
+// Read-only presentation data. Keep turn boundaries and tool identities, never the
+// model's replay payload, thinking signatures or the bodies of tool results.
+function botChatEntry(entry: any) {
+    const { id, kind, createdAt, visibility, pausedMs } = entry
+    const base = { id, kind, createdAt, visibility, pausedMs }
+    if (kind === 'user') {
+        const { content, pendingStatus, skillReferences } = entry
+        if (visibility === 'internal') {
+            // A preparation notice is not a new wakeup boundary in the Bot projection.
+            const block = Array.isArray(content) && content.length === 1 ? content[0] : undefined
+            const notice = block?.type === 'text' && typeof block.text === 'string' && block.text.trimStart().startsWith('[System notice] ')
+            return { ...base, pendingStatus, content: notice ? [{ type: 'text', text: '[System notice] ' }] : [] }
+        }
+        return { ...base, content, pendingStatus, skillReferences }
+    }
+    if (kind === 'toolResult') {
+        const { toolCallId, toolName, isError } = entry
+        // Legacy results can omit toolName; only their matching assistant has it.
+        const displayMetadata = !toolName || toolName === 'bot_notify_user' || toolName === 'ask'
+            ? botDisplayFields(entry.displayMetadata) : undefined
+        return { ...base, toolCallId, toolName, isError, displayMetadata }
+    }
+    if (kind !== 'assistant') return base
+    const { status, stopReason, errorMessage, interrupted, completedAt } = entry
+    const content = (Array.isArray(entry.content) ? entry.content : []).map((block: any) => {
+        const type = block?.type
+        if (type === 'text' && visibility !== 'internal') return { type, text: block.text }
+        if (type === 'toolCall') {
+            const { id, name } = block
+            const args = name === 'bot_notify_user' || name === 'ask' ? botDisplayFields(block.arguments) : undefined
+            return { type, id, name, arguments: args }
+        }
+        // Non-text blocks still delimit paragraphs in the chat projection.
+        return { type }
+    })
+    const usage = entry.usage && { totalTokens: entry.usage.totalTokens }
+    return { ...base, content, status, stopReason, errorMessage, interrupted, completedAt, usage }
+}
+
+function botDisplayFields(value: any) {
+    if (!value || typeof value !== 'object') return undefined
+    const { message, question, prompt, query, text } = value
+    return { message, question, prompt, query, text }
+}
+
 interface StoredEntry {
   id: string
   entry_index: number
@@ -143,6 +188,8 @@ export class SessionDatabaseService {
   private readonly customDir?: string
   private readonly getHomeDir: () => string
   private statementCache = new Map<string, Statement>()
+  // Only paged Bots need a read generation. Appends do not invalidate an older prefix.
+  private readonly botHistoryVersions = new Map<string, number>()
   private searchIndexBackfillTimer: ReturnType<typeof setTimeout> | null = null
 
   private getStatement(sql: string): Statement {
@@ -291,8 +338,90 @@ export class SessionDatabaseService {
       }
     }
 
+    const subAgents = this.getSubAgents(sessionId)
+
+    const workLocation =
+      sessionRow.work_location === 'worktree'
+        ? 'worktree'
+        : sessionRow.work_location === 'local'
+          ? 'local'
+          : undefined
+    const worktreeSetup = parseWorktreeSetup(sessionRow.worktree_setup_json)
+
+    return {
+      id: sessionId,
+      version: 2,
+      entriesRevision: entriesRevision(entryRows.map((row) => row.payload_json)),
+      entries,
+      ...(subAgents.length > 0 ? { subAgents } : {}),
+      ...(sessionRow.schedule_id ? { scheduleId: sessionRow.schedule_id } : {}),
+      ...(sessionRow.bot_id ? { botId: sessionRow.bot_id } : {}),
+      ...(sessionRow.model_id ? { modelId: sessionRow.model_id } : {}),
+      ...(sessionRow.reasoning_effort
+        ? { reasoningEffort: sessionRow.reasoning_effort }
+        : {}),
+      ...(sessionRow.speed === 'standard' ||
+      sessionRow.speed === 'fast' ||
+      sessionRow.speed === 'max'
+        ? { speed: sessionRow.speed }
+        : {}),
+      ...(workLocation ? { workLocation } : {}),
+      ...(sessionRow.worktree_path ? { worktreePath: sessionRow.worktree_path } : {}),
+      ...(sessionRow.environment_id !== undefined && sessionRow.environment_id !== null
+        ? { environmentId: sessionRow.environment_id }
+        : {}),
+      ...(worktreeSetup ? { worktreeSetup } : {}),
+      ...(sessionRow.pending_system_prompt_from ? { pendingSystemPromptFrom: sessionRow.pending_system_prompt_from } : {}),
+      ...(typeof sessionRow.system_prompt === 'string' && sessionRow.system_prompt.length > 0
+        ? { systemPrompt: sessionRow.system_prompt }
+        : {}),
+    }
+  }
+
+  // Use the indexed reverse scan so each RPC reads just one page, not the whole
+  // session. A single visible message can exceed the soft budget (e.g. a photo).
+  getBotChatPage(sessionId: string, beforeIndex?: number) {
+    const rows = this.getStatement(
+      'SELECT entry_index, payload_json FROM session_entries WHERE session_id = ? AND entry_index < ? ORDER BY entry_index DESC',
+    ).iterate(sessionId, beforeIndex ?? Number.MAX_SAFE_INTEGER) as IterableIterator<StoredEntry>
+    const entries = []
+    let bytes = 0
+    let scanned = 0
+    let nextBeforeIndex: number | undefined
+    for (const row of rows) {
+      let entry
+      try {
+        entry = botChatEntry(JSON.parse(row.payload_json))
+      } catch {
+        continue // Match get()'s handling of corrupt rows.
+      }
+      const size = Buffer.byteLength(JSON.stringify(entry)) + 1
+      if (entries.length && (entries.length >= 1000 || bytes + size > 1024 * 1024 || scanned >= 16 * 1024 * 1024)) {
+        nextBeforeIndex = row.entry_index + 1
+        break
+      }
+      entries.push(entry)
+      bytes += size
+      scanned += Buffer.byteLength(row.payload_json)
+    }
+    const historyVersion = this.botHistoryVersions.get(sessionId) ?? 0
+    if (nextBeforeIndex !== undefined) this.botHistoryVersions.set(sessionId, historyVersion)
+    return {
+      id: sessionId,
+      historyVersion: String(historyVersion),
+      entries: entries.reverse(),
+      nextBeforeIndex,
+      ...(beforeIndex === undefined ? { subAgents: this.getSubAgents(sessionId, true) } : {}),
+    }
+  }
+
+  getSubAgents(sessionId: string, compact = false) {
     const subAgentRows = this.getStatement(
-        'SELECT id, session_id, parent_session_id, parent_tool_call_id, name, model_id, reasoning_effort, speed, status, color, icon, last_message, error_message, role_id, role_name, role_prompt, depth, parent_agent_id, execution_mode, trigger_origin, start_hook_state, completed_at, paused_ms, cleared_at, created_at, updated_at FROM subagents WHERE parent_session_id = ? ORDER BY created_at ASC',
+        `SELECT id, session_id, parent_session_id, parent_tool_call_id, name, model_id, reasoning_effort, speed, status, color, icon,
+                ${compact ? '' : 'last_message, role_prompt,'}
+                error_message, role_id, role_name, depth, parent_agent_id, execution_mode, trigger_origin, start_hook_state,
+                completed_at, paused_ms, cleared_at, created_at, updated_at
+           FROM subagents WHERE parent_session_id = ? ORDER BY created_at ASC`,
       ).all(sessionId) as Array<{
         id: string
         session_id: string
@@ -305,11 +434,11 @@ export class SessionDatabaseService {
         status: string
         color: string | null
         icon: string | null
-        last_message: string | null
+        last_message?: string | null
         error_message: string | null
         role_id: string | null
         role_name: string | null
-        role_prompt: string | null
+        role_prompt?: string | null
         depth: number | null
         parent_agent_id: string | null
         execution_mode: string | null
@@ -322,7 +451,7 @@ export class SessionDatabaseService {
         updated_at: number
       }>
 
-    const subAgents = subAgentRows.map((row) => ({
+    return subAgentRows.map((row) => ({
       id: row.id,
       name: row.name,
       color: row.color ?? undefined,
@@ -362,43 +491,6 @@ export class SessionDatabaseService {
         ? { startHookState: row.start_hook_state }
         : {}),
     }))
-
-    const workLocation =
-      sessionRow.work_location === 'worktree'
-        ? 'worktree'
-        : sessionRow.work_location === 'local'
-          ? 'local'
-          : undefined
-    const worktreeSetup = parseWorktreeSetup(sessionRow.worktree_setup_json)
-
-    return {
-      id: sessionId,
-      version: 2,
-      entriesRevision: entriesRevision(entryRows.map((row) => row.payload_json)),
-      entries,
-      ...(subAgents.length > 0 ? { subAgents } : {}),
-      ...(sessionRow.schedule_id ? { scheduleId: sessionRow.schedule_id } : {}),
-      ...(sessionRow.bot_id ? { botId: sessionRow.bot_id } : {}),
-      ...(sessionRow.model_id ? { modelId: sessionRow.model_id } : {}),
-      ...(sessionRow.reasoning_effort
-        ? { reasoningEffort: sessionRow.reasoning_effort }
-        : {}),
-      ...(sessionRow.speed === 'standard' ||
-      sessionRow.speed === 'fast' ||
-      sessionRow.speed === 'max'
-        ? { speed: sessionRow.speed }
-        : {}),
-      ...(workLocation ? { workLocation } : {}),
-      ...(sessionRow.worktree_path ? { worktreePath: sessionRow.worktree_path } : {}),
-      ...(sessionRow.environment_id !== undefined && sessionRow.environment_id !== null
-        ? { environmentId: sessionRow.environment_id }
-        : {}),
-      ...(worktreeSetup ? { worktreeSetup } : {}),
-      ...(sessionRow.pending_system_prompt_from ? { pendingSystemPromptFrom: sessionRow.pending_system_prompt_from } : {}),
-      ...(typeof sessionRow.system_prompt === 'string' && sessionRow.system_prompt.length > 0
-        ? { systemPrompt: sessionRow.system_prompt }
-        : {}),
-    }
   }
 
   async set(sessionId: string, data: unknown): Promise<string> {
@@ -716,6 +808,8 @@ export class SessionDatabaseService {
     const guard = data && !Array.isArray(data) && typeof data === 'object'
       ? data as { expectedEntriesRevision?: string; removedEntryIds?: string[] }
       : {}
+    const botHistoryVersion = this.botHistoryVersions.get(sessionId)
+    let invalidatesBotPages = false
     const saveTransaction = db.transaction(() => {
       this.assertSessionWritable(sessionId, parentSessionId)
       const existing = this.getStatement(
@@ -837,6 +931,9 @@ export class SessionDatabaseService {
       // 2. Apply only validated removals and changed entries.
       const existingById = new Map(existing.map((row) => [row.id, row]))
       for (const row of existing) {
+        if (botHistoryVersion !== undefined && lastIndexById.get(row.id) !== row.entry_index) {
+          invalidatesBotPages = true
+        }
         if (!lastIndexById.has(row.id)) deleteEntryStmt.run(sessionId, row.id)
       }
       for (let i = 0; i < entries.length; i++) {
@@ -849,6 +946,7 @@ export class SessionDatabaseService {
           if (previous.entry_index !== i) moveEntryStmt.run(i, entryId)
         } else {
           const kind = entry?.kind || entry?.type || 'unknown'
+          if (previous && kind === 'user') invalidatesBotPages = true
           const version = typeof entry?.version === 'number' ? entry.version : 1
           const entryCreatedAt = entry?.createdAt || entry?.timestamp || now
           insertEntryStmt.run(entryId, sessionId, kind, version, entryCreatedAt, i, payload)
@@ -1232,7 +1330,11 @@ export class SessionDatabaseService {
         : entriesRevision(incomingPayloads)
     })
 
-    return saveTransaction()
+    const revision = saveTransaction()
+    if (botHistoryVersion !== undefined && invalidatesBotPages) {
+      this.botHistoryVersions.set(sessionId, botHistoryVersion + 1)
+    }
+    return revision
   }
 
   private reconcileMetricRows(table: MetricTable, sessionId: string) {
@@ -1415,6 +1517,7 @@ export class SessionDatabaseService {
     })
 
     deleteTx()
+    this.botHistoryVersions.delete(sessionId)
   }
 
   async list(): Promise<string[]> {

@@ -1,6 +1,6 @@
 import { definePluginEntry } from '@cpa/plugin-sdk'
 import type { AgentRunStatus, PluginContext, RpcDescriptor, ServiceDescriptor } from '@cpa/plugin-api'
-import { SessionService, type SessionServiceOptions } from './sessionService.js'
+import { SessionService, type SessionReadOptions, type SessionServiceOptions } from './sessionService.js'
 import { SessionRunRegistry } from './sessionRunRegistry.js'
 import type {
     QueryMetricsOptions,
@@ -62,7 +62,8 @@ export const sessionManagerMainEntry = definePluginEntry({
                 aliases: ['SessionGet'],
                 ipcChannel: 'session:get',
                 capability: 'sessions.read',
-                invoke: async (_ctx, args) => sessionService.get(args[0] as string),
+                invoke: async (_ctx, args) =>
+                    sessionService.getForClient(args[0] as string, args[1] as SessionReadOptions | undefined),
             },
             {
                 method: 'session:set',
