@@ -54,6 +54,16 @@ describe('WindowToolbar', () => {
     expect(screen.queryByTestId('pinned-summary-toggle')).not.toBeInTheDocument()
   })
 
+  it('keeps bottom controls usable without right sidebar actions', async () => {
+    const user = userEvent.setup()
+    render(<WindowToolbar includePinnedSummary={false} showRightSidebar={false} />)
+
+    expect(screen.queryByTestId('right-sidebar-toggle')).toBeNull()
+    expect(screen.queryByTestId('right-sidebar-maximize-toggle')).toBeNull()
+    await user.click(screen.getByTestId('bottom-panel-toggle'))
+    expect(useUiStore.getState().bottomPanelVisible).toBe(true)
+  })
+
   it('renders maximize toggle to the left of bottom panel toggle when right sidebar is open', () => {
     useUiStore.setState({ rightSidebarCollapsed: false })
     render(<WindowToolbar includePinnedSummary={false} />)

@@ -5,6 +5,7 @@ import '@/i18n'
 import { rendererRegistry } from '@/plugins/platform/rendererRegistry'
 import { rendererPluginRuntime } from '@/plugins/platform/RendererPluginRuntimeHost'
 import { viewRegistry } from '@/application/views/viewRegistry'
+import { getHostServices } from '@/application/services/createHostServices'
 import { useProjectStore } from '@/stores/projectStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { useSubAgentStore } from '@/stores/subAgentStore'
@@ -441,6 +442,48 @@ describe('AppShell host slot skeleton', () => {
         expect(useUiStore.getState().pinnedSummaryVisible).toBe(true)
         expect(screen.getByTestId('pinned-summary-toggle')).toBeInTheDocument()
         expect(screen.getByTestId('pinned-summary')).toBeInTheDocument()
+    })
+
+    it('unmounts the entire right panel for a Bot even with a saved maximized layout and active children', () => {
+        const shared = { pinned: false, createdAt: 1, updatedAt: 1 }
+        useSessionStore.setState({
+            sessions: [
+                { ...shared, id: 'bot', title: 'Bot', botId: 'b', rightSidebar: { collapsed: false, maximized: true } },
+                { ...shared, id: 'normal', title: 'Chat', rightSidebar: { collapsed: false, width: 435 } },
+            ],
+        })
+        useSubAgentStore.setState({
+            agents: [{
+                id: 'worker', sessionId: 'child', parentSessionId: 'bot', name: 'Background task',
+                color: 'blue', icon: 'sparkle', modelId: 'test-model', status: 'running',
+                createdAt: 1, updatedAt: 1,
+            }],
+        })
+        const load = vi.spyOn(getHostServices().chatMessages!, 'ensureSessionLoaded')
+        mockPathname = '/chat/bot'
+        const { rerender, unmount } = render(<AppShell />)
+        expect(load).not.toHaveBeenCalledWith('child')
+        expect(screen.queryByTestId('subagent-panel')).toBeNull()
+        expect(screen.queryByTestId('subagent-list')).toBeNull()
+        expect(screen.queryByTestId('right-sidebar-toggle')).toBeNull()
+        expect(screen.queryByTestId('right-sidebar-maximize-toggle')).toBeNull()
+        expect(screen.getByRole('main')).not.toHaveAttribute('inert')
+
+        act(() => {
+            useUiStore.getState().setRightSidebarCollapsed(true)
+            useUiStore.getState().openRightPanelTab('subagent')
+            useUiStore.getState().setRightSidebarMaximized(true)
+        })
+        expect(screen.queryByTestId('subagent-panel')).toBeNull()
+        expect(screen.getByRole('main')).not.toHaveAttribute('inert')
+
+        mockPathname = '/chat/normal'
+        rerender(<AppShell />)
+        expect(screen.getByTestId('subagent-panel')).toBeInTheDocument()
+        expect(screen.getByTestId('right-sidebar-toggle')).toHaveAttribute('aria-pressed', 'true')
+        expect(useUiStore.getState().rightSidebarWidth).toBe(435)
+        unmount()
+        load.mockRestore()
     })
 
     it('does NOT open pinned summary, left sidebar, or bottom panel by default on mobile browser when switching sessions', () => {

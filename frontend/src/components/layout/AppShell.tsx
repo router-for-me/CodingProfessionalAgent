@@ -114,7 +114,8 @@ export function AppShell() {
 
     const hasActiveSession = Boolean(chatSessionId)
     const supportsPinnedSummary = hasActiveSession && !isBotSession
-    const rightSidebarVisible = !rightSidebarCollapsed
+    const showRightSidebar = layout.rightPanelMode !== 'hidden' && !isBotSession
+    const rightSidebarVisible = showRightSidebar && !rightSidebarCollapsed
     const isRightMaximized = rightSidebarVisible && rightSidebarMaximized
 
     const workspaceRef = useRef<HTMLDivElement>(null)
@@ -204,10 +205,11 @@ export function AppShell() {
                         </div>
                         <BottomPanel />
                     </main>
-                    {layout.rightPanelMode === 'hidden' ? null : (
-                        <SubAgentPanel sessionId={chatSessionId} />
-                    )}
-                    <WindowToolbar includePinnedSummary={supportsPinnedSummary && !rightSidebarVisible} />
+                    {showRightSidebar ? <SubAgentPanel sessionId={chatSessionId} /> : null}
+                    <WindowToolbar
+                        includePinnedSummary={supportsPinnedSummary && !rightSidebarVisible}
+                        showRightSidebar={showRightSidebar}
+                    />
                     <FloatingOverlayHost context={{ sessionId: chatSessionId }} />
                     <ExtensionSlot name="workspace.overlay" />
                     <ChatSearchModal />

@@ -150,13 +150,14 @@ export function RightSidebarMaximizeToggle({ className }: { className?: string }
 }
 
 /**
- * Window-edge actions. Sidebar + bottom-panel stay here in every layout.
- * Pinned-summary joins them only while the right sidebar is closed.
+ * Window-edge actions. The bottom panel remains independent of the right sidebar.
  */
 export function WindowToolbar({
   includePinnedSummary,
+  showRightSidebar = true,
 }: {
   includePinnedSummary: boolean
+  showRightSidebar?: boolean
 }) {
   const layout = useCurrentViewLayout()
   const isMobile = useIsMobileBrowser()
@@ -171,7 +172,7 @@ export function WindowToolbar({
     (state) => state.rightSidebarCollapsed,
   )
 
-  if (!layout.reserveWindowToolbar) {
+  if (!layout.reserveWindowToolbar || (!showRightSidebar && !includePinnedSummary && !isBottomTerminal)) {
     return null
   }
 
@@ -186,11 +187,11 @@ export function WindowToolbar({
         className="pointer-events-auto flex -translate-y-px items-center gap-0.5"
       >
         {includePinnedSummary ? <PinnedSummaryToggle /> : null}
-        {!isMobile && !rightSidebarCollapsed ? (
+        {showRightSidebar && !isMobile && !rightSidebarCollapsed ? (
           <RightSidebarMaximizeToggle className="mr-3" />
         ) : null}
         {isBottomTerminal ? <BottomPanelToggle /> : null}
-        <RightSidebarToggle />
+        {showRightSidebar ? <RightSidebarToggle /> : null}
       </div>
     </div>
   )
