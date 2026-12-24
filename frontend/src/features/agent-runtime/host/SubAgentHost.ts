@@ -1127,9 +1127,7 @@ export class SubAgentHost {
                 }
                 if (list.length === 0) {
                     this.activeAgentConfigs.delete(agentId)
-                    // The cache can evict a terminal child while its stop hook still holds this pin.
-                    const runtime = this.runtimes.get(agentId)
-                    if (runtime?.historyState === 'evicted') runtime.entries = []
+                    this.releaseEvictedHistory(agentId)
                 }
             }
             if (retained) {
@@ -1202,22 +1200,28 @@ export class SubAgentHost {
             }
         }
         if (!record || record.sessionId !== sessionId) return
-        const { id, status } = record
+        if (record.status === 'running' || record.status === 'queued') return
+        const runtime = this.runtimes.get(record.id)
+        if (!runtime?.historyState || !runtime.entries.length) return
+
+        // The LRU only notifies once, even if stop has published a terminal status before
+        // a durable callback or stop hook finishes. Mark this runtime, not a future turn.
+        runtime.historyState = 'evicted'
+        this.releaseEvictedHistory(record.id)
+    }
+
+    private releaseEvictedHistory(id: string): void {
         const runtime = this.runtimes.get(id)
         if (
-            !runtime?.historyState ||
-            !runtime.entries.length ||
+            runtime?.historyState !== 'evicted' ||
             runtime.inbox.length ||
-            status === 'running' ||
-            status === 'queued' ||
             this.isLive(id) ||
+            this.activeAgentConfigs.has(id) ||
             this.activeFinalizingResumes.has(id) ||
             this.pendingRejectedSettlements.has(id)
         ) return
-
-        // Keep delivery and replay identifiers, but never retain a parent config just to reload history.
-        runtime.historyState = 'evicted'
-        if (!this.activeAgentConfigs.has(id)) runtime.entries = []
+        const status = this.agents.get(id)?.status
+        if (status === 'completed' || status === 'aborted' || status === 'error') runtime.entries = []
     }
 
     hasLiveForParent(parentSessionId: string): boolean {
@@ -2642,6 +2646,7 @@ export class SubAgentHost {
         // before crash, while parent had not yet saved the send_message toolResult).
         // Reload evicted history before even an unkeyed async follow-up can persist its prompt.
         let preloadedEntries: ConversationEntry[] | undefined
+        const runtimeAtPreload = runtime
         const historyEvicted = runtime?.historyState === 'evicted'
         if (normalizedToolCallId || historyEvicted) {
             const globalCancelEpochBefore = this.globalCancellationEpoch
@@ -3118,8 +3123,11 @@ export class SubAgentHost {
         this.bumpTurnEpoch(resolvedId)
 
         // Re-read live runtime state after any async durable flush before reserving slot / patching record.
-        const currentRuntimeForChain = this.runtimes.get(resolvedId)
-        const prevRunChain = currentRuntimeForChain?.running ? currentRuntimeForChain.runChain : null
+        runtime = this.runtimes.get(resolvedId)
+        // Another turn may have closed its inbox during the read or durable enqueue.
+        // Its newer history must win over the snapshot taken before that turn started.
+        if (runtime !== runtimeAtPreload) preloadedEntries = undefined
+        const prevRunChain = runtime?.running ? runtime.runChain : null
         let previousLastMessage = this.agents.get(resolvedId)?.lastMessage
         const startedAt = this.now()
         // Atomically check capacity (excluding resolvedId itself so a closing earlier turn on the

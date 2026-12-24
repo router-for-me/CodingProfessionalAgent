@@ -87,6 +87,12 @@ function assistant(sessionId: string, text: string): AssistantEntry {
     }
 }
 
+function gate() {
+    let open!: () => void
+    const wait = new Promise<void>((resolve) => { open = resolve })
+    return { wait, open }
+}
+
 async function* scriptedRun(
     request: SubAgentRunRequest,
     replies: string[],
@@ -1470,6 +1476,107 @@ describe('SubAgentHost', () => {
         await host.sendMessage(child.id, 'third', undefined, { toolCallId: 'call' })
         expect(requests).toHaveLength(3)
         expect(host.isLive(child.id)).toBe(false)
+    })
+
+    it('uses the latest completed turn when a concurrent post-eviction enqueue closes during persistence', async () => {
+        const firstStarted = gate()
+        const finishFirst = gate()
+        const allowSecondRead = gate()
+        const secondPersisting = gate()
+        const finishSecondWrite = gate()
+        const firstSettled = gate()
+        const secondSettled = gate()
+        let id = 0
+        const requests: SubAgentRunRequest[] = []
+        let history: ConversationEntry[] = []
+        const host = new SubAgentHost({
+            generateId: () => 'race-' + ++id, now: () => 42,
+            run: async function* (request) {
+                requests.push(request)
+                if (request.userEntry.parentToolCallId === 'first') {
+                    firstStarted.open()
+                    await finishFirst.wait
+                }
+                const reply = assistant(request.sessionId, 'reply-' + requests.length)
+                history = [...request.entries, request.userEntry, reply]
+                yield { type: 'assistant-end', entry: reply }
+                yield { type: 'agent-end', entries: history }
+            },
+        })
+        const getEntries = vi.fn(async () => [...history])
+        const config = { prepared: preparedRun(), codingTools: [readTool], models: [model], getEntries }
+        host.configure(config, 'bot')
+        host.setParentContext({ sessionId: 'bot', runId: 'run' })
+        await host.spawn('initial', { name: 'Worker' })
+        const child = host.list()[0]!
+        host.evictIdleSession(child.sessionId)
+        host.configure({ ...config, executionMode: 'async' }, 'bot')
+        host.subscribe({
+            onStateChange: () => {},
+            onUserEntry(entry) {
+                if (entry.parentToolCallId === 'second' && entry.pendingStatus) {
+                    secondPersisting.open()
+                    return finishSecondWrite.wait
+                }
+            },
+            onAsyncAgentSettled: () => (requests.length === 2 ? firstSettled : secondSettled).open(),
+        })
+        const initial = [...history]
+        getEntries.mockResolvedValueOnce(initial).mockImplementationOnce(async () => {
+            await allowSecondRead.wait
+            return initial
+        })
+        const first = host.sendMessage(child.id, 'first follow-up', undefined, { toolCallId: 'first' })
+        const second = host.sendMessage(child.id, 'second follow-up', undefined, { toolCallId: 'second' })
+        await firstStarted.wait
+        allowSecondRead.open()
+        await secondPersisting.wait
+        finishFirst.open()
+        await firstSettled.wait
+        finishSecondWrite.open()
+        await Promise.all([first, second, secondSettled.wait])
+        expect(requests).toHaveLength(3)
+        expect(requests[2]?.entries.map((entry) => entry.id)).toEqual([
+            ...initial.map((entry) => entry.id), requests[1]!.userEntry.id, 'a-reply-2',
+        ])
+    })
+
+    it('remembers one eviction while a stopped child is still persisting its completion callback', async () => {
+        const persisting = gate()
+        const commit = gate()
+        const cancelled = vi.fn()
+        const settled = vi.fn()
+        const host = new SubAgentHost({
+            generateId: () => 'stopping', now: () => 42,
+            run: (request) => scriptedRun(request, ['done']),
+        })
+        host.configure({
+            prepared: preparedRun(), models: [model], codingTools: [readTool],
+            executionMode: 'async', getEntries: async () => [],
+        })
+        host.setParentContext({ sessionId: 'bot', runId: 'run' })
+        host.subscribe({
+            onStateChange: () => {},
+            onAsyncAgentDurableRecord() {
+                persisting.open()
+                return commit.wait
+            },
+            onAsyncAgentDurableCancel: cancelled,
+            onAsyncAgentSettled: settled,
+        })
+        await host.spawn('initial', { name: 'Worker' })
+        await persisting.wait
+        host.stop('stopping')
+        expect(host.get('stopping')?.status).toBe('aborted')
+        expect(host.isLive('stopping')).toBe(true)
+        const count = () => (host as any).runtimes.get('stopping')?.entries.length ?? 0
+        host.evictIdleSession('stopping')
+        expect(count()).toBe(2)
+        commit.open()
+        await vi.waitFor(() => expect(host.isLive('stopping')).toBe(false))
+        expect(cancelled).toHaveBeenCalledTimes(1)
+        expect(settled).not.toHaveBeenCalled()
+        expect(count()).toBe(0)
     })
 
     it('defers a terminal eviction until the stop hook releases its run config', async () => {
