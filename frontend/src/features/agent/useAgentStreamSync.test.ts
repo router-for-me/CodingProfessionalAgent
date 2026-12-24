@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SubAgentRecord, UserEntry } from '@cpa/plugin-api'
 import type { ModelCatalogEntry } from '@/features/models/types'
 import type { AgentRunEvent } from '@/features/agent-runtime/agent/types'
+import { SubAgentHost } from '@/features/agent-runtime/host/SubAgentHost'
 import type { AgentService } from './AgentService'
 import { AgentPreflightError } from './types'
 import type {
@@ -942,6 +943,51 @@ describe('useAgentStreamSync', () => {
         const afterEntries = useMessageStore.getState().getEntries(createdSessionId!)
         expect(afterEntries.length).toBe(initialCount)
         expect(afterEntries.some((e) => e.id === 'duplicate-entry')).toBe(false)
+    })
+
+    it('does not replay hydrated children and only finalizes, broadcasts and persists the changed child', () => {
+        const host = new SubAgentHost({ generateId: () => 'unused', now: () => 42, run: async function* () {} })
+        Object.assign(service, { subAgents: host })
+        const update = vi.fn().mockResolvedValue(undefined)
+        setHostBridge({
+            ...getHostBridge(),
+            SessionUpdateSubAgent: update,
+            KVStoreGet: vi.fn().mockResolvedValue(null),
+            KVStoreSet: vi.fn().mockResolvedValue(undefined),
+        })
+        const active: SubAgentRecord = {
+            id: 'active', sessionId: 'child', parentSessionId: 'bot', name: 'Active', status: 'running',
+            color: 'blue', icon: 'sparkle', modelId: model.id, createdAt: 1, updatedAt: 1, executionMode: 'async',
+        }
+        const previous: SubAgentRecord = {
+            ...active, id: 'previous', sessionId: 'previous-child', parentSessionId: 'other', status: 'completed',
+        }
+        useSubAgentStore.setState({ agents: [previous, active] })
+        useMessageStore.getState().appendEntry({
+            kind: 'assistant', id: 'pending', sessionId: 'child', createdAt: 1,
+            content: [], stopReason: 'pending', status: 'streaming',
+        })
+        const read = vi.spyOn(useMessageStore.getState(), 'getEntries')
+        const { unmount } = renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
+        try {
+            act(() => host.hydrate(useSubAgentStore.getState().agents))
+            expect(update).not.toHaveBeenCalled()
+            expect(broadcastSubAgentStateMock).not.toHaveBeenCalled()
+
+            act(() => { host.stop('active') })
+            expect(read).not.toHaveBeenCalledWith('previous-child')
+            expect(update).toHaveBeenCalledTimes(1)
+            expect(update).toHaveBeenCalledWith(expect.objectContaining({ id: 'active', status: 'aborted' }))
+            expect(broadcastSubAgentStateMock).toHaveBeenCalledTimes(1)
+            expect(broadcastSubAgentStateMock).toHaveBeenCalledWith('bot', [host.get('active')])
+            expect(useMessageStore.getState().entriesBySession.child).toMatchObject([
+                { id: 'pending', status: 'aborted', stopReason: 'aborted', completedAt: 42 },
+            ])
+        } finally {
+            unmount()
+            read.mockRestore()
+            useSubAgentStore.setState({ agents: [] })
+        }
     })
 
     it('broadcasts hosted subagents by their parent session without a desktop selection', () => {

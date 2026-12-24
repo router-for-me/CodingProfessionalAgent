@@ -1979,6 +1979,7 @@ function bindSubAgentHost(service: AgentService): void {
     host.hydrate(useSubAgentStore.getState().agents)
     const adapter = createAgentEventAdapter(useMessageStore)
     host.subscribe({
+        stateMode: 'upserts',
         onStateChange(agents) {
             useSubAgentStore.getState().mergeHostAgents(agents)
             schedulePersist(false)
@@ -1989,8 +1990,8 @@ function bindSubAgentHost(service: AgentService): void {
                     agent.status === 'error'
                 ) {
                     const childSessionId = agent.sessionId || agent.id
-                    const entries = useMessageStore.getState().getEntries(childSessionId)
-                    if (entries.length > 0) {
+                    const entries = useMessageStore.getState().entriesBySession[childSessionId]
+                    if (entries?.length) {
                         const completedTimestamp =
                             agent.completedAt ?? agent.updatedAt ?? Date.now()
                         let updated = false

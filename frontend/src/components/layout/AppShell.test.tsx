@@ -340,6 +340,34 @@ describe('AppShell host slot skeleton', () => {
         expect(within(screen.getByTestId('subagent-panel')).getByText('Subagent A')).toBeInTheDocument()
     })
 
+    it('does not reload a normal sidebar when a background Bot child changes', () => {
+        mockPathname = '/chat/normal'
+        const child = {
+            id: 'worker', sessionId: 'visible-child', parentSessionId: 'normal', name: 'Worker',
+            color: 'blue', icon: 'sparkle', modelId: 'test-model', status: 'completed',
+            createdAt: 1, updatedAt: 1,
+        } as const
+        const background = { ...child, id: 'background', sessionId: 'other-child', parentSessionId: 'bot' }
+        useSubAgentStore.setState({ agents: [child, background] })
+        const load = vi.spyOn(getHostServices().chatMessages!, 'ensureSessionLoaded')
+        const { unmount } = render(<AppShell />)
+        try {
+            expect(load).toHaveBeenCalledWith('visible-child')
+            load.mockClear()
+            act(() => {
+                useSubAgentStore.getState().mergeHostAgents([{ ...background, status: 'running', updatedAt: 2 }])
+            })
+            expect(load).not.toHaveBeenCalledWith('visible-child')
+            act(() => {
+                useSubAgentStore.getState().mergeHostAgents([{ ...child, name: 'Renamed', updatedAt: 3 }])
+            })
+            expect(within(screen.getByTestId('subagent-panel')).getByText('Renamed')).toBeInTheDocument()
+        } finally {
+            unmount()
+            load.mockRestore()
+        }
+    })
+
     it('automatically activates pinnedSummaryVisible when entering a session without worktree error', () => {
         mockPathname = '/chat/session-456'
         useSessionStore.setState({

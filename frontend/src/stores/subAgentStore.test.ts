@@ -76,6 +76,20 @@ describe('subAgentStore', () => {
     expect(agents.find((a) => a.id === 'agent-old')?.status).toBe('completed')
   })
 
+    it('retains unrelated record references when one host agent changes', () => {
+        const current = makeAgent()
+        const sibling = makeAgent({ id: 'sibling', sessionId: 'sibling', status: 'completed' })
+        const other = makeAgent({ id: 'other', sessionId: 'other', parentSessionId: 'elsewhere' })
+        useSubAgentStore.setState({ agents: [current, sibling, other] })
+        useSubAgentStore.getState().mergeHostAgents([{ ...current, status: 'completed' }])
+        const updated = useSubAgentStore.getState().agents
+        expect(updated[0]?.status).toBe('completed')
+        expect(updated[1]).toBe(sibling)
+        expect(updated[2]).toBe(other)
+        useSubAgentStore.getState().mergeHostAgents([{ ...current, status: 'completed' }])
+        expect(useSubAgentStore.getState().agents).toBe(updated)
+    })
+
     it('applies speed-only host updates even when timestamps match', () => {
         const agent = makeAgent({ speed: 'standard' })
         useSubAgentStore.setState({ agents: [agent] })

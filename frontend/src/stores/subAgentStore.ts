@@ -62,6 +62,7 @@ function sameAgentList(
     const a = left[i]
     const b = right[i]
     if (!a || !b) return false
+    if (a === b) continue
     if (
       a.id !== b.id ||
       a.status !== b.status ||
@@ -200,25 +201,17 @@ export const useSubAgentStore = create<SubAgentState>((set, get) => ({
   mergeHostAgents: (hostAgents) => {
     const state = get()
     const current = state.agents
+    if (hostAgents.length === 0) return
     const hostById = new Map(hostAgents.map((a) => [a.id, a]))
-    const merged: SubAgentRecord[] = []
-    const seenIds = new Set<string>()
-
-    for (const agent of current) {
-      seenIds.add(agent.id)
+    // Persistence identifies dirty parents by record identity.
+    const merged = current.map((agent) => {
       const updated = hostById.get(agent.id)
-      if (updated) {
-        merged.push(mergeClearedAt(agent, updated))
-      } else {
-        merged.push({ ...agent })
-      }
-    }
-
-    for (const agent of hostAgents) {
-      if (!seenIds.has(agent.id)) {
-        merged.push(mergeClearedAt(undefined, agent))
-        seenIds.add(agent.id)
-      }
+      if (!updated) return agent
+      hostById.delete(agent.id)
+      return mergeClearedAt(agent, updated)
+    })
+    for (const agent of hostById.values()) {
+      merged.push(mergeClearedAt(undefined, agent))
     }
 
     const pruned = pruneClearedTabs(

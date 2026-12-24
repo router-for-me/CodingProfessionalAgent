@@ -405,6 +405,8 @@ export interface SubAgentAsyncSettledEvent {
 }
 
 export interface SubAgentHostListener {
+    /** Upserts report only live additions and patches, not initial, hydrated or pruned snapshots. */
+    stateMode?: 'snapshot' | 'upserts'
     onStateChange(agents: readonly SubAgentRecord[]): void
     onEvent?(event: any): void
     onUserEntry?(entry: UserEntry): unknown
@@ -1396,7 +1398,7 @@ export class SubAgentHost {
 
     subscribe(listener: SubAgentHostListener): () => void {
         this.listeners.add(listener)
-        listener.onStateChange(this.list())
+        if (listener.stateMode !== 'upserts') listener.onStateChange(this.list())
         return () => {
             this.listeners.delete(listener)
         }
@@ -1803,7 +1805,7 @@ export class SubAgentHost {
         const releaseRunConfig = this.retainRunConfig(id, config)
         this.pendingStarts.set(id, pendingStart)
         this.agents.set(id, record)
-        this.emitState()
+        this.emitState(record)
         this.emitUserEntry(userEntry)
 
         const finishSpawn = (
@@ -5673,7 +5675,7 @@ export class SubAgentHost {
             delete next.clearedAt
         }
         this.agents.set(agentId, next)
-        this.emitState()
+        this.emitState(next)
     }
 
     private async settleRejectedStartHookRecord(
@@ -6058,9 +6060,14 @@ export class SubAgentHost {
         return currentTurnAssistantText(entries.slice(userIndex, endIdx))
     }
 
-    private emitState(): void {
-        const snapshot = this.list()
+    private emitState(changed?: SubAgentRecord): void {
+        let snapshot: SubAgentRecord[] | undefined
         for (const listener of this.listeners) {
+            if (listener.stateMode === 'upserts') {
+                if (changed) listener.onStateChange([cloneRecord(changed)])
+                continue
+            }
+            snapshot ??= this.list()
             listener.onStateChange(snapshot)
         }
     }

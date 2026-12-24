@@ -657,9 +657,18 @@ export function useSubAgents(parentSessionId?: string): readonly SubAgentRecord[
         },
         [subAgentService],
     )
-    const getSnapshot = useCallback(() => {
-        if (!subAgentService?.getAgents) return EMPTY_SUBAGENTS
-        return subAgentService.getAgents(parentSessionId)
+    const getSnapshot = useMemo(() => {
+        // A background session can replace the global list without changing this parent's children.
+        let previous = EMPTY_SUBAGENTS
+        return () => {
+            const next = subAgentService?.getAgents?.(parentSessionId) ?? EMPTY_SUBAGENTS
+            if (next === previous) return previous
+            if (next.length === previous.length && next.every((agent, index) => agent === previous[index])) {
+                return previous
+            }
+            previous = next
+            return next
+        }
     }, [subAgentService, parentSessionId])
 
     return useSyncExternalStore(subscribe, getSnapshot, () => EMPTY_SUBAGENTS)

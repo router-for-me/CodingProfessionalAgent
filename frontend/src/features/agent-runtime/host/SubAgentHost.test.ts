@@ -113,6 +113,32 @@ async function* scriptedRun(
 }
 
 describe('SubAgentHost', () => {
+    it('emits only live upserts to incremental listeners while preserving full snapshots for existing listeners', async () => {
+        const host = new SubAgentHost({
+            generateId: () => 'new-child',
+            now: () => 10,
+            run: (request) => scriptedRun(request, ['done']),
+        })
+        host.configure({ prepared: preparedRun(), codingTools: [readTool], models: [model] })
+        host.setParentContext({ sessionId: 'bot', runId: 'run' })
+        const snapshots: string[][] = []
+        const updates: SubAgentRecord[][] = []
+        host.subscribe({ onStateChange: (agents) => snapshots.push(agents.map((agent) => agent.id)) })
+        host.subscribe({ stateMode: 'upserts', onStateChange: (agents) => updates.push([...agents]) })
+        host.hydrate([{
+            id: 'previous', sessionId: 'old-child', parentSessionId: 'other', name: 'Previous',
+            color: 'blue', icon: 'sparkle', modelId: model.id, status: 'completed', createdAt: 1, updatedAt: 1,
+        }])
+        expect(snapshots).toEqual([[], ['previous']])
+        expect(updates).toEqual([])
+
+        await host.spawn('work', { name: 'Worker' })
+        expect(updates[0]).toMatchObject([{ id: 'new-child', startHookState: 'pending' }])
+        expect(updates.at(-1)).toMatchObject([{ id: 'new-child', status: 'completed', lastMessage: 'done' }])
+        expect(updates.every((records) => records.length === 1 && records[0]?.id === 'new-child')).toBe(true)
+        expect(snapshots.at(-1)).toEqual(['previous', 'new-child'])
+    })
+
     it('uses the model-provided name and returns the last assistant message', async () => {
         const replies = ['final answer 146']
         let childSystemPrompt = ''
