@@ -285,6 +285,55 @@ describe('bootstrapApplication', () => {
         }
     })
 
+    it.each([['bot', true], [undefined, false]] as const)(
+        'only unpins saved terminal children of the current Bot (botId: %s)',
+        async (botId, evictCompleted) => {
+            setHostBridge({
+                KVStoreGet: vi.fn().mockResolvedValue(null), KVStoreSet: vi.fn().mockResolvedValue(undefined),
+                PluginsScan: vi.fn().mockResolvedValue([]), ScheduleList: vi.fn().mockResolvedValue([]),
+            } as any)
+            await bootstrapApplication()
+            const { useSubAgentStore } = await import('@/stores/subAgentStore')
+            const { entriesBySession, maxCachedSessions } = useMessageStore.getState()
+            const { sessions, currentSessionId } = useSessionStore.getState()
+            const { agents } = useSubAgentStore.getState()
+            const parent = { id: 'foreground', botId, title: 'Parent', pinned: false, createdAt: 1, updatedAt: 1 }
+            const append = (sessionId: string) => useMessageStore.getState().appendEntry({
+                id: sessionId, sessionId, kind: 'user', version: 1, createdAt: 1, content: [],
+            })
+            try {
+                withSuppressedPersistence(() => {
+                    useMessageStore.setState({ entriesBySession: {}, maxCachedSessions: 4 })
+                    useSessionStore.setState({ sessions: [parent], currentSessionId: parent.id })
+                    useSubAgentStore.getState().replaceAll(['saved', 'running', 'queued', 'unsaved'].map((id) => ({
+                        id, sessionId: id, parentSessionId: parent.id, name: id, modelId: 'model',
+                        status: id === 'running' || id === 'queued' ? id : 'completed',
+                        color: 'blue', icon: 'sparkle', createdAt: 1, updatedAt: 1,
+                    })))
+                    append('saved')
+                    append('running')
+                    append('queued')
+                })
+                append('unsaved')
+                withSuppressedPersistence(() => {
+                    append('idle')
+                    append('new')
+                })
+                const cached = useMessageStore.getState().entriesBySession
+                if (evictCompleted) expect(cached.saved).toBeUndefined()
+                else expect(cached.saved).toHaveLength(1)
+                for (const id of ['running', 'queued', 'unsaved']) expect(cached[id]).toHaveLength(1)
+                expect(cached.idle).toBeUndefined()
+            } finally {
+                withSuppressedPersistence(() => {
+                    useMessageStore.setState({ entriesBySession, maxCachedSessions })
+                    useSubAgentStore.setState({ agents })
+                    useSessionStore.setState({ sessions, currentSessionId })
+                })
+            }
+        },
+    )
+
     it('keeps active subagent sessions out of LRU eviction while tool execution is in flight', async () => {
         setHostBridge({
             StorageGet: vi.fn().mockResolvedValue(null),

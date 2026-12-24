@@ -506,6 +506,7 @@ interface ChildRuntime {
     controller: AbortController
     inbox: (UserEntry | string)[]
     entries: ConversationEntry[]
+    historyState?: 'reloadable' | 'evicted'
     running: boolean
     acceptingInbox?: boolean
     runChain: Promise<void>
@@ -1126,6 +1127,9 @@ export class SubAgentHost {
                 }
                 if (list.length === 0) {
                     this.activeAgentConfigs.delete(agentId)
+                    // The cache can evict a terminal child while its stop hook still holds this pin.
+                    const runtime = this.runtimes.get(agentId)
+                    if (runtime?.historyState === 'evicted') runtime.entries = []
                 }
             }
             if (retained) {
@@ -1183,6 +1187,37 @@ export class SubAgentHost {
 
     isLive(agentId: string): boolean {
         return Boolean(this.runtimes.get(agentId)?.running || this.pendingStarts.has(agentId))
+    }
+
+    evictIdleSession(sessionId: string): void {
+        let record = this.agents.get(sessionId)
+        if (!record || record.sessionId !== sessionId) {
+            // Restored children can have a session ID distinct from their agent ID.
+            for (const id of this.runtimes.keys()) {
+                const candidate = this.agents.get(id)
+                if (candidate?.sessionId === sessionId) {
+                    record = candidate
+                    break
+                }
+            }
+        }
+        if (!record || record.sessionId !== sessionId) return
+        const { id, status } = record
+        const runtime = this.runtimes.get(id)
+        if (
+            !runtime?.historyState ||
+            !runtime.entries.length ||
+            runtime.inbox.length ||
+            status === 'running' ||
+            status === 'queued' ||
+            this.isLive(id) ||
+            this.activeFinalizingResumes.has(id) ||
+            this.pendingRejectedSettlements.has(id)
+        ) return
+
+        // Keep delivery and replay identifiers, but never retain a parent config just to reload history.
+        runtime.historyState = 'evicted'
+        if (!this.activeAgentConfigs.has(id)) runtime.entries = []
     }
 
     hasLiveForParent(parentSessionId: string): boolean {
@@ -2605,8 +2640,10 @@ export class SubAgentHost {
 
         // Idempotency check for parent send_message replays (e.g. child persisted the follow-up entry
         // before crash, while parent had not yet saved the send_message toolResult).
+        // Reload evicted history before even an unkeyed async follow-up can persist its prompt.
         let preloadedEntries: ConversationEntry[] | undefined
-        if (normalizedToolCallId) {
+        const historyEvicted = runtime?.historyState === 'evicted'
+        if (normalizedToolCallId || historyEvicted) {
             const globalCancelEpochBefore = this.globalCancellationEpoch
             const parentCancelEpochBefore =
                 this.cancellationEpochByParent.get(record.parentSessionId) ?? 0
@@ -2622,7 +2659,7 @@ export class SubAgentHost {
                     true,
                 )
             }
-            if (runtime && runtime.entries.length > 0) {
+            if (!historyEvicted && runtime && runtime.entries.length > 0) {
                 preloadedEntries = this.filterCommittedResumeEntries(runtime.entries)
             } else if (config.getEntries) {
                 try {
@@ -2641,6 +2678,10 @@ export class SubAgentHost {
                         true,
                     )
                 }
+            }
+
+            if (historyEvicted && !preloadedEntries?.length) {
+                return textResult('Failed to reload evicted sub-agent history', true)
             }
 
             // Verify cancellation / deletion / abort did not occur while getEntries awaited!
@@ -2688,7 +2729,7 @@ export class SubAgentHost {
                 return textResult(`Sub-agent ${record.name} was blocked by start hook`, true)
             }
 
-            const existingMatch = this.findUserEntryByToolCallId(
+            const existingMatch = normalizedToolCallId && this.findUserEntryByToolCallId(
                 preloadedEntries ?? runtime?.entries,
                 normalizedToolCallId,
             )
@@ -4572,6 +4613,7 @@ export class SubAgentHost {
                     controller,
                     inbox: [...committedPersistedQueuedTail, ...queuedDuringStart],
                     entries: activeEntries,
+                    historyState: config.getEntries ? 'reloadable' : undefined,
                     running: true,
                     acceptingInbox: true,
                     runChain: Promise.resolve(),
@@ -4911,6 +4953,7 @@ export class SubAgentHost {
             controller,
             inbox: preQueuedInbox,
             entries: existingEntries,
+            historyState: config?.getEntries ? 'reloadable' : undefined,
             running: true,
             acceptingInbox: true,
             runChain: Promise.resolve(),

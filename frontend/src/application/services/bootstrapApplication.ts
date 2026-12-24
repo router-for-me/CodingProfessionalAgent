@@ -319,29 +319,19 @@ export async function bootstrapApplication(): Promise<void> {
     await pluginPlatformCoordinator.activate(graph, { mainParticipant })
     setProtectedSessionPredicate((sessionId) => {
         const run = useSessionRunStore.getState().activeRuns[sessionId]
-        const currentSessionId = useSessionStore.getState().currentSessionId
-        const subAgents = useSubAgentStore.getState().agents
-        const activeSubAgent = subAgents.some(
-            (agent) =>
-                (agent.sessionId === sessionId ||
-                    agent.id === sessionId ||
-                    agent.parentSessionId === sessionId) &&
-                (agent.status === 'running' || agent.status === 'queued'),
-        )
-        const subAgentOfCurrent =
-            Boolean(currentSessionId) &&
-            subAgents.some(
-                (agent) =>
-                    (agent.sessionId === sessionId || agent.id === sessionId) &&
-                    agent.parentSessionId === currentSessionId,
-            )
-        return (
-            currentSessionId === sessionId ||
-            Boolean(run && run.status !== 'idle') ||
-            activeSubAgent ||
-            subAgentOfCurrent ||
-            hasUnsavedSessionHistory(sessionId)
-        )
+        const { currentSessionId, sessions } = useSessionStore.getState()
+        if (currentSessionId === sessionId || (run && run.status !== 'idle') || hasUnsavedSessionHistory(sessionId)) {
+            return true
+        }
+        return useSubAgentStore.getState().agents.some((agent) => {
+            const child = agent.sessionId === sessionId || agent.id === sessionId
+            if (agent.status === 'running' || agent.status === 'queued') {
+                return child || agent.parentSessionId === sessionId
+            }
+            // Only ordinary sessions display the sidebar that needs idle child histories.
+            if (!child || !currentSessionId || agent.parentSessionId !== currentSessionId) return false
+            return !sessions.find((session) => session.id === currentSessionId)?.botId
+        })
     })
     await initPersistence()
 

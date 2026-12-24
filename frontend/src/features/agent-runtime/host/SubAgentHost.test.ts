@@ -134,9 +134,9 @@ describe('SubAgentHost', () => {
 
         await host.spawn('work', { name: 'Worker' })
         expect(updates[0]).toMatchObject([{ id: 'new-child', startHookState: 'pending' }])
-        expect(updates.at(-1)).toMatchObject([{ id: 'new-child', status: 'completed', lastMessage: 'done' }])
+        expect(updates[updates.length - 1]).toMatchObject([{ id: 'new-child', status: 'completed', lastMessage: 'done' }])
         expect(updates.every((records) => records.length === 1 && records[0]?.id === 'new-child')).toBe(true)
-        expect(snapshots.at(-1)).toEqual(['previous', 'new-child'])
+        expect(snapshots[snapshots.length - 1]).toEqual(['previous', 'new-child'])
     })
 
     it('uses the model-provided name and returns the last assistant message', async () => {
@@ -1410,6 +1410,132 @@ describe('SubAgentHost', () => {
         expect(final.pausedMs).toBe(58 * MIN)
         expect(final.completedAt).toBe(61 * MIN)
         expect(final.completedAt! - final.createdAt - (final.pausedMs ?? 0)).toBe(3 * MIN)
+    })
+
+    it('releases idle child history after eviction and reloads it before acknowledging a follow-up', async () => {
+        let id = 0
+        const requests: SubAgentRunRequest[] = []
+        const history: ConversationEntry[] = []
+        const order: string[] = []
+        const getEntries = vi.fn(async () => {
+            order.push('load')
+            return [...history]
+        })
+        const host = new SubAgentHost({
+            generateId: () => 'id-' + ++id,
+            now: () => 42,
+            run: async function* (request) {
+                requests.push(request)
+                const reply = assistant(request.sessionId, 'reply-' + requests.length)
+                history.splice(0, history.length, ...request.entries, request.userEntry, reply)
+                yield { type: 'assistant-end', entry: reply }
+                yield { type: 'agent-end', entries: [...history] }
+            },
+        })
+        const config = { prepared: preparedRun(), codingTools: [readTool], models: [model], getEntries }
+        host.configure(config, 'bot')
+        host.setParentContext({ sessionId: 'bot', runId: 'run' })
+        const onStateChange = vi.fn()
+        host.subscribe({ onStateChange, onUserEntry: (entry) => { if (entry.pendingStatus) order.push('queue') } })
+        await host.spawn('first', { name: 'Worker' })
+        const child = host.list()[0]!
+        const runtime = () => (host as any).runtimes.get(child.id)
+        expect(runtime().entries).toHaveLength(2)
+        const initial = [...history]
+        host.clearParentContext('bot')
+        host.configure(config, 'other')
+        onStateChange.mockClear()
+        host.evictIdleSession(child.sessionId)
+        expect(runtime()?.entries ?? []).toHaveLength(0)
+        expect(host.get(child.id)).toEqual(child)
+        expect(onStateChange).not.toHaveBeenCalled()
+
+        host.configure({ ...config, executionMode: 'async' }, 'bot')
+        host.setParentContext({ sessionId: 'bot', runId: 'run-2' })
+        order.length = 0
+        getEntries.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce([])
+        expect((await host.sendMessage(child.id, 'retry')).isError).toBe(true)
+        expect((await host.sendMessage(child.id, 'retry')).isError).toBe(true)
+        expect(requests).toHaveLength(1)
+        expect(order).toEqual([])
+        await host.sendMessage(child.id, 'second')
+        await vi.waitFor(() => expect(host.isLive(child.id)).toBe(false))
+        expect(order).toEqual(['load', 'queue'])
+        expect(requests[1]?.entries).toEqual(initial)
+
+        await host.sendMessage(child.id, 'third', undefined, { toolCallId: 'call' })
+        await vi.waitFor(() => expect(host.isLive(child.id)).toBe(false))
+        host.evictIdleSession(child.sessionId)
+        expect(runtime()?.entries ?? []).toHaveLength(0)
+        await host.sendMessage(child.id, 'third', undefined, { toolCallId: 'call' })
+        expect(requests).toHaveLength(3)
+        expect(host.isLive(child.id)).toBe(false)
+    })
+
+    it('defers a terminal eviction until the stop hook releases its run config', async () => {
+        const host = new SubAgentHost({
+            generateId: () => 'hook-child', now: () => 42,
+            run: (request) => scriptedRun(request, ['done']),
+        })
+        const count = () => (host as any).runtimes.get('hook-child')?.entries.length ?? 0
+        let duringStop: number | undefined
+        host.configure({
+            prepared: {
+                ...preparedRun(),
+                generationSnapshot: {
+                    hooks: [{
+                        event: 'SubagentStop',
+                        async execute() {
+                            host.evictIdleSession('hook-child')
+                            duringStop = count()
+                            return {}
+                        },
+                    }],
+                } as any,
+            },
+            codingTools: [readTool], models: [model], getEntries: async () => [],
+        })
+        host.setParentContext({ sessionId: 'bot', runId: 'run' })
+        const result = await host.spawn('first', { name: 'Worker' })
+        expect(result.content[0]?.text).toContain('done')
+        expect(duringStop).toBe(2)
+        expect(count()).toBe(0)
+    })
+
+    it('keeps non-reloadable, running, pending and finalizing child histories during eviction', async () => {
+        const host = new SubAgentHost({
+            generateId: () => 'child', now: () => 42,
+            run: (request) => scriptedRun(request, ['done']),
+        })
+        const config = { prepared: preparedRun(), codingTools: [readTool], models: [model] }
+        host.configure(config)
+        host.setParentContext({ sessionId: 'bot', runId: 'run' })
+        await host.spawn('first', { name: 'Worker' })
+        const state = host as any
+        const retained = () => state.runtimes.get('child')?.entries
+        host.evictIdleSession('child')
+        expect(retained()).toHaveLength(2)
+        host.configure({ ...config, getEntries: async () => [] }, 'bot')
+        await host.sendMessage('child', 'second')
+        const entries = retained()
+        expect(entries).toHaveLength(2)
+        const runtime = state.runtimes.get('child')
+        runtime.running = true
+        host.evictIdleSession('child')
+        expect(retained()).toBe(entries)
+        runtime.running = false
+        runtime.inbox.push('pending')
+        host.evictIdleSession('child')
+        expect(retained()).toBe(entries)
+        runtime.inbox.length = 0
+        for (const pending of [state.pendingStarts, state.activeFinalizingResumes, state.activeAgentConfigs]) {
+            pending.set('child', {})
+            host.evictIdleSession('child')
+            expect(retained()).toBe(entries)
+            pending.delete('child')
+        }
+        host.evictIdleSession('child')
+        expect(retained() ?? []).toHaveLength(0)
     })
 
     it('finalizes runtime entries with streaming status upon subagent completion', async () => {

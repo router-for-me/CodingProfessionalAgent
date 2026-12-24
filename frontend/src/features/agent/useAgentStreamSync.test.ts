@@ -24,6 +24,7 @@ import {
     getRuntime,
     useAgentStream,
 } from './useAgentStream'
+import { emitMessageEvent } from '@/application/events/messageEvents'
 import { useMessageStore } from '@/stores/messageStore'
 import { createHostServices } from '@/application/services/createHostServices'
 import { useSessionStore } from '@/stores/sessionStore'
@@ -943,6 +944,35 @@ describe('useAgentStreamSync', () => {
         const afterEntries = useMessageStore.getState().getEntries(createdSessionId!)
         expect(afterEntries.length).toBe(initialCount)
         expect(afterEntries.some((e) => e.id === 'duplicate-entry')).toBe(false)
+    })
+
+    it('forwards only saved session evictions to the bound subagent host until disposal', async () => {
+        const evictIdleSession = vi.fn()
+        Object.assign(service, { subAgents: { hydrate: vi.fn(), subscribe: vi.fn(), evictIdleSession } })
+        setHostBridge({
+            ...getHostBridge(),
+            KVStoreGet: vi.fn().mockResolvedValue(null),
+            KVStoreSet: vi.fn().mockResolvedValue(undefined),
+        })
+        bindPersistence({ write: vi.fn().mockResolvedValue(undefined) })
+        const { unmount } = renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
+        try {
+            act(() => {
+                useMessageStore.getState().appendEntry({
+                    kind: 'user', id: 'dirty', sessionId: 'unsaved', createdAt: 1, content: [],
+                })
+                emitMessageEvent({ type: 'session-evicted', sessionId: 'unsaved' })
+                emitMessageEvent({ type: 'session-cleared', sessionId: 'cleared' })
+                emitMessageEvent({ type: 'session-evicted', sessionId: 'saved' })
+            })
+            expect(evictIdleSession).toHaveBeenCalledTimes(1)
+            expect(evictIdleSession).toHaveBeenCalledWith('saved')
+        } finally {
+            unmount()
+            await disposeAgentRuntime(service)
+        }
+        emitMessageEvent({ type: 'session-evicted', sessionId: 'after-dispose' })
+        expect(evictIdleSession).toHaveBeenCalledTimes(1)
     })
 
     it('does not replay hydrated children and only finalizes, broadcasts and persists the changed child', () => {

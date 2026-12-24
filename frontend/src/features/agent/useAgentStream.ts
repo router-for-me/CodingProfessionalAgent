@@ -7,6 +7,7 @@
 
 import { isBrowserEnvironment, isMobileBrowser } from '@/lib/platform'
 import { getHashRoutePathname } from '@cpa/plugin-ui'
+import { subscribeMessageEvents } from '@/application/events/messageEvents'
 import { getHostBridge, subscribeHostNativeEvents, onHostReconnect } from '@/application/services/hostTransport'
 import { registerHostAgentController } from '@/application/services/createHostServices'
 import type { SessionDelegateRunRequest } from '@/features/agent-runtime/native/types'
@@ -62,6 +63,7 @@ import {
     ensureSessionLoadedStrict,
     flushPendingPersistence,
     flushPendingSettingsSaves,
+    hasUnsavedSessionHistory,
     hasPendingSessionMetadata,
     recordDeferredRemoteSessionMetadata,
     schedulePersist,
@@ -808,11 +810,17 @@ function bindNativeSync(service: AgentService): void {
         prevSessionIds = currentIds
     })
 
+    const unsubscribeEvictions = subscribeMessageEvents((event) => {
+        if (event.type === 'session-evicted' && !hasUnsavedSessionHistory(event.sessionId)) {
+            service.subAgents?.evictIdleSession(event.sessionId)
+        }
+    })
     nativeUnsubscribes.set(service, () => {
         if (typeof unsubscribe === 'function') {
             unsubscribe()
         }
         unsubscribeSessionStore()
+        unsubscribeEvictions()
     })
 }
 
