@@ -553,6 +553,20 @@ describe('Session Sync IPC & Broadcast', () => {
         expect(metaPayload.title).toBe('Sync Title')
         expect(metaPayload.pinned).toBe(true)
 
+        // A live Web speed patch reaches both the desktop executor and other browsers.
+        const speedForB = waitForEvent(
+            wsB,
+            (m) => m.type === 'event' && m.event?.kind === 'session:meta-updated',
+        )
+        wsA.send(JSON.stringify({
+            type: 'rpc', id: 'rpc_speed_1', method: 'session:setMeta',
+            args: [{ id: 'sess-sync-1', speed: 'fast' }],
+        }))
+        const changed = JSON.parse((await speedForB).event.data)
+        expect(changed).toMatchObject({ id: 'sess-sync-1', speed: 'fast', title: 'Sync Title', pinned: true })
+        const desktop = sentEvents.filter((event) => event.kind === 'session:meta-updated').at(-1)
+        expect(JSON.parse(desktop!.data!)).toEqual(changed)
+
         // 3. Client A calls SessionSet (entries)
         const entriesPromise = waitForEvent(
             wsB,

@@ -841,6 +841,52 @@ describe('agent runtime end-to-end integration', () => {
         service.dispose()
     })
 
+    it.each([
+        ['standard', 'fast', undefined, 'priority'],
+        ['fast', 'standard', 'priority', undefined],
+    ] as const)('applies a mid-run session speed change from %s to %s to the next spawn_agent request', async (initial, next, initialTier, nextTier) => {
+        const { service, bridge } = createHarness()
+        const child = { ...visionModel, id: 'gpt-child', label: 'Child' }
+        seedOpenSocket(bridge)
+        seedOpenSocket(bridge)
+        let speed: 'standard' | 'fast' = initial
+        bridge.setWebSocketSendHandler(() => {
+            // Switch after the first request is sent but before the model returns the tool call.
+            bridge.setWebSocketSendHandler(null)
+            speed = next
+            return functionCallFrames('resp_spawn', [{
+                callId: 'call_spawn', itemId: 'fc_spawn', name: 'spawn_agent', outputIndex: 0,
+                args: { name: 'Scout', model: child.id, prompt: 'Review notes' },
+            }])
+        })
+        bridge.queueWebSocketSendResponse(textFrames('resp_child', 'Reviewed'))
+        bridge.queueWebSocketSendResponse(textFrames('resp_parent', 'Finished'))
+
+        try {
+            const prepared = await service.prepare({
+                baseUrl: BASE_URL, apiKey: API_KEY, modelId: visionModel.id,
+                models: [visionModel, child], reasoningLevel: 'medium', speed: initial,
+                projectPath: PROJECT, requestApproval: false,
+            })
+            await collect(service.streamChat({
+                prepared, sessionId: 'sess-e2e', runId: 'run-speed', entries: [],
+                userEntry: userEntry('u-speed', 'Delegate a review'),
+                getRuntimeSettings: () => ({ speed }),
+            }))
+
+            expect(parseSentBodies(bridge).map((body) => [body.model, body.service_tier])).toEqual([
+                [visionModel.id, initialTier],
+                [child.id, nextTier],
+                [visionModel.id, nextTier],
+            ])
+            expect(service.subAgents.list('sess-e2e')).toMatchObject([
+                { modelId: child.id, speed: next, status: 'completed' },
+            ])
+        } finally {
+            await service.dispose()
+        }
+    })
+
     it('standard speed omits service_tier priority', async () => {
         const { service, bridge } = createHarness()
         seedOpenSocket(bridge)

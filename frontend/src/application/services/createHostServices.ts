@@ -101,6 +101,7 @@ import {
     registerPendingSettingsSave,
     ensureSessionLoaded,
     captureSessionMetadataAcknowledgement,
+    captureSessionSpeedAcknowledgement,
     selectSessionAndSyncBotRead,
     syncBotSessionUnreadMeta,
     schedulePersist,
@@ -411,11 +412,22 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
             }
         },
 
-        setSessionRuntimeSettings(
-            sessionId: string,
-            settings: { modelId?: string; reasoningEffort?: string; speed?: any },
-        ): void {
-            useSessionStore.getState().setSessionRuntimeSettings?.(sessionId, settings as any)
+        setSessionRuntimeSettings(sessionId, settings): void {
+            const state = useSessionStore.getState()
+            state.setSessionRuntimeSettings(sessionId, settings)
+
+            // Web skips full session writes while the desktop owns the run.
+            if (!settings.speed || !isBrowserEnvironment()) return
+            const run = useSessionRunStore.getState().activeRuns[sessionId]
+            if (!run || run.status === 'idle') return
+            const previous = state.sessions.find((session) => session.id === sessionId)
+            if (!previous || previous.speed === settings.speed) return
+            const patch = { id: sessionId, speed: settings.speed }
+            const acknowledge = captureSessionSpeedAcknowledgement(sessionId)
+            const write = capabilityClient
+                ? capabilityClient.invoke('session:setMeta', [patch])
+                : getHostBridge()?.SessionSetMeta?.(patch)
+            void write?.then(acknowledge).catch(() => {})
         },
 
         async forkSession(

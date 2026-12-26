@@ -609,6 +609,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           s.archivedAt === effectiveSession.archivedAt &&
           s.updatedAt === effectiveSession.updatedAt &&
           s.firstPromptAt === effectiveSession.firstPromptAt &&
+          (effectiveSession.speed === undefined || s.speed === effectiveSession.speed) &&
           s.unread === effectiveSession.unread &&
           s.pinnedSummaryVisible === effectiveSession.pinnedSummaryVisible &&
           JSON.stringify(s.rightSidebar) === JSON.stringify(effectiveSession.rightSidebar)

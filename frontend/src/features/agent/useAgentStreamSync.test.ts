@@ -3078,6 +3078,163 @@ describe('useAgentStreamSync', () => {
         })
     })
 
+    it.each(['bridge', 'capability'] as const)('sends only changed Web session speed through the %s during a delegated run', (transport) => {
+        Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 Chrome/120 Safari/537.36', configurable: true })
+        const setMeta = vi.fn().mockResolvedValue(undefined)
+        const invoke = vi.fn().mockResolvedValue(undefined)
+        setHostBridge({ ...getHostBridge(), SessionSetMeta: setMeta })
+        const { sessions } = createHostServices(transport === 'capability' ? { capabilityClient: { invoke } } : {})
+        const id = useSessionStore.getState().createSession({ speed: 'standard' })
+        const idleId = useSessionStore.getState().createSession({ speed: 'standard' })
+        useSessionRunStore.getState().setRun(id, {
+            sessionId: id, runId: 'host-run', clientId: 'desktop-main', status: 'tool', updatedAt: 1,
+        })
+
+        sessions.setSessionRuntimeSettings!(idleId, { speed: 'fast' })
+        sessions.setSessionRuntimeSettings!(id, { modelId: model.id, reasoningEffort: 'medium', speed: 'fast' })
+        sessions.setSessionRuntimeSettings!(id, { reasoningEffort: 'high', speed: 'fast' })
+        sessions.setSessionRuntimeSettings!(id, { speed: 'standard' })
+
+        const patches = [[{ id, speed: 'fast' }], [{ id, speed: 'standard' }]]
+        expect(setMeta.mock.calls).toEqual(transport === 'bridge' ? patches : [])
+        expect(invoke.mock.calls).toEqual(transport === 'capability' ? patches.map((args) => ['session:setMeta', args]) : [])
+        expect(useSettingsStore.getState().settings.speed).toBe('standard')
+    })
+
+    it('applies a speed-only remote update to a running session without following global speed changes', async () => {
+        setHostBridge({
+            ...getHostBridge(),
+            KVStoreGet: vi.fn().mockResolvedValue(null),
+            KVStoreSet: vi.fn().mockResolvedValue(undefined),
+        })
+        let finish!: () => void
+        service.streamHold = new Promise<void>((resolve) => { finish = resolve })
+        const { result, unmount } = renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
+        try {
+            await act(async () => { await result.current.send('Delegate a review') })
+            const run = service.streamChatCalls[0]!
+            const session = useSessionStore.getState().sessions.find((item) => item.id === run.sessionId)!
+            expect(session.speed).toBe('standard')
+            act(() => { useSettingsStore.getState().setSpeed('fast') })
+            expect(run.getRuntimeSettings?.()?.speed).toBe('standard')
+            act(() => {
+                useSettingsStore.getState().setSpeed('standard')
+                nativeEventListeners[0]!({
+                    kind: 'session:meta-updated',
+                    data: JSON.stringify({ ...session, speed: 'fast' }),
+                })
+            })
+            expect(run.getRuntimeSettings?.()?.speed).toBe('fast')
+            expect(useSettingsStore.getState().settings.speed).toBe('standard')
+        } finally {
+            await act(async () => { finish() })
+            unmount()
+        }
+    })
+
+    it('accepts a delegated speed change before the first desktop save without overwriting local edits', async () => {
+        let releaseSave!: (revision: string) => void
+        const firstSave = new Promise<string>((resolve) => { releaseSave = resolve })
+        const save = vi.fn().mockReturnValueOnce(firstSave).mockResolvedValue('rev-2')
+        setHostBridge({
+            ...getHostBridge(),
+            SessionSet: save,
+            KVStoreGet: vi.fn().mockResolvedValue(null),
+            KVStoreSet: vi.fn().mockResolvedValue(undefined),
+        })
+        bindPersistence()
+        let finish!: () => void
+        service.streamHold = new Promise<void>((resolve) => { finish = resolve })
+        const { unmount } = renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
+        const id = 'delegated-speed'
+        const emit = nativeEventListeners[0]!
+        try {
+            await act(async () => {
+                emit({
+                    kind: 'session:delegate-run',
+                    data: JSON.stringify({ sessionId: id, text: 'Delegate a review', speed: 'standard' }),
+                })
+            })
+            await waitFor(() => expect(service.streamChatCalls).toHaveLength(1))
+            await waitFor(() => expect(save).toHaveBeenCalledWith(id, expect.objectContaining({ speed: 'standard' })))
+            const run = service.streamChatCalls[0]!
+            const session = useSessionStore.getState().sessions.find((item) => item.id === id)!
+            expect(run.getRuntimeSettings?.()?.speed).toBe('standard')
+            act(() => {
+                useSessionRunStore.getState().setRun(id, {
+                    sessionId: id, runId: run.runId, clientId: 'desktop-main', status: 'running', updatedAt: 1,
+                })
+                useSessionStore.getState().togglePin(id)
+                useSessionStore.getState().renameSession(id, 'Local title')
+                emit({
+                    kind: 'session:meta-updated',
+                    data: JSON.stringify({ ...session, speed: 'fast' }),
+                })
+            })
+            expect(run.getRuntimeSettings?.()?.speed).toBe('fast')
+            await act(async () => {
+                releaseSave('rev-1')
+                await flushPendingPersistence()
+            })
+            expect(run.getRuntimeSettings?.()?.speed).toBe('fast')
+            expect(save).toHaveBeenLastCalledWith(id, expect.objectContaining({
+                pinned: true, title: 'Local title', speed: 'fast',
+            }))
+
+            // A full snapshot from another edit must not revert a pending local speed choice.
+            act(() => {
+                useSessionStore.getState().setSessionRuntimeSettings(id, { speed: 'standard' })
+                emit({
+                    kind: 'session:meta-updated',
+                    data: JSON.stringify({ ...session, title: 'Remote title', speed: 'fast' }),
+                })
+            })
+            expect(run.getRuntimeSettings?.()?.speed).toBe('standard')
+        } finally {
+            releaseSave('rev-1')
+            await act(async () => { finish() })
+            unmount()
+        }
+    })
+
+    it('accepts another Web speed change after the matching patch succeeds but protects newer local edits', async () => {
+        Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 Chrome/120 Safari/537.36', configurable: true })
+        const confirmations: Array<() => void> = []
+        setHostBridge({
+            ...getHostBridge(),
+            SessionSetMeta: () => new Promise<void>((resolve) => { confirmations.push(resolve) }),
+            KVStoreGet: vi.fn().mockResolvedValue(null),
+            KVStoreSet: vi.fn().mockResolvedValue(undefined),
+        })
+        const id = useSessionStore.getState().createSession({ speed: 'standard' })
+        const original = useSessionStore.getState().sessions[0]!
+        useSessionRunStore.getState().setRun(id, {
+            sessionId: id, runId: 'host-run', clientId: 'desktop-main', status: 'running', updatedAt: 1,
+        })
+        bindPersistence()
+        const { sessions } = createHostServices()
+        const { unmount } = renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
+        const remoteFast = () => nativeEventListeners[0]!({
+            kind: 'session:meta-updated',
+            data: JSON.stringify({ ...original, speed: 'fast' }),
+        })
+        try {
+            act(() => {
+                useSessionStore.getState().renameSession(id, 'Local title')
+                sessions.setSessionRuntimeSettings!(id, { speed: 'fast' })
+                sessions.setSessionRuntimeSettings!(id, { speed: 'standard' })
+            })
+            await act(async () => { confirmations[0]!() })
+            act(remoteFast)
+            expect(useSessionStore.getState().sessions[0]).toMatchObject({ speed: 'standard', title: 'Local title' })
+            await act(async () => { confirmations[1]!() })
+            act(remoteFast)
+            expect(useSessionStore.getState().sessions[0]).toMatchObject({ speed: 'fast', title: 'Local title' })
+        } finally {
+            unmount()
+        }
+    })
+
     it('session:delegate-run in browser environment is ignored', async () => {
         Object.defineProperty(navigator, 'userAgent', {
             value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',

@@ -30,6 +30,7 @@ import { HookProvider } from '../providers/HookProvider'
 import {
     isUserPromptHookContextBlock,
     resolveDynamicReasoningEffort,
+    resolveDynamicSpeed,
 } from '../agent/agentLoop'
 import {
     previewToolSetForPrompt,
@@ -504,6 +505,7 @@ export interface SubAgentHostDependencies {
 
 interface ChildRuntime {
     controller: AbortController
+    speed?: string
     inbox: (UserEntry | string)[]
     entries: ConversationEntry[]
     historyState?: 'reloadable' | 'evicted'
@@ -1767,10 +1769,17 @@ export class SubAgentHost {
                 ? matchedRole.reasoningEffort
                 : (options.reasoningEffort ?? parsedEffort)
         const model = this.resolveModel(parsedModelId || effectiveModelId, config)
+        // Snapshot only this session's settings before queue waits or parent cleanup.
+        const getRuntimeSettings = this.parentsBySession.get(parentSessionId)?.getRuntimeSettings
         const dynamicParentEffort = resolveDynamicReasoningEffort(
             prepared.reasoningEffort,
             prepared.model,
-            this.getParentContext(parentSessionId)?.getRuntimeSettings,
+            getRuntimeSettings,
+        )
+        const speed = resolveDynamicSpeed(
+            model.supportsFast ? prepared.speed : 'standard',
+            model,
+            getRuntimeSettings,
         )
         const reasoningEffort = resolveChildReasoning(
             model,
@@ -2136,6 +2145,7 @@ export class SubAgentHost {
                 try {
                     await this.runUntilIdle(id, userEntry, effectiveRunSignal, {
                         isNewSession: true,
+                        speed,
                         onBeforeTerminalStatus,
                         onAbortedAfterDurablePersist: isAsyncMode
                             ? () => {
@@ -4902,6 +4912,7 @@ export class SubAgentHost {
         outerSignal?: AbortSignal,
         options?: {
             isNewSession?: boolean
+            speed?: string
             initialEntries?: readonly ConversationEntry[]
             onBeforeTerminalStatus?: (outcome: {
                 status: 'completed' | 'error'
@@ -4959,6 +4970,7 @@ export class SubAgentHost {
             : undefined
         const runtime: ChildRuntime = {
             controller,
+            speed: options?.speed,
             inbox: preQueuedInbox,
             entries: existingEntries,
             historyState: config?.getEntries ? 'reloadable' : undefined,
@@ -5422,7 +5434,7 @@ export class SubAgentHost {
             userEntry,
             model,
             reasoningEffort: record.reasoningEffort,
-            speed: config.prepared.speed,
+            speed: runtime.speed ?? config.prepared.speed,
             systemPrompt: hasEnhancedPrompt
                 ? resolvedEnhancedPrompt!
                 : fallbackSystemPrompt!,
@@ -5430,8 +5442,7 @@ export class SubAgentHost {
             developerPrompt: developerPrompt || undefined,
             tools: effectiveTools,
             signal: runtime.controller.signal,
-            // Sub-agents are strictly controlled by the parent agent's parameters,
-            // and must not be overridden by the user UI's dynamic runtime settings.
+            // Do not pass the parent's live resolver: it could override child-specific settings.
         }
 
         const preTurnEntryIds = new Set(runtime.entries.map((entry) => entry.id))

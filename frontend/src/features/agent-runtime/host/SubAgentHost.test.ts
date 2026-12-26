@@ -531,6 +531,45 @@ describe('SubAgentHost', () => {
         expect(restored.list()[0]?.speed).toBe(speed)
     })
 
+    it('keeps the session speed captured at dispatch while a child waits for a slot', async () => {
+        const started = gate()
+        const release = gate()
+        const requests: SubAgentRunRequest[] = []
+        let id = 0
+        let speed = 'standard'
+        const host = new SubAgentHost({
+            generateId: () => 'worker-' + ++id,
+            now: () => 10,
+            run: async function* (request) {
+                requests.push(request)
+                if (requests.length === 1) {
+                    started.open()
+                    await release.wait
+                }
+                yield* scriptedRun(request, ['done'])
+            },
+        })
+        host.configure({
+            prepared: preparedRun(), codingTools: [readTool], models: [model],
+            subagentsSettings: { enabled: true, concurrency: 1, maxPerSession: 1, maxDepth: 1 },
+        })
+        host.setParentContext({ sessionId: 'parent', runId: 'run', getRuntimeSettings: () => ({ speed }) })
+
+        const first = host.spawn('First task', { name: 'First' })
+        await started.wait
+        speed = 'fast'
+        const second = host.spawn('Second task', { name: 'Second' })
+        expect(host.list('parent').some((agent) => agent.status === 'queued')).toBe(true)
+        speed = 'standard'
+        host.clearParentContext('parent', 'run')
+        release.open()
+        await Promise.all([first, second])
+
+        expect(requests.map((request) => request.speed)).toEqual(['standard', 'fast'])
+        expect(host.get(requests[0]!.agentId)?.speed).toBe('standard')
+        expect(host.get(requests[1]!.agentId)?.speed).toBe('fast')
+    })
+
     it('queues send_message while running and applies it on the next turn', async () => {
         const replies = ['first', 'follow-up done']
         let releaseFirst!: () => void
@@ -1076,7 +1115,9 @@ describe('SubAgentHost', () => {
             codingTools: [readTool],
             models: [model],
         })
-        host.setParentContext({ sessionId: 'other-parent', runId: 'other-run' })
+        host.setParentContext({
+            sessionId: 'other-parent', runId: 'other-run', getRuntimeSettings: () => ({ speed: 'fast' }),
+        })
 
         await host.spawn('Review the target session', {
             name: 'Reviewer',
@@ -1090,6 +1131,7 @@ describe('SubAgentHost', () => {
             id: 'isolated-subagent',
             parentSessionId: 'target-parent',
             parentToolCallId: 'call-target-parent',
+            speed: 'standard',
         })
         expect(host.list('other-parent')).toHaveLength(0)
     })
@@ -1201,7 +1243,7 @@ describe('SubAgentHost', () => {
 
         const prepared = preparedRun()
         host.configure({
-            prepared: { ...prepared, reasoningEffort: 'xhigh' },
+            prepared: { ...prepared, reasoningEffort: 'xhigh', speed: 'fast' },
             codingTools: [readTool],
             models: [
                 model,
@@ -1226,6 +1268,7 @@ describe('SubAgentHost', () => {
             getRuntimeSettings: () => ({
                 reasoningEffort: 'xhigh',
                 reasoningLevel: 'xhigh',
+                speed: 'fast',
             }),
         })
 
@@ -1237,6 +1280,8 @@ describe('SubAgentHost', () => {
 
         expect(capturedRequest).toBeDefined()
         expect(capturedRequest.model.id).toBe('child-model')
+        expect(capturedRequest.speed).toBe('standard')
+        expect(host.get(capturedRequest.agentId)?.speed).toBe('standard')
         // Must strictly preserve the explicit reasoningEffort from spawn_agent argument
         expect(capturedRequest.reasoningEffort).toBe('high')
         // Must NOT pass parent getRuntimeSettings to child run request

@@ -195,6 +195,7 @@ const sessionEntriesRevisions = new Map<string, string>()
 const sessionBaselineLengths = new Map<string, number>()
 const historyEditGenerations = new Map<string, number>()
 const metadataEditGenerations = new Map<string, number>()
+const lastSpeedEditGeneration = new Map<string, number>()
 const titleEditGenerations = new Map<string, number>()
 const agentEditGenerations = new Map<string, number>()
 const acknowledgedHistoryGenerations = new Map<string, number>()
@@ -236,6 +237,16 @@ export function hasPendingSessionMetadata(sessionId: string): boolean {
 
 function hasPendingSessionTitle(sessionId: string): boolean {
   return hasPendingEdit(titleEditGenerations, acknowledgedTitleGenerations, sessionId)
+}
+
+export function captureSessionSpeedAcknowledgement(sessionId: string): () => void {
+  const generation = lastSpeedEditGeneration.get(sessionId)
+  return () => {
+    // A speed-only write cannot acknowledge a newer choice or any other metadata.
+    if (lastSpeedEditGeneration.get(sessionId) === generation) {
+      lastSpeedEditGeneration.delete(sessionId)
+    }
+  }
 }
 
 export function captureSessionMetadataAcknowledgement(sessionId: string): () => void {
@@ -302,6 +313,16 @@ export function allowPreRunSessionFlush(sessionId: string): void {
 
 export function recordDeferredRemoteSessionMetadata(session: Session): void {
   if (!session || !session.id || deletedRemoteSessionIds.has(session.id)) return
+  // An unsaved pin or title must not block a live speed change, but a local speed edit wins.
+  const speedEdit = lastSpeedEditGeneration.get(session.id) ?? 0
+  if (session.speed && isSessionRunning(session.id) &&
+    speedEdit <= (acknowledgedMetadataGenerations.get(session.id) ?? 0)) {
+    const state = useSessionStore.getState()
+    const local = state.sessions.find((item) => item.id === session.id)
+    if (local && local.speed !== session.speed) {
+      withSuppressedPersistence(() => state.setSessionRuntimeSettings(session.id, { speed: session.speed }))
+    }
+  }
   if (!hasPendingSessionTitle(session.id) && typeof session.title === 'string' && session.title) {
     deferredRemoteSessionMetadata.delete(session.id)
     withSuppressedPersistence(() => {
@@ -380,7 +401,7 @@ export function markRemoteSessionDeleted(sessionId: string): void {
   failedWakeSessions.delete(sessionId)
   preRunFlushAllowed.delete(sessionId)
   deferredRemoteSessionMetadata.delete(sessionId)
-  for (const map of [historyEditGenerations, metadataEditGenerations, titleEditGenerations, agentEditGenerations,
+  for (const map of [historyEditGenerations, metadataEditGenerations, lastSpeedEditGeneration, titleEditGenerations, agentEditGenerations,
     acknowledgedHistoryGenerations, acknowledgedMetadataGenerations, acknowledgedTitleGenerations, acknowledgedAgentGenerations]) map.delete(sessionId)
 }
 
@@ -3972,6 +3993,10 @@ export function bindPersistence(options?: BindPersistenceOptions): void {
           if (prevSession !== session) {
             dirtySessionIds.add(session.id)
             advanceEdit(metadataEditGenerations, session.id)
+            // The initial delegated settings precede the run and are not a local speed override.
+            if (prevSession && prevSession.speed !== session.speed && isSessionRunning(session.id)) {
+              lastSpeedEditGeneration.set(session.id, metadataEditGenerations.get(session.id)!)
+            }
             if (!prevSession || prevSession.title !== session.title) {
               advanceEdit(titleEditGenerations, session.id)
               deferredRemoteSessionMetadata.delete(session.id)
@@ -4198,6 +4223,7 @@ export function __resetPersistenceForTests(): void {
   sessionBaselineLengths.clear()
   historyEditGenerations.clear()
   metadataEditGenerations.clear()
+  lastSpeedEditGeneration.clear()
   titleEditGenerations.clear()
   agentEditGenerations.clear()
   acknowledgedHistoryGenerations.clear()
