@@ -1329,7 +1329,6 @@ describe('agent runtime end-to-end integration', () => {
             const body = JSON.parse(payload) as {
                 instructions?: string
                 input?: Array<{ role?: string; content?: Array<{ text?: string }> }>
-                max_output_tokens?: number
             }
             const hasSummaryInstruction =
                 (typeof body.instructions === 'string' &&
@@ -1345,9 +1344,7 @@ describe('agent runtime end-to-end integration', () => {
                                     part.text.includes('context summarization assistant'),
                             ),
                     ))
-            const isSummary =
-                typeof body.max_output_tokens === 'number' || hasSummaryInstruction
-            if (isSummary) {
+            if (hasSummaryInstruction) {
                 summarySeq += 1
                 const textBody =
                     summarySeq % 2 === 1 ? validSummary() : validTurnPrefix()
@@ -1397,6 +1394,9 @@ describe('agent runtime end-to-end integration', () => {
         expect(delays).toEqual([])
         const bodies = parseSentBodies(bridge)
         expect(bodies.length).toBeGreaterThanOrEqual(3)
+        for (const body of bodies) {
+            expect(body).not.toHaveProperty('max_output_tokens')
+        }
         service.dispose()
     })
 
@@ -1604,7 +1604,7 @@ describe('agent runtime end-to-end integration', () => {
         // Request 3: runCachedSummary reuses exact input[0] developer message, prompt_cache_key=sessionId, and omits instructions.
         const cachedCompactionBody = bodies[3]!
         expect(cachedCompactionBody.prompt_cache_key).toBe(sessionId)
-        expect(typeof cachedCompactionBody.max_output_tokens).toBe('number')
+        expect(cachedCompactionBody).not.toHaveProperty('max_output_tokens')
         expect(cachedCompactionBody.input[0]).toEqual(bodies[1]!.input[0])
         expect(cachedCompactionBody.input[1]).toEqual(bodies[1]!.input[1])
 

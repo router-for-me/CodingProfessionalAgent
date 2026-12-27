@@ -87,10 +87,7 @@ export interface CodexClientStreamOptions {
      * Does not change the client's main session id or session cache key.
      */
     promptCacheKey?: string
-    /**
-     * Summary-only output budget mapped to wire `max_output_tokens`.
-     * Must remain unset for normal session turns.
-     */
+    /** Optional limit for non-summary requests such as cache warming. */
     maxOutputTokens?: number
     /** True when the request is a context summarization stream (distinct from cache warming). */
     isSummary?: boolean

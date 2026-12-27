@@ -1218,21 +1218,10 @@ export async function defaultSleep(ms: number, signal: AbortSignal): Promise<voi
     })
 }
 
+/** Headroom for input sizing only; the provider determines the summary output limit. */
 export const MIN_DYNAMIC_SUMMARY_OUTPUT_TOKENS = 1_024
 export const DEFAULT_PROMPT_CACHE_TTL_MS = 5 * 60 * 1000
 const SUMMARY_INPUT_SAFETY_MARGIN_TOKENS = 512
-
-function estimateIsolatedPromptInputTokens(
-    promptText: string,
-    systemPrompt: string = SUMMARIZATION_SYSTEM_PROMPT,
-    userPromptPrefixLength = 0,
-): number {
-    return (
-        Math.ceil(
-            (systemPrompt.length + userPromptPrefixLength + promptText.length) / 4,
-        ) + SUMMARY_INPUT_SAFETY_MARGIN_TOKENS
-    )
-}
 
 function sliceUtf16PrefixSafe(text: string, maxUnits: number): string {
     if (maxUnits <= 0) return ''
@@ -1274,9 +1263,8 @@ function trimSectionBody(
 }
 
 /**
- * Ensure an isolated summarization prompt leaves at least MIN_DYNAMIC_SUMMARY_OUTPUT_TOKENS
- * (when model.contextWindow permits) so input + output never exceed model.contextWindow,
- * while always preserving XML delimiters, <previous-summary>, and the trailing format instructions.
+ * Trim isolated prompt input to leave room for a summary without capping its output.
+ * Preserve XML delimiters, <previous-summary>, and the trailing format instructions.
  */
 function fitIsolatedPromptToContextWindow(
     promptText: string,
@@ -1465,68 +1453,6 @@ function estimateCachedSummaryInputTokens(
         est.tokens +
         Math.ceil((systemChars + toolsChars + nativeToolsChars) / 4) +
         SUMMARY_INPUT_SAFETY_MARGIN_TOKENS
-    )
-}
-
-/**
- * Compute summary output token budget (Pi 1.4+ semantics):
- * Uses the model's own maxTokens instead of capping by reserveTokens,
- * and dynamically shrinks when needed so input + output fit within contextWindow.
- */
-export function resolveSummaryMaxTokens(
-    model: ModelCatalogEntry,
-    estimatedInputTokens = 0,
-    fallbackReserveTokens: number = DEFAULT_COMPACTION_SETTINGS.reserveTokens,
-): number {
-    const hasModelMax =
-        typeof model.maxTokens === 'number' &&
-        Number.isFinite(model.maxTokens) &&
-        model.maxTokens > 0
-    const modelMax = hasModelMax
-        ? Math.floor(model.maxTokens)
-        : Math.max(1, Math.floor(fallbackReserveTokens * 0.8))
-
-    if (
-        typeof estimatedInputTokens === 'number' &&
-        Number.isFinite(estimatedInputTokens) &&
-        estimatedInputTokens > 0 &&
-        typeof model.contextWindow === 'number' &&
-        Number.isFinite(model.contextWindow) &&
-        model.contextWindow > 0
-    ) {
-        const contextWindow = Math.floor(model.contextWindow)
-        const remaining = contextWindow - Math.ceil(estimatedInputTokens)
-        if (remaining < modelMax) {
-            if (remaining > 0) {
-                return remaining
-            }
-            return Math.min(
-                modelMax,
-                 Math.min(contextWindow, MIN_DYNAMIC_SUMMARY_OUTPUT_TOKENS),
-            )
-        }
-    }
-
-    return modelMax
-}
-
-function summaryMaxTokens(
-    reserveTokens: number,
-    model: ModelCatalogEntry,
-    estimatedInputTokens = 0,
-): number {
-    return resolveSummaryMaxTokens(model, estimatedInputTokens, reserveTokens)
-}
-
-function turnPrefixMaxTokens(
-    reserveTokens: number,
-    model: ModelCatalogEntry,
-    estimatedInputTokens = 0,
-): number {
-    return resolveSummaryMaxTokens(
-        model,
-        estimatedInputTokens,
-         Math.max(1, Math.floor(reserveTokens * 0.625)),
     )
 }
 
@@ -2118,7 +2044,6 @@ async function runIsolatedSummary(params: {
     model: ModelCatalogEntry
     sessionId: string
     promptText: string
-    maxOutputTokens: number
     reasoningEffort?: string
     speed?: string
     signal: AbortSignal
@@ -2134,7 +2059,6 @@ async function runIsolatedSummary(params: {
         model,
         sessionId,
         promptText,
-        maxOutputTokens,
         reasoningEffort,
         speed,
         signal,
@@ -2196,7 +2120,6 @@ async function runIsolatedSummary(params: {
                 {
                     connectionMode: 'isolated',
                     promptCacheKey: freshCacheKey,
-                    maxOutputTokens,
                     isSummary: true,
                     signal,
                 },
@@ -2232,7 +2155,6 @@ async function runCachedSummary(params: {
     keptStart: KeptStartInfo
     cachedContext: CachedCompactionContext
     customInstructions?: string
-    reserveTokens: number
     reasoningEffort?: string
     baseReasoningEffort?: string
     speed?: string
@@ -2248,7 +2170,6 @@ async function runCachedSummary(params: {
         keptStart,
         cachedContext,
         customInstructions,
-        reserveTokens,
         reasoningEffort,
         baseReasoningEffort,
         speed,
@@ -2304,11 +2225,6 @@ async function runCachedSummary(params: {
             )
         }
     }
-    const maxOutputTokens = summaryMaxTokens(
-        reserveTokens,
-        model,
-        estimatedInputTokens,
-    )
 
     const seed: AssistantEntry = {
         id: generateId(),
@@ -2351,7 +2267,6 @@ async function runCachedSummary(params: {
         {
             connectionMode: 'isolated',
             promptCacheKey: sessionId,
-            maxOutputTokens,
             isSummary: true,
             signal,
         },
@@ -2417,7 +2332,6 @@ export async function compactConversation(
                 keptStart: cachedPlan.keptStart,
                 cachedContext: cachedPlan.cachedContext,
                 customInstructions: options.customInstructions,
-                reserveTokens: settings.reserveTokens,
                 reasoningEffort: summaryReasoningEffort,
                 baseReasoningEffort: options.reasoningEffort,
                 speed: options.speed,
@@ -2476,21 +2390,11 @@ export async function compactConversation(
                     effectiveIsolatedSystemPrompt,
                     effectiveIsolatedPrefixLength,
                 )
-                const historyBudget = summaryMaxTokens(
-                    settings.reserveTokens,
-                    options.model,
-                    estimateIsolatedPromptInputTokens(
-                        historyPrompt,
-                        effectiveIsolatedSystemPrompt,
-                        effectiveIsolatedPrefixLength,
-                    ),
-                )
                 const historyEntry = await runIsolatedSummary({
                     client: options.client,
                     model: options.model,
                     sessionId: options.sessionId,
                     promptText: historyPrompt,
-                    maxOutputTokens: historyBudget,
                     reasoningEffort: summaryReasoningEffort,
                     speed: options.speed,
                     signal,
@@ -2515,21 +2419,11 @@ export async function compactConversation(
                 effectiveIsolatedSystemPrompt,
                 effectiveIsolatedPrefixLength,
             )
-            const prefixBudget = turnPrefixMaxTokens(
-                settings.reserveTokens,
-                options.model,
-                estimateIsolatedPromptInputTokens(
-                    prefixPrompt,
-                    effectiveIsolatedSystemPrompt,
-                    effectiveIsolatedPrefixLength,
-                ),
-            )
             const prefixEntry = await runIsolatedSummary({
                 client: options.client,
                 model: options.model,
                 sessionId: options.sessionId,
                 promptText: prefixPrompt,
-                maxOutputTokens: prefixBudget,
                 reasoningEffort: summaryReasoningEffort,
                 speed: options.speed,
                 signal,
@@ -2556,21 +2450,11 @@ export async function compactConversation(
                 effectiveIsolatedSystemPrompt,
                 effectiveIsolatedPrefixLength,
             )
-            const historyBudget = summaryMaxTokens(
-                settings.reserveTokens,
-                options.model,
-                estimateIsolatedPromptInputTokens(
-                    historyPrompt,
-                    effectiveIsolatedSystemPrompt,
-                    effectiveIsolatedPrefixLength,
-                ),
-            )
             const historyEntry = await runIsolatedSummary({
                 client: options.client,
                 model: options.model,
                 sessionId: options.sessionId,
                 promptText: historyPrompt,
-                maxOutputTokens: historyBudget,
                 reasoningEffort: summaryReasoningEffort,
                 speed: options.speed,
                 signal,

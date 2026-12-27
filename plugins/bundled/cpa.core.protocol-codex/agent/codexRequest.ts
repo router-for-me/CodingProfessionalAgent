@@ -40,10 +40,7 @@ export interface BuildCodexRequestInput {
     persistentSessionState?: PersistentSessionState
     persistentInstructionSnapshots?: Map<string, string | null>
     recordPersistentInstructionSnapshots?: boolean
-    /**
-     * Summary-only output budget. When positive, sets wire `max_output_tokens`.
-     * Normal agent turns must leave this unset so the field is omitted.
-     */
+    /** Optional limit for non-summary requests such as cache warming. */
     maxOutputTokens?: number
     /** Explicit context summarization marker (never set by 1-token cache warming). */
     isSummary?: boolean
@@ -105,8 +102,7 @@ export function isGptModelId(modelId: string): boolean {
  * - `gpt-*` models write the system prompt as the first `role: 'developer'` message
  *   in `input` (before any `developerPrompt`) and omit top-level `instructions`;
  *   other models keep the system prompt in top-level `instructions`
- * - no maxTokens / max_tokens on normal turns; max_output_tokens only when
- *   maxOutputTokens is explicitly provided (summary-only)
+ * - omit max_output_tokens for summaries, even if a caller supplies a limit
  * - service_tier only when speed=fast and model.supportsFast
  * - tools / tool_choice / parallel_tool_calls only when tools are present
  * - Models supporting reasoning effort pin the base reasoning effort for prompt caching
@@ -227,8 +223,8 @@ export function buildCodexRequest(input: BuildCodexRequestInput): CodexResponseC
         body.previous_response_id = previousResponseId
     }
 
-    // Summary-only optional budget. Never set for ordinary agent turns.
     if (
+        !isSummaryRequest &&
         typeof maxOutputTokens === 'number' &&
         Number.isFinite(maxOutputTokens) &&
         maxOutputTokens > 0

@@ -38,7 +38,6 @@ import {
     canUseCachedCompaction,
     findKeptStart,
     prepareCompaction,
-    resolveSummaryMaxTokens,
     resolveSummaryReasoningEffort,
     sanitizeSummaryBody,
     shouldDisableToolsForCachedSummary,
@@ -608,11 +607,8 @@ describe('compactConversation', () => {
             expect(prompt?.kind).toBe('user')
             const text = promptTextOf(call)
             const isPrefix = text.includes('PREFIX of a turn')
-            if (!isPrefix) {
-                expect(call.options?.maxOutputTokens).toBe(
-                    Math.min(Math.floor(16_384 * 0.8), model.maxTokens),
-                )
-            }
+            expect(call.options?.isSummary).toBe(true)
+            expect(call.options).not.toHaveProperty('maxOutputTokens')
             return assistant(isPrefix ? 'sum-prefix' : 'sum1', isPrefix ? validTurnPrefix() : validSummary(), {
                 status: 'done',
                 stopReason: 'stop',
@@ -1830,31 +1826,47 @@ describe('defensive deep clones (Fix Round 1)', () => {
     })
 })
 
-describe('dynamic model-native summary output limits (Pi 1.4+ semantics)', () => {
-    it('uses model.maxTokens instead of capping at reserveTokens * 0.8 for reasoning models', () => {
-        const reasoningModel: ModelCatalogEntry = {
+describe('compaction input headroom without explicit output limits', () => {
+    it.each([128_000, 0])('omits the output limit on a near-full persistent cache hit (model max: %i)', async (maxTokens) => {
+        const persistentModel: ModelCatalogEntry = {
             ...model,
-            id: 'gpt-6.1-sol',
-            contextWindow: 200_000,
-            maxTokens: 64_000,
+            contextWindow: 272_000,
+            maxTokens,
+            reasoningLevels: [
+                { id: 'high', requestValue: 'high' },
+                { id: 'persistent', requestValue: 'persistent' },
+            ],
         }
-        expect(resolveSummaryMaxTokens(reasoningModel, 40_000, 16_384)).toBe(64_000)
-    })
+        const entries: ConversationEntry[] = [
+            user('u0', 'Earlier work'),
+            assistant('a0', 'Progress', {
+                model: persistentModel.id,
+                reasoningEffort: 'persistent',
+                usage: usage(262_652),
+            }),
+            user('u1', 'Keep this recent question'),
+        ]
+        const { client, calls } = makeSummaryClient()
+        await compactConversation(entries, {
+            client,
+            model: persistentModel,
+            sessionId: 's1',
+            reasoningEffort: 'persistent',
+            fastContextCompaction: false,
+            settings: { keepRecentTokens: 1 },
+            cachedContext: {
+                systemPrompt: 'sys',
+                modelId: persistentModel.id,
+                baseReasoningEffort: 'persistent',
+                requestEntries: entries.slice(0, 2),
+                lastCachedAt: 900,
+            },
+            now: () => 1_000,
+        })
 
-    it('dynamically shrinks output budget when remaining contextWindow is smaller than model.maxTokens', () => {
-        const reasoningModel: ModelCatalogEntry = {
-            ...model,
-            id: 'gpt-6.1-sol',
-            contextWindow: 128_000,
-            maxTokens: 64_000,
-        }
-        // 128,000 - 100,000 = 28,000 remaining in context window (< 64,000).
-        expect(resolveSummaryMaxTokens(reasoningModel, 100_000, 16_384)).toBe(28_000)
-        // Strictly respects remaining contextWindow when 0 < remaining < 1024 so input + output never exceed contextWindow.
-        expect(resolveSummaryMaxTokens(reasoningModel, 127_500, 16_384)).toBe(500)
-        // When remaining <= 0, falls back to MIN_DYNAMIC_SUMMARY_OUTPUT_TOKENS (1024).
-        expect(resolveSummaryMaxTokens(reasoningModel, 128_000, 16_384)).toBe(1_024)
-        expect(resolveSummaryMaxTokens(reasoningModel, 130_000, 16_384)).toBe(1_024)
+        expect(calls).toHaveLength(1)
+        expect(calls[0]!.options).toMatchObject({ isSummary: true, promptCacheKey: 's1' })
+        expect(calls[0]!.options).not.toHaveProperty('maxOutputTokens')
     })
 
     it('falls back to isolated compaction and trims prompt when cached input leaves < 1024 tokens in contextWindow', async () => {
@@ -1901,16 +1913,17 @@ describe('dynamic model-native summary output limits (Pi 1.4+ semantics)', () =>
             },
         })
         expect(result.entry).toBeDefined()
-        // Cached path skipped due to < 1024 remaining tokens, so only the isolated request was sent
-        // and its input + maxOutputTokens stayed within tightModel.contextWindow (4000).
+        // The isolated request still trims its input to leave room for a summary.
         expect(calls).toHaveLength(1)
         expect(calls[0]?.options?.promptCacheKey).not.toBe('sess-tight')
-        expect(calls[0]?.options?.maxOutputTokens).toBeGreaterThanOrEqual(1_024)
-        expect(calls[0]?.options?.maxOutputTokens).toBeLessThanOrEqual(2_048)
+        expect(calls[0]!.options).not.toHaveProperty('maxOutputTokens')
+        const estimatedInput =
+            Math.ceil((SUMMARIZATION_SYSTEM_PROMPT.length + promptTextOf(calls[0]!).length) / 4) + 512
+        expect(estimatedInput + 1_024).toBeLessThanOrEqual(tightModel.contextWindow!)
 
         // Also verify small contextWindows (1600, 1700, 1800, 1900) where fixed overhead + template
         // leave < 1024 tokens: each must preserve non-empty <conversation> and <previous-summary>
-        // bodies as well as the trailing format instructions while keeping input + output <= contextWindow.
+        // bodies as well as the trailing format instructions while leaving room for output.
         const entriesWithPrevCompaction: ConversationEntry[] = [
             user('u0', 'initial'),
             {
@@ -1961,21 +1974,9 @@ describe('dynamic model-native summary output limits (Pi 1.4+ semantics)', () =>
             const smallEstimatedInput =
                 Math.ceil((SUMMARIZATION_SYSTEM_PROMPT.length + smallPromptText.length) / 4) +
                 512
-            const smallMaxOutput = smallCalls[0]?.options?.maxOutputTokens ?? 0
             expect(smallEstimatedInput).toBeLessThan(win)
-            expect(smallMaxOutput).toBeGreaterThan(0)
-            expect(smallEstimatedInput + smallMaxOutput).toBeLessThanOrEqual(win)
+            expect(smallCalls[0]!.options).not.toHaveProperty('maxOutputTokens')
         }
-    })
-
-    it('falls back to reserveTokens * 0.8 when model.maxTokens is missing or non-positive', () => {
-        const noMaxModel: ModelCatalogEntry = {
-            ...model,
-            maxTokens: 0,
-        }
-        expect(resolveSummaryMaxTokens(noMaxModel, 10_000, 16_384)).toBe(
-            Math.floor(16_384 * 0.8),
-        )
     })
 })
 
@@ -2363,6 +2364,10 @@ describe('cached compaction (pi-cached-compaction semantics)', () => {
         expect(calls).toHaveLength(2)
         expect(calls[0]!.options?.promptCacheKey).toBe('s1')
         expect(calls[1]!.options?.promptCacheKey).not.toBe('s1')
+        for (const call of calls) {
+            expect(call.options?.isSummary).toBe(true)
+            expect(call.options).not.toHaveProperty('maxOutputTokens')
+        }
         expect(result.entry.summary).toContain('from-fallback')
     })
 
@@ -2499,7 +2504,7 @@ describe('cached compaction (pi-cached-compaction semantics)', () => {
         expect(result.entry.summary).toContain('from-isolated-enhanced')
     })
 
-    it('accounts for sessionSystemPrompt length and Context Checkpoint Task prefix in standalone and split-turn compaction budgets', async () => {
+    it('fits both split-turn prompts with the session system prompt and no explicit output limit', async () => {
         const smallWindowModel: ModelCatalogEntry = {
             ...model,
             contextWindow: 8_192,
@@ -2528,21 +2533,20 @@ describe('cached compaction (pi-cached-compaction semantics)', () => {
             sessionId: 's-small-win',
             fastContextCompaction: true,
             sessionSystemPrompt: longSessionSystemPrompt,
-            settings: { ...DEFAULT_COMPACTION_SETTINGS, reserveTokens: 512, keepRecentTokens: 10 },
+            settings: { ...DEFAULT_COMPACTION_SETTINGS, reserveTokens: 512, keepRecentTokens: 1 },
             now: () => 1_000,
         })
 
-        expect(calls.length).toBeGreaterThanOrEqual(1)
+        expect(calls).toHaveLength(2)
         for (const call of calls) {
             expect(call.input.systemPrompt).toBe(longSessionSystemPrompt)
             const promptText = promptTextOf(call)
             expect(promptText.startsWith('[Context Checkpoint Task]')).toBe(true)
             const estimatedTotalInputTokens =
                 Math.ceil((longSessionSystemPrompt.length + promptText.length) / 4) + 512
-            const maxOut = call.options?.maxOutputTokens ?? 0
-            expect(estimatedTotalInputTokens).toBeLessThan(smallWindowModel.contextWindow!)
-            expect(maxOut).toBeGreaterThan(0)
-            expect(estimatedTotalInputTokens + maxOut).toBeLessThanOrEqual(smallWindowModel.contextWindow!)
+            expect(estimatedTotalInputTokens + 1_024).toBeLessThanOrEqual(smallWindowModel.contextWindow!)
+            expect(call.options?.isSummary).toBe(true)
+            expect(call.options).not.toHaveProperty('maxOutputTokens')
         }
         expect(result.entry.summary).toContain('small-win-ok')
     })

@@ -261,7 +261,7 @@ describe('buildCodexRequest', () => {
         expect(body).not.toHaveProperty('previous_response_id')
     })
 
-    it('sets max_output_tokens only when maxOutputTokens is a positive number (summary-only)', () => {
+    it('omits max_output_tokens for summaries but honors positive limits on other requests', () => {
         const normal = buildCodexRequest({
             model: visionModel,
             sessionId: 's-normal',
@@ -278,11 +278,21 @@ describe('buildCodexRequest', () => {
             systemPrompt: 'You are a context summarization assistant.',
             entries: [],
             tools: [],
-            maxOutputTokens: 8192.9,
+            isSummary: true,
+            maxOutputTokens: 8192,
         })
-        expect(summary.max_output_tokens).toBe(8192)
+        expect(summary).not.toHaveProperty('max_output_tokens')
         expect(summary.prompt_cache_key).toBe('s-summary-fresh')
         expect(summary).not.toHaveProperty('tools')
+
+        const limited = buildCodexRequest({
+            model: visionModel,
+            sessionId: 's-limited',
+            systemPrompt: 'sys',
+            entries: [],
+            maxOutputTokens: 8192.9,
+        })
+        expect(limited.max_output_tokens).toBe(8192)
 
         const invalid = buildCodexRequest({
             model: visionModel,

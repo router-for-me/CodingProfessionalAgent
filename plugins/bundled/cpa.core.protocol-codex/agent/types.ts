@@ -135,10 +135,7 @@ export type CodexResponseCreate = {
     reasoning?: CodexReasoningConfig
     service_tier?: 'priority'
     previous_response_id?: string
-    /**
-     * Optional output budget. Summary-only compaction requests may set this;
-     * normal agent turns must omit it.
-     */
+    /** Optional output limit for auxiliary requests such as cache warming, never compaction. */
     max_output_tokens?: number
 }
 
