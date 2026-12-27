@@ -110,7 +110,7 @@ function ContextUsageRingInner({
 
     const [entries, setEntries] = useState<readonly any[]>(() => {
         if (!targetSessionId || !services?.chatMessages) return EMPTY_ENTRIES
-        return services.chatMessages.getEntries(targetSessionId)
+        return services.chatMessages.getEntriesSnapshot?.(targetSessionId) ?? services.chatMessages.getEntries(targetSessionId)
     })
 
     useEffect(() => {
@@ -126,7 +126,7 @@ function ContextUsageRingInner({
         }
         const update = () => {
             if (!services?.chatMessages) return
-            const current = services.chatMessages.getEntries(targetSessionId)
+            const current = services.chatMessages.getEntriesSnapshot?.(targetSessionId) ?? services.chatMessages.getEntries(targetSessionId)
             setEntries(current)
         }
         update()

@@ -27,6 +27,7 @@ import { getProjectPaths } from '@/lib/projectPaths'
 import { deriveSessionTitle } from '@/lib/title'
 import { createAgentEventAdapter } from '@/features/agent-runtime/ui/eventAdapter'
 import type { AgentRunEvent } from '@/features/agent-runtime/agent/types'
+import { broadcastStreamEvent } from './streamSnapshot'
 import {
     collectSpawnAgentToolCallIds,
     isLinkedSubAgent,
@@ -59,7 +60,7 @@ import {
 import {
     allowPreRunSessionFlush,
     deleteSessionEntries,
-    ensureSessionLoaded,
+    ensureSessionSnapshot,
     ensureSessionLoadedStrict,
     flushPendingPersistence,
     flushPendingSettingsSaves,
@@ -209,6 +210,7 @@ export type SessionRunFlight = {
     runStatus: ComposerRunStatus
     abortController: AbortController
     flightToken: number
+    terminal?: { delivery: Promise<void>; succeeded: boolean; errorMessage?: string }
 }
 
 type PendingPreflight = {
@@ -481,10 +483,10 @@ interface BotReplyBaselineTracker {
 }
 
 function createBotReplyBaselineTracker(sessionId: string): BotReplyBaselineTracker {
-    let baseline = snapshotVisibleBotReplies(useMessageStore.getState().getEntries(sessionId))
+    let baseline = useMessageStore.getState().getEntriesSnapshot(sessionId)
     let prevCurrentId = useSessionStore.getState().currentSessionId
     const refresh = () => {
-        baseline = snapshotVisibleBotReplies(useMessageStore.getState().getEntries(sessionId))
+        baseline = useMessageStore.getState().getEntriesSnapshot(sessionId)
     }
     const refreshIfViewing = () => {
         if (isActivelyViewingSession(sessionId)) {
@@ -503,7 +505,7 @@ function createBotReplyBaselineTracker(sessionId: string): BotReplyBaselineTrack
     })
     return {
         refreshIfViewing,
-        hasUnreadReply: (entries) => hasNewVisibleBotReply(baseline, entries),
+        hasUnreadReply: (entries) => entries !== baseline && hasNewVisibleBotReply(snapshotVisibleBotReplies(baseline), entries),
         dispose: () => {
             unsubscribe()
         },
@@ -523,7 +525,16 @@ function bindNativeSync(service: AgentService): void {
     const unsubscribe = subscribeHostNativeEvents((nativeEvent) => {
         if (!nativeEvent || !nativeEvent.kind || !nativeEvent.data) return
 
-        if (nativeEvent.kind === 'session:stream-event') {
+        if (nativeEvent.kind === 'session:run-status') {
+            try {
+                const { sessionId, runId, status } = JSON.parse(nativeEvent.data)
+                if (status === 'idle' && sessionId && runId && !rt.hostedRunIds.has(runId)) {
+                    adapter.releaseIdleRun(sessionId, runId)
+                }
+            } catch {
+                // Ignore malformed status updates.
+            }
+        } else if (nativeEvent.kind === 'session:stream-event') {
             try {
                 const parsed = JSON.parse(nativeEvent.data) as {
                     sessionId?: string
@@ -975,7 +986,7 @@ function enqueueSubAgentCallbackDeduped(
     if (rt.inFlightSubAgentCallbacks.get(parentSessionId)?.has(key)) return false
     if (
         inspectPersistedCallbackDelivery(
-            useMessageStore.getState().getEntries(parentSessionId),
+            useMessageStore.getState().getEntriesSnapshot(parentSessionId),
             key,
         ).delivered
     ) {
@@ -1341,7 +1352,7 @@ export async function recoverAsyncSubAgentCallback(
         if (rt.cancelledSubAgentCallbackKeys.has(key)) return 'cancelled'
         if (
             inspectPersistedCallbackDelivery(
-                useMessageStore.getState().getEntries(parentSessionId),
+                useMessageStore.getState().getEntriesSnapshot(parentSessionId),
                 key,
             ).delivered
         ) {
@@ -1399,7 +1410,7 @@ export async function recoverAsyncSubAgentCallback(
     const key = subAgentCallbackDeliveryKey(event)
     if (
         inspectPersistedCallbackDelivery(
-            useMessageStore.getState().getEntries(parentSessionId),
+            useMessageStore.getState().getEntriesSnapshot(parentSessionId),
             key,
         ).delivered
     ) {
@@ -1662,7 +1673,7 @@ async function hydratePendingSubAgentCallbacks(rt: ServiceRuntime): Promise<void
                 continue
             }
             try {
-                await ensureSessionLoadedStrict(parentSessionId)
+                await ensureSessionSnapshot(parentSessionId, true)
             } catch {
                 // Never dedupe against an empty store when parent history failed to load:
                 // keep this session's callbacks staged & persisted in KVStore and retry with backoff.
@@ -1682,7 +1693,7 @@ async function hydratePendingSubAgentCallbacks(rt: ServiceRuntime): Promise<void
                 dirty = true
                 continue
             }
-            const entries = useMessageStore.getState().getEntries(parentSessionId)
+            const entries = useMessageStore.getState().getEntriesSnapshot(parentSessionId)
             let queuedAny = false
             for (const ev of currentStaged) {
                 const key = subAgentCallbackDeliveryKey(ev)
@@ -2076,7 +2087,7 @@ function bindSubAgentHost(service: AgentService): void {
             }
         },
         onUserEntry(entry) {
-            const existing = useMessageStore.getState().getEntries(entry.sessionId)
+            const existing = useMessageStore.getState().getEntriesSnapshot(entry.sessionId)
             const matched = existing.find((item) => item.id === entry.id)
             if (matched) {
                 if (matched.kind === 'user' && matched.pendingStatus !== entry.pendingStatus) {
@@ -2821,7 +2832,7 @@ async function executeDelegateRun(
                     .getState()
                     .setSessionRuntimeSettings(req.sessionId, runtimeSettings)
             }
-            await ensureSessionLoaded(req.sessionId)
+            await ensureSessionSnapshot(req.sessionId)
         }
         if (
             rt.disposed ||
@@ -2957,7 +2968,7 @@ async function executeDelegatedCompact(
         skip()
         return
     }
-    await ensureSessionLoaded(sessionId)
+    await ensureSessionSnapshot(sessionId)
     const compactHandler = rt.compactHandler
     if (
         !compactHandler ||
@@ -2965,7 +2976,7 @@ async function executeDelegatedCompact(
         rt.deletedSessionIds.has(sessionId) ||
         (startEpoch && !isEpochValid(sessionId, startEpoch)) ||
         hasActiveRun() ||
-        useMessageStore.getState().getEntries(sessionId).length === 0
+        useMessageStore.getState().getEntriesSnapshot(sessionId).length === 0
     ) {
         skip()
         return
@@ -3009,7 +3020,7 @@ async function executeDelegatedResume(
         skip()
         return
     }
-    await ensureSessionLoaded(sessionId)
+    await ensureSessionSnapshot(sessionId)
     const resumeHandler = rt.resumeHandler
     if (
         !resumeHandler ||
@@ -3173,7 +3184,7 @@ function resolveSendHistory(
 
 function markSteerQueued(steer: UserEntry): UserEntry {
     const store = useMessageStore.getState()
-    const existing = store.getEntries(steer.sessionId).find((entry) => entry.id === steer.id)
+    const existing = store.getEntriesSnapshot(steer.sessionId).find((entry) => entry.id === steer.id)
     const queued: UserEntry = {
         ...(existing?.kind === 'user' ? existing : steer),
         pendingStatus: 'queue',
@@ -3193,7 +3204,7 @@ function removePendingFollowUp(sessionId: string, entryId: string, runId = ''): 
 
 function removeStoppedFollowUp(sessionId: string, entryId: string, runId?: string): void {
     // Never remove an entry that has already been activated into regular history.
-    const entry = useMessageStore.getState().getEntries(sessionId).find((entry) => entry.id === entryId)
+    const entry = useMessageStore.getState().getEntriesSnapshot(sessionId).find((entry) => entry.id === entryId)
     if (entry?.kind === 'user' && entry.pendingStatus) {
         removePendingFollowUp(sessionId, entryId, runId)
     }
@@ -3360,7 +3371,7 @@ export function dequeueQueuedMessage(
     }
 
     // 3. Fallback: check messageStore entry directly
-    const entries = useMessageStore.getState().getEntries(sessionId)
+    const entries = useMessageStore.getState().getEntriesSnapshot(sessionId)
     const entry = entries.find((e) => e.id === messageId)
     if (entry && entry.kind === 'user' && entry.pendingStatus) {
         const text = joinUserEntryText(entry)
@@ -3416,6 +3427,19 @@ function abortFlightAndCleanup(
 ): Promise<void> | undefined {
     const runId = flight.runId
     flight.abortController.abort()
+    // A terminal event has already committed locally. Stopping now cancels only mirror delivery.
+    if (!flight.terminal) interruptActiveRun(service, sessionId, runId)
+    useSessionRunStore.getState().clearRun(sessionId)
+    void getHostBridge()?.SessionBroadcastRunStatus(sessionId, 'idle', runId, '')
+    rt.runs.delete(sessionId)
+    const finishPromise = flight.terminal
+        ? flushFlightFinishCallbacks(rt, flight.flightToken, flight.terminal.succeeded, flight.terminal.errorMessage, { aborted: false })
+        : flushFlightFinishCallbacks(rt, flight.flightToken, false, 'Aborted', { aborted: true })
+    emit(rt)
+    return finishPromise
+}
+
+function interruptActiveRun(service: AgentService, sessionId: string, runId: string): void {
     if (runId) {
         useSystemPromptBuildStore.getState().setBuilding(sessionId, runId, false)
         try {
@@ -3435,7 +3459,7 @@ function abortFlightAndCleanup(
             runId,
         })
     }
-    const entries = useMessageStore.getState().getEntries(sessionId)
+    const entries = useMessageStore.getState().getEntriesSnapshot(sessionId)
     const now = Date.now()
     let lastAssistantIndex = -1
     for (let i = entries.length - 1; i >= 0; i -= 1) {
@@ -3461,17 +3485,6 @@ function abortFlightAndCleanup(
             } as any)
         }
     }
-    useSessionRunStore.getState().clearRun(sessionId)
-    void getHostBridge()?.SessionBroadcastRunStatus(
-        sessionId,
-        'idle',
-        runId,
-        '',
-    )
-    rt.runs.delete(sessionId)
-    const finishPromise = flushFlightFinishCallbacks(rt, flight.flightToken, false, 'Aborted', { aborted: true })
-    emit(rt)
-    return finishPromise
 }
 
 /** Test helper — reset a service runtime (or no-op when service is null). */
@@ -3727,7 +3740,7 @@ function hasLiveFollowUp(rt: ServiceRuntime, sessionId: string): boolean {
 function clearPendingInitialPrompt(user: UserEntry): void {
     // The runtime emits agent-start only after resolving the effective system prompt.
     const store = useMessageStore.getState()
-    const live = store.getEntries(user.sessionId)[0]
+    const live = store.getEntriesSnapshot(user.sessionId)[0]
     if (live?.kind === 'user' && live.id === user.id && live.createdAt === user.createdAt && live.pendingInitialPrompt) {
         store.replaceEntry(withoutPendingPrompt(live))
         schedulePersist(true)
@@ -3751,7 +3764,7 @@ function markInitialPromptFailure(entries: readonly ConversationEntry[], initial
 function recordEnhancementFailure(event: Extract<AgentRunEvent, { type: 'error' }>): void {
     const id = `${event.runId}${ENHANCEMENT_ERROR_SUFFIX}`
     const store = useMessageStore.getState()
-    const entries = store.getEntries(event.sessionId)
+    const entries = store.getEntriesSnapshot(event.sessionId)
     if (entries.some((entry) => entry.id === id)) return
     markInitialPromptFailure(entries, event.initialPromptFailure === true)
     store.appendEntry({
@@ -3772,7 +3785,7 @@ function appendSilentInternalErrorEntryIfNeeded(
     initialPromptFailure?: boolean,
 ): void {
     const store = useMessageStore.getState()
-    const entries = store.getEntries(sessionId)
+    const entries = store.getEntriesSnapshot(sessionId)
     let lastIndex = entries.length - 1
     while (lastIndex >= 0 && entries[lastIndex]?.kind === 'compaction') {
         lastIndex -= 1
@@ -3899,7 +3912,9 @@ function mapEventToBroadcastStatus(
         case 'compaction-end':
         case 'retrying':
             return 'running'
+        // The finalizer announces idle only after the authoritative event has been sent.
         case 'agent-end':
+            return null
         case 'error':
         case 'aborted':
             return 'idle'
@@ -4509,8 +4524,8 @@ export function useAgentStream(
                 throw new Error('A run is already active')
             }
 
-            await ensureSessionLoaded(sessionId)
-            const entries = useMessageStore.getState().getEntries(sessionId)
+            await ensureSessionSnapshot(sessionId)
+            const entries = useMessageStore.getState().getEntriesSnapshot(sessionId)
             if (entries.length === 0) {
                 throw new Error('No conversation entries to compact')
             }
@@ -5010,7 +5025,7 @@ export function useAgentStream(
 
                 const store = useMessageStore.getState()
                 const existingEntry = payload.userEntryId
-                    ? store.getEntries(targetSessionId).find((e): e is UserEntry => e.id === payload.userEntryId && e.kind === 'user')
+                    ? store.getEntriesSnapshot(targetSessionId).find((e): e is UserEntry => e.id === payload.userEntryId && e.kind === 'user')
                     : undefined
                 const pendingEntry: UserEntry = existingEntry ? {
                     ...existingEntry,
@@ -5198,7 +5213,7 @@ export function useAgentStream(
                                 : payload.userEntryId
                                   ? [payload.userEntryId]
                                   : []
-                        const currentEntries = useMessageStore.getState().getEntries(capturedSessionId)
+                        const currentEntries = useMessageStore.getState().getEntriesSnapshot(capturedSessionId)
                         for (const blockedId of blockedIds) {
                             const entry = currentEntries.find(
                                 (e) => e.id === blockedId && e.kind === 'user' && e.pendingStatus === 'queue',
@@ -5297,8 +5312,8 @@ export function useAgentStream(
                 const prePrepareEntries = !targetSessionId
                     ? []
                     : targetSession?.firstPromptAt && !payload.editMessageId
-                      ? await abortable(ensureSessionLoadedStrict(targetSessionId), ac.signal)
-                      : useMessageStore.getState().getEntries(targetSessionId)
+                      ? await abortable(ensureSessionSnapshot(targetSessionId, true), ac.signal)
+                      : useMessageStore.getState().getEntriesSnapshot(targetSessionId)
                 const history = resolveSendHistory(targetSessionId, targetSession, prePrepareEntries, payload)
                 const initialPrepareIsNewSession = !history.isNewSession
                     ? false
@@ -5386,7 +5401,7 @@ export function useAgentStream(
                 // Only write the captured session target (or create with captured project).
                 let sessionId = capturedSessionId
                 if (sessionId) {
-                    await ensureSessionLoaded(sessionId)
+                    await ensureSessionSnapshot(sessionId)
                     const still = useSessionStore
                         .getState()
                         .sessions.find((item) => item.id === sessionId)
@@ -5399,7 +5414,7 @@ export function useAgentStream(
                     }
                     const existing = useMessageStore
                         .getState()
-                        .getEntries(sessionId)
+                        .getEntriesSnapshot(sessionId)
                     if (
                         payload.editMessageId &&
                         !existing.some(
@@ -5484,14 +5499,14 @@ export function useAgentStream(
                     .sessions.find((s) => s.id === sessionId)
                 const effectiveEffort =
                     sessionBeforeMutation?.reasoningEffort ?? settings.reasoningLevel
-                const liveEntries = useMessageStore.getState().getEntries(sessionId)
+                const liveEntries = useMessageStore.getState().getEntriesSnapshot(sessionId)
                 const { isNewSession, pendingUsers } = resolveSendHistory(sessionId, sessionBeforeMutation, liveEntries, payload)
                 isFreshMainSession = isNewSession
                 const existingEntries = pendingUsers ?? liveEntries
                 if (pendingUsers) {
                     useMessageStore.getState().replaceSessionEntries(sessionId, pendingUsers, { historyMutation: 'truncate' })
                 }
-                let priorEntries: ConversationEntry[]
+                let priorEntries: readonly ConversationEntry[]
                 let userEntry: UserEntry
                 let activatedUserEntries: UserEntry[] = []
                 if (payload.isQueuedExecution) {
@@ -5708,11 +5723,11 @@ export function useAgentStream(
                 }
 
                 const pendingUser = pendingUsers?.[0]
-                if (pendingUser && priorEntries.length > 0) priorEntries[0] = withoutPendingPrompt(pendingUser)
                 const entries: ConversationEntry[] = [
                     ...priorEntries,
                     ...(activatedUserEntries.length > 0 ? activatedUserEntries : [userEntry]),
                 ]
+                if (pendingUser && priorEntries.length > 0) entries[0] = withoutPendingPrompt(pendingUser)
 
                 boundSessionId = sessionId
                 boundRunId = runId
@@ -5773,6 +5788,8 @@ export function useAgentStream(
                     let runSucceeded = false
                     let hasError = false
                     let lastErrorMessage: string | undefined
+                    const isCurrentFlight = () => rt.runs.get(boundSessionId!)?.flightToken === token &&
+                        !rt.deletedSessionIds.has(boundSessionId!)
                     try {
                         for await (const event of service.streamChat({
                             prepared,
@@ -5848,16 +5865,17 @@ export function useAgentStream(
                                     lastErrorMessage = event.message.trim()
                                 }
                             }
-                            if (
-                                rt.runs.get(boundSessionId!)?.flightToken !== token ||
-                                rt.deletedSessionIds.has(boundSessionId!)
-                            ) break
+                            if (!isCurrentFlight()) break
                             if (pendingUser && event.type === 'agent-start') clearPendingInitialPrompt(pendingUser)
-                            void getHostBridge()?.SessionBroadcastStreamEvent(
-                                boundSessionId!,
-                                boundRunId!,
-                                prepareStreamEventForBroadcast(event),
+                            const publishing = broadcastStreamEvent(
+                                boundSessionId!, boundRunId!, prepareStreamEventForBroadcast(event), isCurrentFlight,
                             )
+                            const applyResult = adapter.apply(event)
+                            botReplyTracker?.refreshIfViewing()
+                            scheduleFromUrgency(applyResult.urgency)
+                            if (publishing) {
+                                flight.terminal = { delivery: publishing, succeeded: !hasError, errorMessage: lastErrorMessage }
+                            }
                             const nextBroadcastStatus =
                                 mapEventToBroadcastStatus(event)
                             if (
@@ -5872,9 +5890,6 @@ export function useAgentStream(
                                     '',
                                 )
                             }
-                            const applyResult = adapter.apply(event)
-                            botReplyTracker?.refreshIfViewing()
-                            scheduleFromUrgency(applyResult.urgency)
                             const currentFlight = rt.runs.get(boundSessionId!)
                             if (currentFlight && currentFlight.flightToken === token) {
                                 currentFlight.runStatus = mapRunStatus(
@@ -5983,11 +5998,11 @@ export function useAgentStream(
                                 !isBotTarget ||
                                 (botReplyTracker
                                     ? botReplyTracker.hasUnreadReply(
-                                          useMessageStore.getState().getEntries(boundSessionId!),
+                                          useMessageStore.getState().getEntriesSnapshot(boundSessionId!),
                                       )
                                     : hasNewVisibleBotReply(
                                           new Map(),
-                                          useMessageStore.getState().getEntries(boundSessionId!),
+                                          useMessageStore.getState().getEntriesSnapshot(boundSessionId!),
                                       ))
                             if (session && hasNewBotDialogContent) {
                                 if (isBotTarget && hasError) {
@@ -6001,12 +6016,13 @@ export function useAgentStream(
                                 }
                             }
                         }
-                        void getHostBridge()?.SessionBroadcastRunStatus(
-                            boundSessionId!,
-                            'idle',
-                            boundRunId!,
-                            '',
-                        )
+                        // Drain the generator (and release its service token) before waiting for the mirror.
+                        if (flight.terminal) {
+                            await abortable(flight.terminal.delivery, ac.signal).catch(() => {})
+                        }
+                        if (isCurrentFlight()) {
+                            void getHostBridge()?.SessionBroadcastRunStatus(boundSessionId!, 'idle', boundRunId!, '')
+                        }
                         if (!isSilentInternalTurn && !isDeleted && !ac.signal.aborted && runSucceeded && boundSessionId) {
                             const session = useSessionStore.getState().sessions.find((s) => s.id === boundSessionId)
                             const title = session?.title || ''
@@ -6310,8 +6326,8 @@ export function useAgentStream(
 
                 let sessionId = targetSessionId
                 if (sessionId) {
-                    if (targetSession?.firstPromptAt && !payload.editMessageId) await ensureSessionLoadedStrict(sessionId)
-                    else await ensureSessionLoaded(sessionId)
+                    if (targetSession?.firstPromptAt && !payload.editMessageId) await ensureSessionSnapshot(sessionId, true)
+                    else await ensureSessionSnapshot(sessionId)
                     const still = sessionState.sessions.find((s) => s.id === sessionId)
                     if (!still) {
                         sessionId = useSessionStore.getState().createSession({
@@ -6328,7 +6344,7 @@ export function useAgentStream(
                             speed: settings.speed,
                         })
                     } else {
-                        const existing = useMessageStore.getState().getEntries(sessionId)
+                        const existing = useMessageStore.getState().getEntriesSnapshot(sessionId)
                         if (existing.length === 0 && !isolateProjectContext && !payload.preserveTitle) {
                             useSessionStore.getState().renameSession(sessionId, title)
                         }
@@ -6378,7 +6394,7 @@ export function useAgentStream(
                 const preMutationSession = useSessionStore
                     .getState()
                     .sessions.find((s) => s.id === sessionId)
-                const preMutationEntries = useMessageStore.getState().getEntries(sessionId)
+                const preMutationEntries = useMessageStore.getState().getEntriesSnapshot(sessionId)
                 const { isNewSession: delegatedIsNewSession, pendingUsers } = resolveSendHistory(
                     sessionId,
                     preMutationSession,
@@ -6405,7 +6421,7 @@ export function useAgentStream(
                     preMutationSession?.reasoningEffort ?? settings.reasoningLevel
                 let userEntry: UserEntry
                 if (payload.editMessageId) {
-                    const existingEntries = useMessageStore.getState().getEntries(sessionId)
+                    const existingEntries = useMessageStore.getState().getEntriesSnapshot(sessionId)
                     const targetIndex = existingEntries.findIndex(
                         (entry) => entry.id === payload.editMessageId,
                     )
@@ -6424,13 +6440,13 @@ export function useAgentStream(
                     }
                 } else if (
                     payload.userEntryId &&
-                    useMessageStore.getState().getEntries(sessionId).some(
+                    useMessageStore.getState().getEntriesSnapshot(sessionId).some(
                         (entry) =>
                             entry.id === payload.userEntryId &&
                             entry.kind === 'user',
                     )
                 ) {
-                    const existingEntries = useMessageStore.getState().getEntries(sessionId)
+                    const existingEntries = useMessageStore.getState().getEntriesSnapshot(sessionId)
                     const targetIndex = existingEntries.findIndex(
                         (entry) =>
                             entry.id === payload.userEntryId &&
@@ -6538,7 +6554,7 @@ export function useAgentStream(
                         if (optimisticPendingStatus) {
                             const existing = useMessageStore
                                 .getState()
-                                .getEntries(sessionId)
+                                .getEntriesSnapshot(sessionId)
                                 .find((e) => e.id === userEntry.id)
                             if (existing && existing.kind === 'user' && existing.pendingStatus) {
                                 useMessageStore.getState().replaceEntry({
@@ -6837,9 +6853,9 @@ export function useAgentStream(
                         return callState === 'fulfilled' || (!a.parentToolCallId && callState === 'unknown')
                     })
                 for (const subAgent of detachedAsyncSubAgents) {
-                    let childRaw: ConversationEntry[]
+                    let childRaw: readonly ConversationEntry[]
                     try {
-                        childRaw = await ensureSessionLoadedStrict(subAgent.sessionId)
+                        childRaw = await ensureSessionSnapshot(subAgent.sessionId, true)
                     } catch {
                         continue
                     }
@@ -6921,6 +6937,8 @@ export function useAgentStream(
                 let runSucceeded = false
                 let hasError = false
                 let lastErrorMessage: string | undefined
+                const isCurrentFlight = () => rt.runs.get(boundSessionId)?.flightToken === token &&
+                    !rt.deletedSessionIds.has(boundSessionId)
                 try {
                     for await (const event of service.streamChat({
                         prepared,
@@ -6993,16 +7011,17 @@ export function useAgentStream(
                             hasError = true
                             lastErrorMessage = event.message
                         }
-                        if (
-                            rt.runs.get(boundSessionId)?.flightToken !== token ||
-                            rt.deletedSessionIds.has(boundSessionId)
-                        ) break
+                        if (!isCurrentFlight()) break
                         if (pendingUser && event.type === 'agent-start') clearPendingInitialPrompt(pendingUser)
-                        void getHostBridge()?.SessionBroadcastStreamEvent(
-                            boundSessionId,
-                            boundRunId,
-                            prepareStreamEventForBroadcast(event),
+                        const publishing = broadcastStreamEvent(
+                            boundSessionId, boundRunId, prepareStreamEventForBroadcast(event), isCurrentFlight,
                         )
+                        const applyResult = adapter.apply(event)
+                        botReplyTracker?.refreshIfViewing()
+                        scheduleFromUrgency(applyResult.urgency)
+                        if (publishing) {
+                            flight.terminal = { delivery: publishing, succeeded: !hasError, errorMessage: lastErrorMessage }
+                        }
                         const nextBroadcastStatus = mapEventToBroadcastStatus(event)
                         if (nextBroadcastStatus && nextBroadcastStatus !== currentBroadcastStatus) {
                             currentBroadcastStatus = nextBroadcastStatus
@@ -7013,9 +7032,6 @@ export function useAgentStream(
                                 '',
                             )
                         }
-                        const applyResult = adapter.apply(event)
-                        botReplyTracker?.refreshIfViewing()
-                        scheduleFromUrgency(applyResult.urgency)
                         const currentFlight = rt.runs.get(boundSessionId)
                         if (currentFlight && currentFlight.flightToken === token) {
                             currentFlight.runStatus = mapRunStatus(event, currentFlight.runStatus)
@@ -7108,11 +7124,11 @@ export function useAgentStream(
                             !isBotTarget ||
                             (botReplyTracker
                                 ? botReplyTracker.hasUnreadReply(
-                                      useMessageStore.getState().getEntries(boundSessionId),
+                                      useMessageStore.getState().getEntriesSnapshot(boundSessionId),
                                   )
                                 : hasNewVisibleBotReply(
                                       new Map(),
-                                      useMessageStore.getState().getEntries(boundSessionId),
+                                      useMessageStore.getState().getEntriesSnapshot(boundSessionId),
                                   ))
                         if (session && hasNewBotDialogContent) {
                             if (isBotTarget && hasError) {
@@ -7126,12 +7142,13 @@ export function useAgentStream(
                             }
                         }
                     }
-                    void getHostBridge()?.SessionBroadcastRunStatus(
-                        boundSessionId,
-                        'idle',
-                        boundRunId,
-                        '',
-                    )
+                    // Drain the generator (and release its service token) before waiting for the mirror.
+                    if (flight.terminal) {
+                        await abortable(flight.terminal.delivery, ac.signal).catch(() => {})
+                    }
+                    if (isCurrentFlight()) {
+                        void getHostBridge()?.SessionBroadcastRunStatus(boundSessionId, 'idle', boundRunId, '')
+                    }
                     if (!isSilentInternalTurn && !isDeleted && !ac.signal.aborted && runSucceeded && boundSessionId) {
                         const session = useSessionStore.getState().sessions.find((s) => s.id === boundSessionId)
                         const title = session?.title || ''
@@ -7436,9 +7453,9 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
                     (isBrowserEnvironment() && isRemoteSessionRunActive(sessionId)) ||
                     !useSessionStore.getState().sessions.some((s) => s.id === sessionId)
 
-                await ensureSessionLoaded(sessionId)
+                await ensureSessionSnapshot(sessionId)
                 if (isResumeCancelled()) return null
-                const rawEntries = useMessageStore.getState().getEntries(sessionId)
+                const rawEntries = useMessageStore.getState().getEntriesSnapshot(sessionId)
                 if (initialPromptRetry && !pendingInitialPromptUsers(session, rawEntries, initialPromptRetry)) return null
                 const candidateSubAgents = useSubAgentStore.getState().agents.filter(
                     (a) =>
@@ -7468,9 +7485,9 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
                 // manual resume semantics for aborted sync subagents).
                 const unfinishedSubAgents: SubAgentRecord[] = []
                 for (const subAgent of candidateSubAgents) {
-                    let childRaw: ConversationEntry[]
+                    let childRaw: readonly ConversationEntry[]
                     try {
-                        childRaw = await ensureSessionLoadedStrict(subAgent.sessionId)
+                        childRaw = await ensureSessionSnapshot(subAgent.sessionId, true)
                     } catch {
                         continue
                     }
@@ -7498,7 +7515,7 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
                     return null
                 }
 
-                const refreshedEntries = useMessageStore.getState().getEntries(sessionId)
+                const refreshedEntries = useMessageStore.getState().getEntriesSnapshot(sessionId)
                 const cleanedRefreshed = cleanUnfinishedEntries(refreshedEntries)
                 if (cleanedRefreshed.length !== refreshedEntries.length || cleanedRefreshed.some((e, i) => e !== refreshedEntries[i])) {
                     useMessageStore.getState().replaceSessionEntries(sessionId, cleanedRefreshed, { historyMutation: 'truncate' })
@@ -7698,7 +7715,7 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
                         )
                         const resolveFreshResumableSubAgent = (
                             candidate: SubAgentRecord,
-                        ): { record: SubAgentRecord; entries: ConversationEntry[] } | null => {
+                        ): { record: SubAgentRecord; entries: readonly ConversationEntry[] } | null => {
                             const latest = useSubAgentStore
                                 .getState()
                                 .agents.find((a) => a.id === candidate.id)
@@ -7723,7 +7740,7 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
                             }
                             const childEntries = useMessageStore
                                 .getState()
-                                .getEntries(latest.sessionId)
+                                .getEntriesSnapshot(latest.sessionId)
                             if (
                                 !isManualAbortedSync &&
                                 !isSubAgentUnfinished(latest, childEntries)
@@ -7842,9 +7859,9 @@ function applyTurnPauseDelta(entries: readonly ConversationEntry[]): Conversatio
                 (isBrowserEnvironment() && isRemoteSessionRunActive(sessionId)) ||
                 !useSessionStore.getState().sessions.some((s) => s.id === sessionId)
 
-            await ensureSessionLoaded(sessionId)
+            await ensureSessionSnapshot(sessionId)
             if (isRetryCancelled()) return null
-            const rawEntries = useMessageStore.getState().getEntries(sessionId)
+            const rawEntries = useMessageStore.getState().getEntriesSnapshot(sessionId)
             if (rawEntries.length === 0) return null
 
             // Find the last user entry index in rawEntries

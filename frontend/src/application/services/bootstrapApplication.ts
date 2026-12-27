@@ -403,7 +403,7 @@ export async function bootstrapApplication(): Promise<void> {
                         if (isRunning) pendingRunReads.add(sessionId)
                         if (!isRunning) {
                             await reloadSessionFromDisk(sessionId)
-                        } else if (useMessageStore.getState().getEntries(sessionId).length === 0) {
+                        } else if (useMessageStore.getState().getEntriesSnapshot(sessionId).length === 0) {
                             await hydrateEmptySessionFromDisk(sessionId)
                         }
                     }

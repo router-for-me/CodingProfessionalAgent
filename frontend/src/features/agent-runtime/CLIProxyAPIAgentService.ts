@@ -21,6 +21,7 @@ import {
 } from './agent/agentLoop'
 import { ApprovalController } from './agent/approvals'
 import type { AgentRunEvent, AgentTool } from './agent/types'
+import { hasLargeContent, isLargeHistory, visitContentBatches, visitHistoryBatches } from './session/historySnapshots'
 import { RunScopedModelInvoker } from './agent/isolatedModelInvoker'
 import {
     compactConversation,
@@ -812,7 +813,42 @@ export function sanitizeEvent(
     event: AgentRunEvent,
     secrets: readonly string[] = [],
 ): AgentRunEvent {
-    const cloned = deepCloneData(event) as AgentRunEvent
+    return redactClonedEvent(deepCloneData(event), secrets)
+}
+
+/** Keep one clone graph across batches, then apply the same schema-aware redaction before yielding. */
+export function sanitizeStreamEvent(
+    event: AgentRunEvent,
+    secrets: readonly string[],
+    signal?: AbortSignal,
+): AgentRunEvent | Promise<AgentRunEvent> {
+    if (event.type !== 'agent-end' || !event.entries || !isLargeHistory(event.entries)) {
+        return sanitizeEvent(event, secrets)
+    }
+    const copy: ConversationEntry[] = []
+    const seen = new WeakMap<object, unknown>()
+    seen.set(event.entries, copy)
+    const cloned = deepCloneData(event, seen)
+    const isCurrent = () => !signal?.aborted
+    return visitHistoryBatches(event.entries, async (batch) => {
+        for (const entry of batch) {
+            if (hasLargeContent(entry) && !seen.has(entry.content)) {
+                const blocks: unknown[] = []
+                seen.set(entry.content, blocks)
+                await visitContentBatches(entry.content, (slice) => {
+                    for (const block of slice) blocks.push(deepCloneData(block, seen))
+                }, isCurrent)
+                throwIfAborted(signal)
+            }
+            copy.push(deepCloneData(entry, seen))
+        }
+    }, isCurrent).then(() => {
+        throwIfAborted(signal)
+        return redactClonedEvent(cloned, secrets)
+    })
+}
+
+function redactClonedEvent(cloned: AgentRunEvent, secrets: readonly string[]): AgentRunEvent {
     switch (cloned.type) {
         case 'error':
             cloned.message = redactSecrets(cloned.message, secrets)
@@ -2252,7 +2288,24 @@ export class CLIProxyAPIAgentService implements AgentService {
             )
             for await (const event of iterable) {
                 // Sanitize after coalescing so skipped cumulative snapshots are never cloned.
-                yield this.sanitizeOutgoing(event, prepared.apiKey)
+                const sanitized = sanitizeStreamEvent(event, [prepared.apiKey], controller.signal)
+                if (!(sanitized instanceof Promise)) {
+                    yield sanitized
+                    continue
+                }
+                // Only detached terminal work remains. A cancelled copy must not block a new owner.
+                const release = () => this.releaseActive(token)
+                controller.signal.addEventListener('abort', release, { once: true })
+                try {
+                    const terminal = await sanitized
+                    if (controller.signal.aborted) return
+                    yield terminal
+                } catch (error) {
+                    if (controller.signal.aborted) return
+                    throw error
+                } finally {
+                    controller.signal.removeEventListener('abort', release)
+                }
             }
         } catch (error) {
             const message = redactSecrets(
@@ -2704,7 +2757,22 @@ export class CLIProxyAPIAgentService implements AgentService {
                 this.streamUpdateIntervalMs,
             )
             for await (const event of iterable) {
-                yield this.sanitizeOutgoing(event, prepared.apiKey)
+                const sanitized = sanitizeStreamEvent(event, [prepared.apiKey], controller.signal)
+                if (!(sanitized instanceof Promise)) {
+                    yield sanitized
+                    continue
+                }
+                let terminal: AgentRunEvent
+                try {
+                    terminal = await sanitized
+                } catch (error) {
+                    if (controller.signal.aborted && event.type === 'agent-end') {
+                        // Child runs have no separate idle broadcast. Close both adapters without a partial snapshot.
+                        yield { type: 'agent-end', sessionId: request.sessionId, runId: request.runId }
+                    }
+                    throw error
+                }
+                yield terminal
             }
         } finally {
             unlink()

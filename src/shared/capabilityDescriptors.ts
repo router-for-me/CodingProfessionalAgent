@@ -89,6 +89,7 @@ export const RENDERER_CAPABILITY_DESCRIPTORS: readonly RendererCapabilityDescrip
     // Sessions
     { name: 'SessionGet', method: 'session:get', capability: 'sessions.read' },
     { name: 'SessionSet', method: 'session:set', capability: 'sessions.write' },
+    { name: 'SessionSetDelta', method: 'session:setDelta', capability: 'sessions.write' },
     { name: 'SessionGetSystemPrompt', method: 'session:getSystemPrompt', capability: 'sessions.read' },
     { name: 'SessionSetSystemPrompt', method: 'session:setSystemPrompt', capability: 'sessions.write' },
     { name: 'SessionDelete', method: 'session:delete', capability: 'sessions.write' },
@@ -98,6 +99,7 @@ export const RENDERER_CAPABILITY_DESCRIPTORS: readonly RendererCapabilityDescrip
     { name: 'SessionSetMeta', method: 'session:setMeta', capability: 'sessions.write' },
     { name: 'SessionBroadcastRunStatus', method: 'session:broadcastRunStatus', capability: 'sessions.manage' },
     { name: 'SessionBroadcastStreamEvent', method: 'session:broadcastStreamEvent', capability: 'sessions.manage' },
+    { name: 'SessionBroadcastStreamSnapshot', method: 'session:broadcastStreamSnapshot', capability: 'sessions.manage' },
     { name: 'SessionBroadcastSubAgentState', method: 'session:broadcastSubAgentState', capability: 'sessions.manage' },
     { name: 'SessionUpdateSubAgent', method: 'session:updateSubAgent', capability: 'sessions.write' },
     { name: 'SessionClearSubAgents', method: 'session:clearSubAgents', capability: 'sessions.write' },

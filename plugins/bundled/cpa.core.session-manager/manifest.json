@@ -33,6 +33,7 @@
         "rpc": [
             "session:get",
             "session:set",
+            "session:setDelta",
             "session:getSystemPrompt",
             "session:setSystemPrompt",
             "session:delete",
@@ -42,6 +43,7 @@
             "session:setMeta",
             "session:broadcastRunStatus",
             "session:broadcastStreamEvent",
+            "session:broadcastStreamSnapshot",
             "session:broadcastSubAgentState",
             "session:updateSubAgent",
             "session:clearSubAgents",

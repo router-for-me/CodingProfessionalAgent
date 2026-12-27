@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { TOOL_REJECTED_MESSAGE } from '../agent/approvals'
 import type { AgentRunEvent } from '../agent/types'
 import type {
@@ -47,6 +47,26 @@ describe('createAgentEventAdapter', () => {
     __resetToolOverlayStoreForTests()
     __resetCompactionOverlayStoreForTests()
   })
+
+    it('reads run and tool history without cloning or replacing the unchanged prefix', () => {
+        const store = useMessageStore.getState()
+        store.appendEntry(baseAssistant({ id: 'old', sessionId: 's' }))
+        const original = useMessageStore.getState().entriesBySession.s[0]
+        const getEntries = vi.fn(store.getEntries)
+        const adapter = createAgentEventAdapter({ ...store, getEntries })
+        const scope = { sessionId: 's', runId: 'run' }
+        adapter.apply({ type: 'agent-start', ...scope })
+        const entry = baseAssistant({ id: 'a', sessionId: 's', status: 'done', stopReason: 'toolUse',
+            content: [{ type: 'toolCall', id: 'c', name: 'read', arguments: {} }] })
+        adapter.apply({ type: 'assistant-end', ...scope, entry })
+        adapter.apply({ type: 'tool-end', ...scope, toolCallId: 'c', toolName: 'read',
+            result: { content: [{ type: 'text', text: 'ok' }] }, isError: false })
+        const current = useMessageStore.getState().entriesBySession.s
+        expect(current).toHaveLength(3)
+        adapter.apply({ type: 'agent-end', ...scope, entries: [...current] })
+        expect(getEntries).not.toHaveBeenCalled()
+        expect(useMessageStore.getState().entriesBySession.s[0]).toBe(original)
+    })
 
     it('merges background display updates into the owned parent, never standalone nested results', () => {
         const adapter = createAgentEventAdapter(useMessageStore)

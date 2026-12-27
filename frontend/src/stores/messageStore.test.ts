@@ -73,6 +73,71 @@ describe('messageStore canonical entries', () => {
     useMessageStore.getState().clearHydrateDiagnostics()
   })
 
+    it('shares immutable history across tail changes without freezing caller data', () => {
+        const store = useMessageStore.getState()
+        const args = { nested: [{ value: 'original' }] }
+        const head = assistant({
+            id: 'a1', sessionId: 's',
+            content: [{ type: 'toolCall', id: 'c', name: 'read', arguments: args }],
+        })
+        const tail = assistant({ id: 'a2', sessionId: 's' })
+        store.replaceSessionEntries('s', [Object.freeze(head), tail])
+        const first = store.getEntriesSnapshot('s')
+        expect(store.getEntriesSnapshot('s')).toBe(first)
+        expect(store.getEntriesSnapshot('missing')).toBe(store.getEntriesSnapshot('missing'))
+        expect(Object.isFrozen(first)).toBe(true)
+        const block = (first[0] as AssistantEntry).content[0]
+        if (block.type !== 'toolCall') throw new Error('missing tool call')
+        const nested = (block.arguments as typeof args).nested
+        expect(() => { nested[0].value = 'mutated' }).toThrow()
+        args.nested[0].value = 'caller'
+        expect(nested[0].value).toBe('original')
+
+        store.replaceEntry({ ...tail, status: 'done', stopReason: 'stop' })
+        const next = store.getEntriesSnapshot('s')
+        expect(next).not.toBe(first)
+        expect(next[0]).toBe(first[0])
+        expect(next[1]).not.toBe(first[1])
+        const copy = store.getEntries('s')
+        ;(copy[1] as AssistantEntry).content.push({ type: 'text', text: 'edit' })
+        store.replaceSessionEntries('s', copy)
+        expect(store.getEntriesSnapshot('s')[0]).toBe(first[0])
+        expect((next[1] as AssistantEntry).content).toHaveLength(1)
+        expect((store.getEntriesSnapshot('s')[1] as AssistantEntry).content).toHaveLength(2)
+    })
+
+    it('can compare a copied cyclic tool payload when appending to a snapshot', () => {
+        const store = useMessageStore.getState()
+        const args: Record<string, unknown> = { path: 'initial' }
+        args.self = args
+        const head = assistant({ id: 'task', sessionId: 's',
+            content: [{ type: 'toolCall', id: 'call', name: 'read', arguments: args }] })
+        store.appendEntry(head)
+        const first = store.getEntriesSnapshot('s')[0]
+        store.replaceSessionEntries('s', [head, toolResult({ id: 'res', sessionId: 's', toolCallId: 'call' })])
+        expect(store.getEntriesSnapshot('s')[0]).toBe(first)
+        args.path = 'changed'
+        store.replaceSessionEntries('s', [head])
+        expect(store.getEntriesSnapshot('s')[0]).not.toBe(first)
+    })
+
+    it('isolates nested blocks of hydrated snapshots from the original data', () => {
+        const store = useMessageStore.getState()
+        const entry = user({ id: 'u', sessionId: 's' })
+        const args = { path: 'original' }
+        store.hydrate({ s: [entry, {
+            role: 'assistant', id: 'legacy', parts: [{ type: 'tool_call', id: 'c', name: 'read', args }],
+        }] })
+        args.path = 'changed'
+        expect(store.getEntriesSnapshot('s')[1]).toMatchObject({
+            content: [{ type: 'toolCall', arguments: { path: 'original' } }],
+        })
+        const snapshot = store.getEntriesSnapshot('s')[0] as UserEntry
+        expect(Object.isFrozen(snapshot.content[0])).toBe(true)
+        entry.content[0] = { type: 'text', text: 'edit' }
+        expect(snapshot.content).toEqual([{ type: 'text', text: 'hi' }])
+    })
+
   it('appends entries with defensive deep copy', () => {
     const entry = assistant({
       id: 'a1',

@@ -10,8 +10,7 @@ import { useSubAgentStore } from '@/stores/subAgentStore'
 import { useResumePromptStore } from '@/stores/resumePromptStore'
 import { useWorktreeSetupStore } from '@/stores/worktreeSetupStore'
 import {
-  ensureSessionLoaded,
-  ensureSessionLoadedStrict,
+  ensureSessionSnapshot,
   loadSessionData,
   loadSessionEntries,
   saveSessionData,
@@ -255,7 +254,7 @@ export async function scanUnfinishedTasks(): Promise<ScanResult> {
       if (activeRunningSessionIds.has(sessionId) || hasWorktreeError(sessionId)) {
         continue
       }
-      const inMemory = useMessageStore.getState().getEntries(sessionId)
+      const inMemory = useMessageStore.getState().getEntriesSnapshot(sessionId)
       if (inMemory && inMemory.length > 0) {
         if (isSessionUnfinished(inMemory)) {
           unfinishedSessionIds.push(sessionId)
@@ -305,7 +304,7 @@ export async function scanUnfinishedTasks(): Promise<ScanResult> {
       if (activeRunningSessionIds.has(sessionId) || hasWorktreeError(sessionId)) {
         continue
       }
-      const inMemory = useMessageStore.getState().getEntries(sessionId)
+      const inMemory = useMessageStore.getState().getEntriesSnapshot(sessionId)
       if (inMemory && inMemory.length > 0) {
         if (isSessionUnfinished(inMemory)) {
           unfinishedSessionIds.push(sessionId)
@@ -395,7 +394,7 @@ export async function scanUnfinishedTasks(): Promise<ScanResult> {
 
     try {
       const inMemoryParent = sa.parentSessionId
-        ? useMessageStore.getState().getEntries(sa.parentSessionId)
+        ? useMessageStore.getState().getEntriesSnapshot(sa.parentSessionId)
         : undefined
       const parentEntries =
         inMemoryParent && inMemoryParent.length > 0
@@ -425,7 +424,7 @@ export async function scanUnfinishedTasks(): Promise<ScanResult> {
         continue
       }
 
-      const inMemoryChild = useMessageStore.getState().getEntries(sa.sessionId)
+      const inMemoryChild = useMessageStore.getState().getEntriesSnapshot(sa.sessionId)
       const childEntries =
         inMemoryChild && inMemoryChild.length > 0
           ? inMemoryChild
@@ -466,7 +465,7 @@ export async function scanUnfinishedTasks(): Promise<ScanResult> {
           const alreadyDelivered =
             hasParentAlreadyReceivedSubAgentCallback(parentEntries, turnDeliveryId) ||
             hasParentAlreadyReceivedSubAgentCallback(
-              useMessageStore.getState().getEntries(sa.parentSessionId),
+              useMessageStore.getState().getEntriesSnapshot(sa.parentSessionId),
               turnDeliveryId,
             )
           if (!alreadyDelivered) {
@@ -552,7 +551,7 @@ export async function scanUnfinishedTasks(): Promise<ScanResult> {
           const alreadyDelivered =
             hasParentAlreadyReceivedSubAgentCallback(parentEntries, turnDeliveryId) ||
             hasParentAlreadyReceivedSubAgentCallback(
-              useMessageStore.getState().getEntries(sa.parentSessionId),
+              useMessageStore.getState().getEntriesSnapshot(sa.parentSessionId),
               turnDeliveryId,
             )
           if (!alreadyDelivered) {
@@ -877,7 +876,7 @@ export function useAutoResume(
           const sa = useSubAgentStore.getState().agents.find((a) => a.id === subAgentId)
           if (!sa || sa.startHookState === 'rejected') continue
           try {
-            const loadedChildEntries = await ensureSessionLoadedStrict(sa.sessionId)
+            const loadedChildEntries = await ensureSessionSnapshot(sa.sessionId, true)
             if (isSubAgentUnfinished(sa, loadedChildEntries)) {
               verifiedSubAgentIds.push(subAgentId)
             }
@@ -973,8 +972,8 @@ export function useAutoResume(
 
         // 1. Mark unfinished non-Bot sessions as aborted
         for (const sessionId of promptSessionIds) {
-          await ensureSessionLoaded(sessionId)
-          const entries = useMessageStore.getState().getEntries(sessionId)
+          await ensureSessionSnapshot(sessionId)
+          const entries = useMessageStore.getState().getEntriesSnapshot(sessionId)
           if (entries.length === 0) continue
           const last = entries[entries.length - 1]
           if (last && last.kind === 'assistant') {

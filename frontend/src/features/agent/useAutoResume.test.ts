@@ -1195,12 +1195,17 @@ describe('useAutoResume', () => {
     } as any)
 
     const { scanUnfinishedTasks } = await import('./useAutoResume')
-    const result = await scanUnfinishedTasks()
-
-    expect(findUnfinishedSpy).toHaveBeenCalledTimes(1)
-    expect(sessionGetSpy).not.toHaveBeenCalled()
-    expect(result.unfinishedSessionIds).toEqual(['s-unfinished'])
-    expect(result.totalCount).toBe(1)
+    const copy = vi.spyOn(useMessageStore.getState(), 'getEntries')
+    try {
+        const result = await scanUnfinishedTasks()
+        expect(copy).not.toHaveBeenCalled()
+        expect(findUnfinishedSpy).toHaveBeenCalledTimes(1)
+        expect(sessionGetSpy).not.toHaveBeenCalled()
+        expect(result.unfinishedSessionIds).toEqual(['s-unfinished'])
+        expect(result.totalCount).toBe(1)
+    } finally {
+        copy.mockRestore()
+    }
   })
 
   it('falls back to SessionGet only for fallbackSessionIds and loads activeSubAgents returned by fast scan', async () => {

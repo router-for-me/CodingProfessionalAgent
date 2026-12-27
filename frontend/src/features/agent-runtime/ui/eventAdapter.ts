@@ -49,6 +49,7 @@ export interface ConversationStoreActions {
   replaceEntry: (entry: ConversationEntry) => void
   removeEntry: (sessionId: string, entryId: string) => void
   getEntries: (sessionId: string) => ConversationEntry[]
+  getEntriesSnapshot?: (sessionId: string) => readonly ConversationEntry[]
   replaceSessionEntries: (
     sessionId: string,
     entries: readonly ConversationEntry[],
@@ -361,6 +362,10 @@ function entrySessionMismatch(
   return Boolean(entry && entry.sessionId !== sessionId)
 }
 
+function readEntries(actions: ConversationStoreActions, sessionId: string): readonly ConversationEntry[] {
+    return actions.getEntriesSnapshot?.(sessionId) ?? actions.getEntries(sessionId)
+}
+
 function findToolResult(
   entries: readonly ConversationEntry[],
   toolCallId: string,
@@ -502,7 +507,7 @@ function reconcileAgentEnd(
 
       if (protectedIds.has(authEntry.id)) {
         const local = currentById.get(authEntry.id)
-        result.push(deepClone(local ?? authEntry))
+        result.push(local ?? deepClone(authEntry))
       } else {
         result.push(stampEntryCompletedAt(deepClone(authEntry)))
       }
@@ -518,7 +523,7 @@ function reconcileAgentEnd(
 
     const isExternalAddition = !baseIds.has(entry.id) && !ownedIds.has(entry.id)
     if (isExternalAddition) {
-      result.push(deepClone(entry))
+      result.push(entry)
       seen.add(entry.id)
       continue
     }
@@ -544,7 +549,7 @@ function reconcileAgentEnd(
 
     if (protectedIds.has(authEntry.id)) {
       const local = currentById.get(authEntry.id)
-      result.push(deepClone(local ?? authEntry))
+      result.push(local ?? deepClone(authEntry))
     } else {
       result.push(stampEntryCompletedAt(deepClone(authEntry)))
     }
@@ -612,7 +617,7 @@ function flushPendingToolResults(
   meta: SessionRunMeta,
 ): boolean {
   if (meta.pendingToolResults.size === 0) return false
-  let list = actions.getEntries(sessionId)
+  let list = readEntries(actions, sessionId)
   let changed = false
   // Map iteration is insertion/source order (first normalized id wins).
   for (const buffered of meta.pendingToolResults.values()) {
@@ -640,6 +645,7 @@ export function createAgentEventAdapter(
 ): {
   apply: (event: AgentRunEvent) => ApplyAgentEventResult
   getActiveRunId: (sessionId: string) => string | null
+  releaseIdleRun: (sessionId: string, runId: string) => void
   getOverlayStore: () => ToolOverlayStore
   reset: () => void
   dispose: () => void
@@ -703,7 +709,7 @@ export function createAgentEventAdapter(
       if (registry.terminalPendingBySession.get(sessionId) === active) {
         registry.terminalPendingBySession.delete(sessionId)
       }
-      const existing = actionsOf().getEntries(sessionId)
+      const existing = readEntries(actionsOf(), sessionId)
       registry.runMetaBySession.set(sessionId, {
         runId,
         baseIds: new Set(existing.map((e) => e.id)),
@@ -713,6 +719,14 @@ export function createAgentEventAdapter(
       return true
     }
     return false
+  }
+
+  const finishRun = (sessionId: string, runId: string): void => {
+    registry.activeRunBySession.set(sessionId, null)
+    registry.terminalPendingBySession.delete(sessionId)
+    registry.endedRuns.set(sessionId, runId)
+    registry.runMetaBySession.delete(sessionId)
+    setCompacting(sessionId, false)
   }
 
   const markOwned = (sessionId: string, entryId: string): void => {
@@ -748,7 +762,7 @@ export function createAgentEventAdapter(
         }
 
         const baseIds = new Set(
-          actions.getEntries(sessionId).map((entry) => entry.id),
+          readEntries(actions, sessionId).map((entry) => entry.id),
         )
         registry.activeRunBySession.set(sessionId, runId)
         registry.terminalPendingBySession.delete(sessionId)
@@ -791,11 +805,7 @@ export function createAgentEventAdapter(
             entrySessionMismatch(entry, sessionId),
           )
           if (mismatched) {
-            registry.activeRunBySession.set(sessionId, null)
-            registry.terminalPendingBySession.delete(sessionId)
-            registry.endedRuns.set(sessionId, runId)
-            registry.runMetaBySession.delete(sessionId)
-            setCompacting(sessionId, false)
+            finishRun(sessionId, runId)
             return {
               changed: false,
               urgency: 'none',
@@ -805,24 +815,20 @@ export function createAgentEventAdapter(
 
           // Authoritative snapshot owns tool results; drop any pending buffer.
           meta?.pendingToolResults.clear()
-          const current = actions.getEntries(sessionId)
+          const current = readEntries(actions, sessionId)
           const merged = reconcileAgentEnd(current, event.entries, meta)
           actions.replaceSessionEntries(sessionId, merged)
           changed = true
         } else if (meta && meta.pendingToolResults.size > 0) {
           // Terminal-pending agent-end without entries: flush buffered tools
           // in source order when an owning assistant exists; otherwise drop.
-          const list = actions.getEntries(sessionId)
+          const list = readEntries(actions, sessionId)
           const hasAssistant = list.some((entry) => entry.kind === 'assistant')
           if (hasAssistant) {
             changed = flushPendingToolResults(actions, sessionId, meta) || changed
           } else {
             meta.pendingToolResults.clear()
-            registry.activeRunBySession.set(sessionId, null)
-            registry.terminalPendingBySession.delete(sessionId)
-            registry.endedRuns.set(sessionId, runId)
-            registry.runMetaBySession.delete(sessionId)
-            setCompacting(sessionId, false)
+            finishRun(sessionId, runId)
             return {
               changed: false,
               urgency: 'none',
@@ -831,11 +837,7 @@ export function createAgentEventAdapter(
           }
         }
 
-        registry.activeRunBySession.set(sessionId, null)
-        registry.terminalPendingBySession.delete(sessionId)
-        registry.endedRuns.set(sessionId, runId)
-        registry.runMetaBySession.delete(sessionId)
-        setCompacting(sessionId, false)
+        finishRun(sessionId, runId)
         return changed
           ? { changed: true, urgency: 'immediate' }
           : NO_CHANGE
@@ -853,7 +855,7 @@ export function createAgentEventAdapter(
 
       case 'user-entry': {
         if (event.entry) {
-          const existing = actions.getEntries(sessionId)
+          const existing = readEntries(actions, sessionId)
           const existingIndex = existing.findIndex((e) => e.id === event.entry!.id)
           if (existingIndex === -1) {
             actions.appendEntry(deepClone(event.entry) as UserEntry)
@@ -937,7 +939,7 @@ export function createAgentEventAdapter(
         const meta = registry.runMetaBySession.get(sessionId)
         let changed = true
         if (meta && meta.pendingToolResults.size > 0) {
-          let list = actions.getEntries(sessionId)
+          let list = readEntries(actions, sessionId)
           const flushedNormIds: string[] = []
           for (const [normId, buffered] of meta.pendingToolResults) {
             if (!assistantHasToolCall(entry, buffered.toolCallId)) {
@@ -1012,7 +1014,7 @@ export function createAgentEventAdapter(
 
       case 'tool-display-update': {
         if (!canAcceptRunEvent(sessionId, runId)) return NO_CHANGE
-        const existing = findToolResult(actions.getEntries(sessionId), event.toolCallId)
+        const existing = findToolResult(readEntries(actions, sessionId), event.toolCallId)
         if (!existing || !registry.runMetaBySession.get(sessionId)?.ownedIds.has(existing.id)) return NO_CHANGE
         actions.replaceEntry({ ...existing, displayMetadata: { ...existing.displayMetadata, ...deepClone(event.displayMetadata) } })
         return { changed: true, urgency: 'debounce' }
@@ -1029,7 +1031,7 @@ export function createAgentEventAdapter(
           }
         }
 
-        const list = actions.getEntries(sessionId)
+        const list = readEntries(actions, sessionId)
         const knownIds = collectKnownToolCallIds(list)
         const normCallId = normalizeToolCallId(event.toolCallId)
         if (!knownIds.has(normCallId)) {
@@ -1110,8 +1112,7 @@ export function createAgentEventAdapter(
             diagnostic: 'compaction-end entry sessionId mismatch',
           }
         }
-        const existing = actions
-          .getEntries(sessionId)
+        const existing = readEntries(actions, sessionId)
           .find(
             (entry) =>
               entry.kind === 'compaction' && entry.id === event.entry!.id,
@@ -1158,6 +1159,12 @@ export function createAgentEventAdapter(
     apply,
     getActiveRunId: (sessionId: string) =>
       registry.activeRunBySession.get(sessionId) ?? null,
+    releaseIdleRun: (sessionId, runId) => {
+      // Error/abort may announce idle before agent-end and already allow a successor.
+      if (!isActive(sessionId, runId) || isTerminalPending(sessionId, runId)) return
+      finishRun(sessionId, runId)
+      overlayStore.getState().clearSession(sessionId)
+    },
     getOverlayStore: () => overlayStore,
     reset,
     dispose: reset,

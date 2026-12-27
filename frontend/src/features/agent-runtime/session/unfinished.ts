@@ -110,6 +110,11 @@ export function isSessionUnfinished(
   return false
 }
 
+export function hasUnfinishedSubAgent(agents: readonly SubAgentRecord[], parentSessionId: string): boolean {
+    return agents.some((agent) => agent.parentSessionId === parentSessionId &&
+        (agent.status === 'running' || agent.status === 'queued'))
+}
+
 /**
  * Returns true if the conversation ended abruptly or was interrupted by the user (e.g. stop button),
  * making it resumable from the last valid turn/tool state.
@@ -124,16 +129,7 @@ export function isSessionResumable(
   }
 
   // Check if there are unfinished subagents for this parent session
-  if (subAgents && parentSessionId) {
-    const hasUnfinishedSubAgent = subAgents.some(
-      (a) =>
-        a.parentSessionId === parentSessionId &&
-        (a.status === 'running' || a.status === 'queued'),
-    )
-    if (hasUnfinishedSubAgent) {
-      return true
-    }
-  }
+  if (subAgents && parentSessionId && hasUnfinishedSubAgent(subAgents, parentSessionId)) return true
 
   // Find the last non-compaction entry
   let lastIndex = entries.length - 1

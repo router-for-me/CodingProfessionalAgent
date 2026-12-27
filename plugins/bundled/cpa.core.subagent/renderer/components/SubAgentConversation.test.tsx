@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import type { SubAgentRecord } from '@cpa/plugin-api'
 
+const readHistory = vi.hoisted(() => ({ getEntriesSnapshot: vi.fn(() => []), getEntries: vi.fn(() => []) }))
 const pluginMessageHostCalls: Array<Record<string, unknown>> = []
 
 vi.mock('@cpa/plugin-ui', async () => {
@@ -28,7 +29,7 @@ vi.mock('@cpa/plugin-ui', async () => {
     useHostServices: () => ({
       chatMessages: {
         ensureSessionLoaded: vi.fn(),
-        getEntries: () => [],
+        ...readHistory,
         subscribeMessages: () => () => {},
       },
       models: {
@@ -504,6 +505,8 @@ describe('SubAgentConversation follow-up messages', () => {
   })
 
   it('renders anomaly alert badges in the conversation header when slow steps or repeated tool errors occur', () => {
+    readHistory.getEntriesSnapshot.mockClear()
+    readHistory.getEntries.mockClear()
     ;(globalThis as any).__subagentTestMessages = [
       {
         kind: 'message',
@@ -533,6 +536,8 @@ describe('SubAgentConversation follow-up messages', () => {
       />,
     )
 
+    expect(readHistory.getEntriesSnapshot).toHaveBeenCalledWith('ag-1')
+    expect(readHistory.getEntries).not.toHaveBeenCalled()
     expect(screen.getByTestId('subagent-anomaly-badges')).toBeInTheDocument()
     expect(screen.getByTestId('subagent-anomaly-slow-step')).toHaveTextContent('3m 20s')
     expect(screen.getByTestId('subagent-anomaly-tool-errors')).toHaveTextContent('3 err')

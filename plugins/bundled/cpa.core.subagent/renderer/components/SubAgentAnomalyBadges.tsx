@@ -30,12 +30,8 @@ function readAgentHistory(
 ): readonly any[] {
     const chatMessages = services?.chatMessages
     if (!chatMessages || !sessionKey) return EMPTY_ITEMS
-    if (typeof chatMessages.getEntries === 'function') {
-        const entries = chatMessages.getEntries(sessionKey)
-        if (Array.isArray(entries) && entries.length > 0) {
-            return entries
-        }
-    }
+    const entries = chatMessages.getEntriesSnapshot?.(sessionKey) ?? chatMessages.getEntries?.(sessionKey)
+    if (Array.isArray(entries) && entries.length > 0) return entries
     if (typeof chatMessages.getDisplayMessages === 'function') {
         const display = chatMessages.getDisplayMessages(sessionKey)
         if (Array.isArray(display) && display.length > 0) {

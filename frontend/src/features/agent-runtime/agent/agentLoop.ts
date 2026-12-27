@@ -23,6 +23,7 @@ import {
     shouldCompact,
     type CompactionSettings,
 } from '../context/tokenEstimate'
+import { isHistorySnapshotEntry } from '../session/historySnapshots'
 import { codexCallId } from './toolCallId'
 import { ProtocolMiddlewarePipeline } from '@/plugins/protocol/ProtocolMiddlewarePipeline'
 import type {
@@ -1001,9 +1002,9 @@ export class AgentLoop {
             this.activeRunCacheState = runCacheState
         }
 
-        // Defensive clone of input entries — never mutate caller arrays/objects.
-        const stableEntries: ConversationEntry[] = input.entries.map((e) =>
-            snapshotClone(e),
+        // Own the list, but share store-owned immutable history. Other callers still get defensive copies.
+        const stableEntries = input.entries.map((entry) =>
+            isHistorySnapshotEntry(entry) ? entry : snapshotClone(entry),
         )
 
         const turnVisibility = input.turnVisibility
@@ -1111,7 +1112,8 @@ export class AgentLoop {
             yield {
                 type: 'agent-end',
                 ...scope,
-                entries: stableEntries.map((e) => snapshotClone(e)),
+                // The service immediately takes its own detached, redacted event snapshot.
+                entries: this.cloneStreamSnapshots ? stableEntries.map((e) => snapshotClone(e)) : stableEntries.slice(),
             }
         }.bind(this)
 
@@ -1198,7 +1200,8 @@ export class AgentLoop {
                 }
 
                 yield* this.executeToolBatch({
-                    toolCalls: pendingToolCalls.selected,
+                    // Resumed validators may normalize their input in place, never expose stored arguments.
+                    toolCalls: pendingToolCalls.selected.map((call) => snapshotClone(call)),
                     toolsByName,
                     nestedToolsByName,
                     requestApproval,
@@ -2648,8 +2651,12 @@ export class AgentLoop {
                             }
                             const update = withNested({ content: [] })
                             if (rawSink.isClosed()) {
-                                const entry = stableEntries.find((item) => item.kind === 'toolResult' && item.toolCallId === toolCallId) as ToolResultEntry | undefined
-                                if (entry) entry.displayMetadata = { ...entry.displayMetadata, ...update.displayMetadata }
+                                // Late nested updates must not mutate a terminal snapshot already being consumed.
+                                const index = stableEntries.findIndex((item) => item.kind === 'toolResult' && item.toolCallId === toolCallId)
+                                const entry = stableEntries[index]
+                                if (entry?.kind === 'toolResult') {
+                                    stableEntries[index] = { ...entry, displayMetadata: { ...entry.displayMetadata, ...update.displayMetadata } }
+                                }
                                 sink.push({ type: 'tool-display-update', ...scope, toolCallId, displayMetadata: update.displayMetadata ?? {} })
                             } else sink.push({ type: 'tool-update', ...scope, toolCallId, toolName, result: update })
                         }

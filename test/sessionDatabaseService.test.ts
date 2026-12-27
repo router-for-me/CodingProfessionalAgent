@@ -713,6 +713,308 @@ describe('SessionDatabaseService', () => {
       }
     }
 
+    it('matches full snapshots for append, final replacement, metadata, search and accounting', async () => {
+        const reference = new SessionDatabaseService(':memory:')
+        const id = 'delta-history'
+        const head = { id: 'head', sessionId: id, kind: 'user', createdAt: 10, text: '$first 历史' }
+        const answer = { id: 'a', sessionId: id, kind: 'assistant', createdAt: 11, text: 'partial', status: 'streaming', usage: { input: 2 } }
+        const prompt = { ...head, id: 'second', createdAt: 30, text: '$second' }
+        const tool = {
+            id: 'result', sessionId: id, kind: 'toolResult', toolCallId: 'call', createdAt: 32, text: 'not searchable',
+            isolatedModelInvocations: [{ id: 'invocation', model: 'model-x', parentToolCallId: 'call',
+                usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 } }],
+        }
+        const done = { ...answer, status: 'done', text: 'final 字符 Kelvin', usage: { input: 4, output: 3 }, completedAt: 25 }
+        const meta = { title: 'Initial', createdAt: 1, updatedAt: 100, projectId: 'project', speed: 'fast', modelId: 'm' }
+        try {
+            let entries: any[] = [head]
+            let revision = await service.set(id, { ...meta, entries })
+            expect(await reference.set(id, { ...meta, entries })).toBe(revision)
+            const compare = async (entryOffset: number, suffix: any[], extra: Record<string, unknown> = {}) => {
+                const baseLength = entries.length
+                const data = { ...meta, ...extra, expectedEntriesRevision: revision }
+                entries = [...entries.slice(0, entryOffset), ...suffix]
+                revision = await service.setDelta(id, { ...data, baseLength, entryOffset, entries: suffix })
+                expect(revision).toBe(await reference.set(id, { ...data, entries }))
+                expect(await service.get(id)).toEqual(await reference.get(id))
+                expect(await service.getMeta(id)).toEqual(await reference.getMeta(id))
+                for (const table of ['conversation_turns', 'skill_invocations', 'isolated_model_invocations']) {
+                    const read = (db: SessionDatabaseService) => db.getDb().prepare('SELECT * FROM ' + table + ' ORDER BY 1').all()
+                    expect(read(service)).toEqual(read(reference))
+                }
+            }
+            await compare(1, [answer])
+            expect(await service.search('partial')).toHaveLength(1)
+            await compare(1, [done, prompt, tool])
+            await compare(3, [{ ...tool, isolatedModelInvocations: [] }])
+            await compare(4, [], { title: 'Renamed', updatedAt: 120, subAgents: [{ id: 'worker', sessionId: 'child', parentSessionId: id, name: 'Worker', createdAt: 2, updatedAt: 3 }] })
+            await compare(4, [{ ...answer, id: 'a2', createdAt: 40 }], { projectId: 'another', modelId: 'other' })
+            await compare(4, [{ ...done, id: 'a2', createdAt: 40, completedAt: 45 }], { projectId: 'another', modelId: 'other' })
+            for (const query of ['历史', 'partial', 'kelvin', '字符', 'not searchable']) {
+                expect(await service.search(query)).toEqual(await reference.search(query))
+            }
+        } finally {
+            reference.close()
+        }
+    })
+
+    it('matches full saves for a hot and cold queued suffix including inserts, activation and accounting', async () => {
+        const reference = new SessionDatabaseService(':memory:')
+        const id = 'queued-tail'
+        const user = (key: string, createdAt: number) => ({ kind: 'user', id: key, sessionId: id, text: '$' + key, createdAt })
+        const assistant = (key: string, text: string, status = 'streaming') => ({
+            id: key, sessionId: id, kind: 'assistant', status, text, createdAt: 15, completedAt: 20,
+            model: key, usage: { input: 5, output: text.length, cost: { input: 0.1, output: 0.2 } },
+        })
+        const pending1 = { ...user('queue', 40), pendingStatus: 'queue' }
+        const pending2 = { ...user('steer', 41), pendingStatus: 'steer' }
+        const tool = { id: 'tool', sessionId: id, kind: 'toolResult', toolCallId: 'call', createdAt: 21,
+            isolatedModelInvocations: [{ id: 'inv', model: 'm', parentToolCallId: 'call',
+                usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 } }] }
+        const meta = { projectId: 'p', createdAt: 1, updatedAt: 91, speed: 'fast', modelId: 'base' }
+        let entries: any[] = [user('history', 1), user('active', 10), assistant('a', 'partial'), pending1, pending2]
+        try {
+            let revision = await service.set(id, { ...meta, entries })
+            expect(await reference.set(id, { ...meta, entries })).toBe(revision)
+            const check = async (entryOffset: number, ...suffix: any[]) => {
+                const baseLength = entries.length
+                const data = { ...meta, expectedEntriesRevision: revision }
+                entries = [...entries.slice(0, entryOffset), ...suffix]
+                revision = await service.setDelta(id, { ...data, entryOffset, baseLength, entries: suffix })
+                expect(revision).toBe(await reference.set(id, { ...data, entries }))
+                expect(await service.get(id)).toEqual(await reference.get(id))
+                expect(await service.getMeta(id)).toEqual(await reference.getMeta(id))
+                for (const table of ['conversation_turns', 'skill_invocations', 'isolated_model_invocations']) {
+                    const read = (db: SessionDatabaseService) => db.getDb().prepare('SELECT * FROM ' + table + ' ORDER BY 1').all()
+                    expect(read(service)).toEqual(read(reference))
+                }
+            }
+            await check(2, assistant('a', 'working'), pending1, pending2)
+            service.close()
+            await check(2, assistant('a', 'finished', 'done'), tool, pending1, pending2)
+            await check(4, assistant('b', 'continuation'), pending1, pending2)
+            await check(4, assistant('b', 'complete', 'done'), pending1, pending2)
+            await check(5, user('queue', 50), pending2)
+            await check(6, assistant('c', 'latest'), pending2)
+            await check(6, assistant('c', 'end', 'done'), user('steer', 55))
+            await check(8, assistant('d', 'final', 'done'))
+            for (const query of ['partial', 'working', 'finished', 'latest', 'complete', 'final', 'queue']) {
+                expect(await service.search(query)).toEqual(await reference.search(query))
+            }
+        } finally {
+            reference.close()
+        }
+    })
+
+    it('never lets a guarded pending tail delete, reorder, retype, or replace an earlier turn', async () => {
+        const id = 'queued-invalid'
+        const row = (key: string, kind: string, extra = {}) => ({ id: key, sessionId: id, kind, createdAt: 10, ...extra })
+        const first = row('first', 'user')
+        const prior = row('prior', 'assistant', { status: 'done' })
+        const active = row('active', 'assistant', { status: 'streaming' })
+        const a = row('a', 'user', { pendingStatus: 'queue' })
+        const b = row('b', 'user', { pendingStatus: 'steer' })
+        const entries = [first, prior, active, a, b]
+        const expectedEntriesRevision = await service.set(id, { entries, title: 'Original' })
+        const before = await service.get(id)
+        const data = { expectedEntriesRevision, title: 'Invalid', baseLength: entries.length, entryOffset: 2 }
+        await service.set('other', { entries: [{ ...first, id: 'foreign', sessionId: 'other' }] })
+        for (const invalid of [
+            { entryOffset: 1, entries: [{ ...prior, text: 'changed' }, active, a, b] },
+            { entries: [active, b, a] }, { entries: [active, b, row('c', 'user')] },
+            { entries: [active, { ...a, kind: 'assistant' }, b] }, { entries: [active, a, a, b] },
+            { entries: [active, prior, a, b] }, { entries: [active, row('foreign', 'user'), a, b] },
+            { entries: [row('other-active', 'assistant'), a, b] }, { entries: [active, { ...a, sessionId: 'other' }, b] },
+            { entries: [active, b], removedEntryIds: ['a'] },
+        ]) {
+            await expect(service.setDelta(id, { ...data, ...invalid })).rejects.toThrow(/SESSION_HISTORY_CONFLICT/)
+        }
+        expect(await service.get(id)).toEqual(before)
+        expect((await service.getMeta(id))?.title).toBe('Original')
+    })
+
+    it('does not reparse the stable tools of a single extended turn or lose their totals and skills', async () => {
+        const id = 'long-turn'
+        const head = { id: 'question', kind: 'user', sessionId: id, createdAt: 7, text: '$start' }
+        const rows = Array.from({ length: 30 }, (_, i) => [
+            { id: 'a' + i, kind: 'assistant', status: 'done', sessionId: id, createdAt: i + 10, completedAt: i + 13,
+                content: [{ type: 'toolCall', id: 'call-' + i, name: 'read', arguments: { path: '/skills/durable/SKILL.md' } }],
+                usage: { input: 2, output: 3, cost: { input: 0.1 } } },
+            { id: 'r' + i, kind: 'toolResult', toolCallId: 'call-' + i, sessionId: id, createdAt: i + 12,
+                content: [{ type: 'text', text: 'immutable-tool-' + 'z'.repeat(32000) }] },
+        ]).flat()
+        const tail = { id: 'tail', sessionId: id, kind: 'assistant', createdAt: 44, status: 'streaming', text: 'partial' }
+        const entries = [head, ...rows, tail]
+        const expectedEntriesRevision = await service.set(id, { entries })
+        const read = vi.spyOn(JSON, 'parse')
+        const next = { ...tail, status: 'done', completedAt: 90, usage: { input: 1, output: 2 }, text: 'complete' }
+        let revision: string
+        try {
+            revision = await service.setDelta(id, { expectedEntriesRevision, baseLength: entries.length,
+                entryOffset: entries.length - 1, entries: [next] })
+            expect(read.mock.calls.some(([json]) => json.includes('immutable-tool-'))).toBe(false)
+        } finally {
+            read.mockRestore()
+        }
+        expect((await service.get(id))?.entriesRevision).toBe(revision)
+        expect(service.getDb().prepare('SELECT * FROM conversation_turns').get()).toMatchObject({
+            tokens_input: 61, tokens_output: 92, status: 'done', started_at: 7, completed_at: 90,
+        })
+        expect(service.getDb().prepare('SELECT skill_name FROM skill_invocations ORDER BY id').pluck().all()).toEqual(['start', 'durable'])
+    })
+
+    it('rejects invalid tail ranges, identity changes, duplicate IDs and tombstones atomically', async () => {
+        const id = 'guarded'
+        const entries = ['a', 'b', 'c'].map((key) => ({ id: key, sessionId: id, kind: 'user', text: key }))
+        const expectedEntriesRevision = await service.set(id, { entries, title: 'Before' })
+        const before = await service.get(id)
+        const tail = { expectedEntriesRevision, entryOffset: 2, baseLength: 3, entries: [entries[2]], title: 'After' }
+        for (const invalid of [
+            { entryOffset: -1 }, { entryOffset: 1.5 }, { entryOffset: 4 }, { baseLength: 4 },
+            { expectedEntriesRevision: undefined }, { expectedEntriesRevision: 'obsolete' }, { entries: [] },
+            { entries: [entries[0]] }, { entries: [entries[2], entries[2]] }, { entries: [entries[2], entries[0]] },
+            { entries: [{ ...entries[2], sessionId: 'other' }] }, { removedEntryIds: ['a'] }, { id: 'other' },
+            { entries: [{ ...entries[2], kind: 'assistant' }] }, { entries: [{ ...entries[2], type: 'assistant' }] },
+            { entries: [{ ...entries[2], kind: null }] }, { entries: [{ ...entries[2], type: '' }] },
+        ]) {
+            await expect(service.setDelta(id, { ...tail, ...invalid })).rejects.toThrow(/SESSION_HISTORY_CONFLICT/)
+        }
+        expect(await service.get(id)).toEqual(before)
+        expect((await service.getMeta(id))?.title).toBe('Before')
+        await service.delete(id)
+        await expect(service.setDelta(id, tail)).rejects.toThrow(/SESSION_DELETED/)
+        expect(await service.get(id)).toBeNull()
+    })
+
+    it('checks the actual persisted prefix even if its count and IDs did not change', async () => {
+        const id = 'concurrent'
+        const first = { id: 'u', sessionId: id, kind: 'user', text: 'first' }
+        const reply = { id: 'a', sessionId: id, kind: 'assistant', text: 'reply' }
+        const other = new SessionDatabaseService({ customDir: tempDir })
+        try {
+            let expectedEntriesRevision = await service.set(id, { entries: [first, reply] })
+            for (const writer of [service, other]) {
+                writer.getDb().prepare('UPDATE session_entries SET payload_json = ? WHERE id = ?')
+                    .run(JSON.stringify({ ...first, text: writer === other ? 'external' : 'local' }), first.id)
+                await expect(service.setDelta(id, { expectedEntriesRevision, baseLength: 2, entryOffset: 1,
+                    entries: [{ ...reply, text: 'stale' }] })).rejects.toThrow(/SESSION_HISTORY_CONFLICT/)
+                const current = (await service.get(id))!
+                expect(current.entries[1]).toEqual(reply)
+                expectedEntriesRevision = await service.set(id, { entries: current.entries, expectedEntriesRevision: current.entriesRevision })
+            }
+        } finally {
+            other.close()
+        }
+    })
+
+    it('does not reparse completed turns or rebuild a large trigram index for each streamed suffix', async () => {
+        const id = 'hot-history'
+        const history = Array.from({ length: 200 }, (_, i) => ({
+            id: 'prior-' + i, sessionId: id, kind: 'user', text: 'durable' + i + 'λ'.repeat(1000), createdAt: i + 1,
+        }))
+        const question = { id: 'question', sessionId: id, kind: 'user', text: 'question', createdAt: 215 }
+        const reply = { id: 'reply', sessionId: id, kind: 'assistant', text: 'obsolete phrase', createdAt: 220 }
+        const entries = [...history, question, reply]
+        let revision = await service.set(id, { entries, updatedAt: 225 })
+        const db = service.getDb()
+        const index = () => db.prepare('SELECT * FROM session_search_fts_data').all()
+        const before = index()
+        const read = vi.spyOn(JSON, 'parse')
+        let readPrior = false
+        try {
+            for (const text of ['partial phrase', 'latest phrase']) {
+                revision = await service.setDelta(id, { baseLength: entries.length, entryOffset: entries.length - 1,
+                    expectedEntriesRevision: revision, entries: [{ ...reply, text }], updatedAt: 225 })
+            }
+            readPrior = read.mock.calls.some(([json]) => json.includes('prior-1"'))
+        } finally {
+            read.mockRestore()
+        }
+        expect(readPrior).toBe(false)
+        expect(index()).toEqual(before)
+        expect((await service.get(id))?.entriesRevision).toBe(revision)
+        await service.setMeta({ id, title: 'Renamed', updatedAt: 230 })
+        db.pragma('query_only = ON')
+        expect(await service.search('obsolete phrase')).toEqual([])
+        expect(await service.search('latest phrase')).toHaveLength(1)
+        db.pragma('query_only = OFF')
+        service.close()
+        expect(await service.search('latest phrase')).toHaveLength(1)
+        expect(await service.search('obsolete phrase')).toEqual([])
+        expect(await service.search('durable12')).toHaveLength(1)
+        expect((await service.get(id))?.entriesRevision).toBe(revision)
+    })
+
+    it('recomputes the first prompt time if the only user entry follows an imported preamble', async () => {
+        const id = 'preamble'
+        const leading = { sessionId: id, id: 'summary', kind: 'compaction', createdAt: 1 }
+        const prompt = { sessionId: id, id: 'prompt', kind: 'user', createdAt: 10, text: 'question' }
+        const expectedEntriesRevision = await service.set(id, { entries: [leading, prompt] })
+        const next = { ...prompt, createdAt: 20 }
+        const revision = await service.setDelta(id, { expectedEntriesRevision, baseLength: 2,
+            entryOffset: 1, entries: [next, { ...prompt, id: 'second', createdAt: 25 }] })
+        expect((await service.getMeta(id))?.firstPromptAt).toBe(20)
+        await service.setDelta(id, { expectedEntriesRevision: revision, baseLength: 3, entryOffset: 2,
+            entries: [{ ...prompt, id: 'second', createdAt: 30 }] })
+        expect((await service.getMeta(id))?.firstPromptAt).toBe(20)
+    })
+
+    it('bounds local guards and preserves the exact revision and deferred search after eviction', async () => {
+        const id = 'evicted'
+        const entries = Array.from({ length: 516 }, (_, index) => ({
+            id: 'turn-' + index, sessionId: id, kind: 'user', text: '🍵\n"' + index, createdAt: index + 1,
+        }))
+        const revision = await service.set(id, { entries })
+        expect((await service.get(id))?.entriesRevision).toBe(revision)
+        for (let i = 0; i < 64; i++) {
+            const sessionId = 'keep-' + i
+            await service.set(sessionId, { entries: [{ id: sessionId, sessionId, kind: 'user' }] })
+        }
+        const guardCount = () => service.getDb().prepare('SELECT count(*) FROM temp.history_guards').pluck().get()
+        expect(guardCount()).toBeLessThanOrEqual(64)
+        const writes = auditWrites()
+        const tail = { id: 'final', sessionId: id, kind: 'assistant', text: 'backfill on demand' }
+        const nextRevision = await service.setDelta(id, { expectedEntriesRevision: revision, baseLength: entries.length,
+            entryOffset: entries.length, entries: [tail] })
+        expect(writes()).not.toContainEqual(expect.objectContaining({ target: 'search_text' }))
+        expect((await service.get(id))?.entriesRevision).toBe(nextRevision)
+        expect(await service.search('backfill on demand')).toHaveLength(1)
+        expect(guardCount()).toBeLessThanOrEqual(64)
+    })
+
+    it('does not reindex all text on the first changed suffix after opening the database', async () => {
+        const id = 'cold'
+        const prompt = { id: 'head', sessionId: id, kind: 'user', text: 'unchanged prompt' }
+        const answer = { id: 'reply', sessionId: id, kind: 'assistant', text: 'initial reply' }
+        const revision = await service.set(id, { entries: [prompt, answer] })
+        service.close()
+        const writes = auditWrites()
+        const updated = { ...answer, text: 'latest reply' }
+        const next = await service.setDelta(id, { expectedEntriesRevision: revision, baseLength: 2, entryOffset: 1, entries: [updated] })
+        expect(writes()).not.toContainEqual(expect.objectContaining({ target: 'search_text' }))
+        expect(await service.get(id)).toMatchObject({ entries: [prompt, updated], entriesRevision: next })
+        expect(await service.search('latest reply')).toHaveLength(1)
+        expect(await service.search('initial reply')).toHaveLength(0)
+    })
+
+    it('does not reuse failed or rolled-back writes as revision checkpoints', async () => {
+        const id = 'rollback-history'
+        const head = { id: 'head', sessionId: id, kind: 'user', text: 'preserved' }
+        const tail = { id: 'tail', sessionId: id, kind: 'assistant', text: 'answer' }
+        const revision = await service.set(id, { entries: [head] })
+        const delta = { baseLength: 1, entryOffset: 1, expectedEntriesRevision: revision, entries: [tail] }
+        const db = service.getDb()
+        db.exec("CREATE TEMP TRIGGER fail_history AFTER INSERT ON session_entries BEGIN SELECT RAISE(ABORT, 'rollback'); END;")
+        await expect(service.setDelta(id, delta)).rejects.toThrow('rollback')
+        db.exec('DROP TRIGGER fail_history')
+        expect(await service.get(id)).toMatchObject({ entries: [head], entriesRevision: revision })
+        const newRevision = await service.setDelta(id, delta)
+        expect(await service.get(id)).toMatchObject({ entries: [head, tail], entriesRevision: newRevision })
+        service.close()
+        const again = await service.setDelta(id, { baseLength: 2, entryOffset: 2, expectedEntriesRevision: newRevision, entries: [] })
+        expect(again).toBe(newRevision)
+    })
+
     it('only inserts new tool results across four long sessions, with no historical rewrites', async () => {
       const sessions = await Promise.all(Array.from({ length: 4 }, async (_, index) => {
         const id = `long-${index}`

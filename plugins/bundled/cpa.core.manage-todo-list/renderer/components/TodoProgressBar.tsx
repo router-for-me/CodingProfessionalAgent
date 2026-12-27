@@ -183,7 +183,7 @@ export function TodoProgressBar({
 
         const syncFromEntries = () => {
             if (cancelled) return
-            const entries = chat.getEntries(effectiveSessionId)
+            const entries = chat.getEntriesSnapshot?.(effectiveSessionId) ?? chat.getEntries(effectiveSessionId)
             const overlays = chat.getToolOverlays?.(effectiveSessionId)
             const hasEntries = Boolean(entries && entries.length > 0)
             const hasOverlays = Boolean(overlays && Object.keys(overlays).length > 0)

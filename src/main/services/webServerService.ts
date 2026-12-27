@@ -62,6 +62,26 @@ export interface WebServerServiceOptions {
     identityAdapter?: WebIdentityAdapter
 }
 
+const EVENT_CHUNK_SIZE = 512 * 1024
+
+// JSON-escape slices independently (including unpaired surrogates). WebSocket
+// continuation frames deliver the same single text message to existing clients.
+async function encodeEventFrames(event: NativeEvent, data: string): Promise<Buffer[]> {
+    const envelope = JSON.stringify({ type: 'event', event: { ...event, data: undefined } })
+    const frames = [Buffer.from(envelope.slice(0, -2) + ',"data":"')]
+    let start = performance.now()
+    for (let offset = 0; offset < data.length; offset += EVENT_CHUNK_SIZE) {
+        if (performance.now() - start >= 5) {
+            await new Promise<void>((resolve) => setImmediate(resolve))
+            start = performance.now()
+        }
+        const chunk = data.slice(offset, offset + EVENT_CHUNK_SIZE)
+        frames.push(Buffer.from(JSON.stringify(chunk).slice(1, -1)))
+    }
+    frames.push(Buffer.from('"}}'))
+    return frames
+}
+
 /**
  * WebServerService manages HTTP server and WebSocket server lifecycles,
  * active client connection tracking, and delegates route matching and RPC dispatching
@@ -77,6 +97,7 @@ export class WebServerService {
     private loopbackPort = 0
     private loopbackRefCount = 0
     private loopbackTransition: Promise<void> = Promise.resolve()
+    private readonly pendingSends = new WeakMap<WebSocket, Promise<void>>()
     private clientIds: Map<WebSocket, string> = new Map()
     private running = false
     private currentHost = '127.0.0.1'
@@ -893,19 +914,47 @@ export class WebServerService {
         if (!this.hasAnyListenerRunning() || (this.clients.size === 0 && this.loopbackClients.size === 0)) {
             return
         }
-        const payload = JSON.stringify({ type: 'event', event })
+        let payload: string | Promise<Buffer[]> | undefined
         for (const client of this.iterateAllClients()) {
             if (excludeClientId && this.clientIds.get(client) === excludeClientId) {
                 continue
             }
             if (client.readyState === 1) { // WebSocket.OPEN
                 try {
-                    client.send(payload)
+                    payload ??= typeof event.data === 'string' && event.data.length > EVENT_CHUNK_SIZE
+                        ? encodeEventFrames(event, event.data)
+                        : JSON.stringify({ type: 'event', event })
+                    this.sendOrdered(client, payload)
                 } catch {
                     // Ignore send errors for closing clients
                 }
             }
         }
+    }
+
+    private sendOrdered(client: WebSocket, payload: string | Promise<Buffer[]>): void {
+        const prior = this.pendingSends.get(client)
+        if (!prior && typeof payload === 'string') {
+            client.send(payload)
+            return
+        }
+        // Preserve ordering with later events, targeted sends and RPC replies on this socket only.
+        const pending = Promise.all([prior, payload]).then(([, message]) => {
+            if (client.readyState !== 1) return
+            if (typeof message === 'string') {
+                client.send(message)
+                return
+            }
+            for (let i = 0; i < message.length; i++) {
+                client.send(message[i], { binary: false, fin: i === message.length - 1 })
+            }
+        }).catch(() => {
+            // Do not append the next message to an incomplete fragmented message.
+            if (client.readyState === 1) client.terminate()
+        }).finally(() => {
+            if (this.pendingSends.get(client) === pending) this.pendingSends.delete(client)
+        })
+        this.pendingSends.set(client, pending)
     }
 
     sendToClient(clientId: string, message: unknown): boolean {
@@ -924,7 +973,7 @@ export class WebServerService {
             }
             if (client.readyState === 1) { // WebSocket.OPEN
                 try {
-                    client.send(payload)
+                    this.sendOrdered(client, payload)
                     sent = true
                 } catch {
                     // Ignore send errors for closing clients
@@ -1130,7 +1179,7 @@ export class WebServerService {
                     const rawMsg = data.toString()
                     const res = await this.rpcTransport.handleWsMessage(rawMsg, { clientId })
                     if (res.response && ws.readyState === 1) { // WebSocket.OPEN
-                        ws.send(JSON.stringify(res.response))
+                        this.sendOrdered(ws, JSON.stringify(res.response))
                     }
                 } catch (err) {
                     console.error('Error handling WebSocket message:', err)

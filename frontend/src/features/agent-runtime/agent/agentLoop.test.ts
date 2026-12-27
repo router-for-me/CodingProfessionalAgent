@@ -18,6 +18,7 @@ import type {
 import type { AgentRunEvent, AgentTool, AssistantStreamEvent, ToolResult } from './types'
 import type { AgentGenerationSnapshot } from '../providers/generationSnapshot'
 import { AgentLoop } from './agentLoop'
+import { useMessageStore } from '@/stores/messageStore'
 import { ApprovalController, TOOL_REJECTED_MESSAGE } from './approvals'
 
 const model: ModelCatalogEntry = {
@@ -2388,6 +2389,52 @@ describe('AgentLoop', () => {
         expect(client.calls).toHaveLength(1)
     }, 10_000)
 
+    it('shares only trusted immutable history while detaching arbitrary shallow-frozen input', async () => {
+        const sessionId = 'trusted-history'
+        const store = useMessageStore.getState()
+        store.appendEntry(userEntry('first', 'history', sessionId))
+        const first = store.getEntriesSnapshot(sessionId)[0]
+        const shallow = Object.freeze(userEntry('shallow', 'mutable blocks', sessionId))
+        const client = new FakeCPAClient()
+        client.queue({ kind: 'stream', final: (seed) => doneAssistant(seed, { stopReason: 'stop' }) })
+        try {
+            const loop = new AgentLoop({ client, sleep, cloneStreamSnapshots: false })
+            const events = await collect(loop.run({ runId: 'run', sessionId, model, systemPrompt: '', tools: [], entries: [
+                first, shallow, { kind: 'compaction', id: 'summary', sessionId, createdAt: 3, summary: 'kept', firstKeptEntryId: 'next' },
+                userEntry('next', 'next', sessionId),
+            ] })) as AgentRunEvent[]
+            const terminal = events.find((event) => event.type === 'agent-end')
+            expect(terminal?.entries?.[0]).toBe(first)
+            expect(terminal?.entries?.[1]).toEqual(shallow)
+            expect(terminal?.entries?.[1]).not.toBe(shallow)
+            expect((terminal?.entries?.[1] as UserEntry).content).not.toBe(shallow.content)
+        } finally {
+            store.removeSessionMessages(sessionId)
+        }
+    })
+
+    it.each([true, false])('clones terminal history only when the loop owns the defensive copy (%s)', async (cloneStreamSnapshots) => {
+        const client = new FakeCPAClient()
+        const loop = new AgentLoop({ client, sleep, cloneStreamSnapshots })
+        const original = userEntry('stable-input', 'before')
+        const spy = vi.spyOn(globalThis, 'structuredClone')
+        client.queue({ kind: 'stream', final: (seed) => {
+            spy.mockClear()
+            return doneAssistant(seed, { stopReason: 'stop' })
+        } })
+        try {
+            const events = await collect(loop.run({ runId: 'run-terminal', sessionId: 'sess-1',
+                entries: [original], model, systemPrompt: 'sys', tools: [] })) as AgentRunEvent[]
+            const terminal = events.find((event) => event.type === 'agent-end')
+            expect(terminal?.entries?.[0]).toEqual(original)
+            expect(terminal?.entries?.[0]).not.toBe(original)
+            const copies = spy.mock.calls.filter(([value]) => (value as UserEntry)?.id === original.id)
+            expect(copies).toHaveLength(cloneStreamSnapshots ? 1 : 0)
+        } finally {
+            spy.mockRestore()
+        }
+    })
+
     it('emits agent-end exactly once on success', async () => {
         const client = new FakeCPAClient()
         client.queue({
@@ -3312,6 +3359,32 @@ describe('AgentLoop', () => {
             expect(unhandled).toEqual([])
         } finally {
             process.off('unhandledRejection', onUnhandled)
+        }
+    })
+
+    it('isolates resumed tool validators from immutable history', async () => {
+        const sessionId = 'resume-tool'
+        const store = useMessageStore.getState()
+        store.appendEntry({
+            id: 'pending', sessionId, createdAt: 1, kind: 'assistant', status: 'done', stopReason: 'toolUse',
+            content: [{ type: 'toolCall', id: 'tc', name: 'normalize', arguments: { value: ' text ' } }],
+        })
+        const entries = store.getEntriesSnapshot(sessionId)
+        const client = new FakeCPAClient()
+        client.queue({ kind: 'stream', final: (seed) => doneAssistant(seed, { stopReason: 'stop' }) })
+        const execute = vi.fn(async () => ({ content: [] }))
+        const tool = makeTool('normalize', execute, (input) => {
+            const args = input as { value: string }
+            args.value = args.value.trim()
+            return args
+        })
+        try {
+            const loop = new AgentLoop({ client, sleep })
+            await collect(loop.run({ runId: 'resume', sessionId, entries, model, systemPrompt: '', tools: [tool] }))
+            expect(execute).toHaveBeenCalledOnce()
+            expect(entries[0]).toMatchObject({ content: [{ arguments: { value: ' text ' } }] })
+        } finally {
+            store.removeSessionMessages(sessionId)
         }
     })
 

@@ -42,6 +42,7 @@ export const bundledManifests: Readonly<Record<string, PluginManifest>> = Object
                 "rpc": [
                         "session:get",
                         "session:set",
+                        "session:setDelta",
                         "session:getSystemPrompt",
                         "session:setSystemPrompt",
                         "session:delete",
@@ -51,6 +52,7 @@ export const bundledManifests: Readonly<Record<string, PluginManifest>> = Object
                         "session:setMeta",
                         "session:broadcastRunStatus",
                         "session:broadcastStreamEvent",
+                        "session:broadcastStreamSnapshot",
                         "session:broadcastSubAgentState",
                         "session:updateSubAgent",
                         "session:clearSubAgents",

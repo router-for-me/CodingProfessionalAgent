@@ -251,6 +251,15 @@ describe('ContextUsageRing Component', () => {
         mockModelId = 'gpt-5-codex'
     })
 
+    it('prefers a shared snapshot over copying the full history on mount and refresh', () => {
+        const getEntries = vi.fn(() => [])
+        const getEntriesSnapshot = vi.fn(() => mockEntriesBySession.s1)
+        setDefaultHostServices({ ...mockServices, chatMessages: { ...mockServices.chatMessages, getEntries, getEntriesSnapshot } })
+        render(<ContextUsageRing sessionId="s1" />)
+        expect(getEntriesSnapshot).toHaveBeenCalledWith('s1')
+        expect(getEntries).not.toHaveBeenCalled()
+    })
+
     it('renders with default test id and aria label', () => {
         render(<ContextUsageRing sessionId="s1" />)
         const ring = screen.getByTestId('context-usage-ring')

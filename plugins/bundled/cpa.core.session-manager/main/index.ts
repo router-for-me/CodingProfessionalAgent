@@ -10,6 +10,71 @@ import type {
     SessionSetSystemPromptOptions,
 } from '../../../../src/shared/types.js'
 
+const STRING_CHUNK_SIZE = 512 * 1024
+
+async function encodeStreamSnapshot(sessionId: unknown, runId: unknown, header: unknown, batches: unknown): Promise<string> {
+    if (typeof sessionId !== 'string' || typeof runId !== 'string' || !header || typeof header !== 'object' ||
+        Array.isArray(header) || !('type' in header) || header.type !== 'agent-end' || 'entries' in header ||
+        !Array.isArray(batches) || !batches.length) throw new Error('Invalid terminal snapshot')
+
+    let start = performance.now()
+    const yieldIfBusy = async () => {
+        if (performance.now() - start < 5) return
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        start = performance.now()
+    }
+
+    // JSON-escape native strings in slices. Splitting even a surrogate pair preserves both code units.
+    const encodeFields = async (fields: unknown, content?: string): Promise<string> => {
+        if (!fields || typeof fields !== 'object' || Array.isArray(fields) ||
+            (content !== undefined && 'content' in fields)) throw new Error('Invalid terminal snapshot fields')
+        let data = '{'
+        let separator = ''
+        for (const [key, value] of Object.entries(fields)) {
+            if (value === undefined) continue
+            data += separator + JSON.stringify(key) + ':'
+            separator = ','
+            if (typeof value !== 'string' || value.length <= STRING_CHUNK_SIZE) {
+                data += JSON.stringify(value)
+                continue
+            }
+            data += '"'
+            for (let i = 0; i < value.length; i += STRING_CHUNK_SIZE) {
+                await yieldIfBusy()
+                data += JSON.stringify(value.slice(i, i + STRING_CHUNK_SIZE)).slice(1, -1)
+            }
+            data += '"'
+        }
+        if (content !== undefined) data += separator + '"content":[' + content + ']'
+        return data + '}'
+    }
+
+    // Reuse the interiors of validated arrays. Native records only occur at the entry or block level.
+    const encodeBatches = async (parts: unknown, entries: boolean): Promise<string> => {
+        if (!Array.isArray(parts)) throw new Error('Invalid terminal snapshot batches')
+        let data = ''
+        let separator = ''
+        for (const part of parts) {
+            await yieldIfBusy()
+            if (typeof part === 'string') {
+                const rows = JSON.parse(part)
+                if (!Array.isArray(rows)) throw new Error('Invalid terminal snapshot batch')
+                if (!rows.length) continue
+                data += separator + part.trim().slice(1, -1)
+            } else if (entries) {
+                const content = part?.content === undefined ? undefined : await encodeBatches(part.content, false)
+                data += separator + await encodeFields(part?.fields, content)
+            } else {
+                data += separator + await encodeFields(part)
+            }
+            separator = ','
+        }
+        return data
+    }
+    const envelope = JSON.stringify({ sessionId, runId, event: header })
+    return envelope.slice(0, -2) + ',"entries":[' + await encodeBatches(batches, true) + ']}}'
+}
+
 export const sessionManagerMainEntry = definePluginEntry({
     runtime: 'main',
     activate(context: PluginContext) {
@@ -55,6 +120,51 @@ export const sessionManagerMainEntry = definePluginEntry({
             },
         })
 
+        const sessionWriter = (delta: boolean): RpcDescriptor => {
+            const method = delta ? 'session:setDelta' : 'session:set'
+            return {
+                method,
+                aliases: [delta ? 'SessionSetDelta' : 'SessionSet'],
+                ipcChannel: method,
+                capability: 'sessions.write',
+                invoke: async (rpcCtx, args) => {
+                    const sessionId = args[0] as string
+                    const result = delta
+                        ? await sessionService.setDelta(sessionId, args[1])
+                        : await sessionService.set(sessionId, args[1])
+                    emitEvent({
+                        operationId: `entries-${sessionId}`,
+                        sequence: Date.now(),
+                        kind: 'session:entries-updated',
+                        data: JSON.stringify({ sessionId }),
+                    }, rpcCtx)
+                    return result
+                },
+            }
+        }
+
+        const broadcastStreamEvent = (snapshot: boolean): RpcDescriptor => {
+            const method = snapshot ? 'session:broadcastStreamSnapshot' : 'session:broadcastStreamEvent'
+            return {
+                method,
+                aliases: [snapshot ? 'SessionBroadcastStreamSnapshot' : 'SessionBroadcastStreamEvent'],
+                ipcChannel: method,
+                capability: 'sessions.manage',
+                invoke: async (rpcCtx, [sessionId, runId, value, batches]) => {
+                    const data = snapshot
+                        ? await encodeStreamSnapshot(sessionId, runId, value, batches)
+                        : JSON.stringify({ sessionId, runId, event: value })
+                    emitEvent({
+                        operationId: 'stream-' + sessionId,
+                        sequence: Date.now(),
+                        kind: 'session:stream-event',
+                        sourceClientId: rpcCtx.clientId,
+                        data,
+                    }, rpcCtx)
+                },
+            }
+        }
+
         // 2. Register RPC Descriptors
         const rpcList: RpcDescriptor[] = [
             {
@@ -65,27 +175,8 @@ export const sessionManagerMainEntry = definePluginEntry({
                 invoke: async (_ctx, args) =>
                     sessionService.getForClient(args[0] as string, args[1] as SessionReadOptions | undefined),
             },
-            {
-                method: 'session:set',
-                aliases: ['SessionSet'],
-                ipcChannel: 'session:set',
-                capability: 'sessions.write',
-                invoke: async (rpcCtx, args) => {
-                    const sessionId = args[0] as string
-                    const data = args[1]
-                    const result = await sessionService.set(sessionId, data)
-                    emitEvent(
-                        {
-                            operationId: `entries-${sessionId}`,
-                            sequence: Date.now(),
-                            kind: 'session:entries-updated',
-                            data: JSON.stringify({ sessionId }),
-                        },
-                        rpcCtx,
-                    )
-                    return result
-                },
-            },
+            sessionWriter(false),
+            sessionWriter(true),
             {
                 method: 'session:getSystemPrompt',
                 aliases: ['SessionGetSystemPrompt'],
@@ -184,28 +275,8 @@ export const sessionManagerMainEntry = definePluginEntry({
                     })
                 },
             },
-            {
-                method: 'session:broadcastStreamEvent',
-                aliases: ['SessionBroadcastStreamEvent'],
-                ipcChannel: 'session:broadcastStreamEvent',
-                capability: 'sessions.manage',
-                invoke: async (rpcCtx, args) => {
-                    emitEvent(
-                        {
-                            operationId: `stream-${args[0] as string}`,
-                            sequence: Date.now(),
-                            kind: 'session:stream-event',
-                            sourceClientId: rpcCtx.clientId,
-                            data: JSON.stringify({
-                                sessionId: args[0],
-                                runId: args[1],
-                                event: args[2],
-                            }),
-                        },
-                        rpcCtx,
-                    )
-                },
-            },
+            broadcastStreamEvent(false),
+            broadcastStreamEvent(true),
             {
                 method: 'session:broadcastSubAgentState',
                 aliases: ['SessionBroadcastSubAgentState'],

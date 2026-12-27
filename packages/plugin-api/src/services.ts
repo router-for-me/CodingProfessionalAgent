@@ -1461,6 +1461,8 @@ export interface AgentRunState {
 export interface ChatMessageService {
     getDisplayMessages(sessionId: string): readonly any[]
     getEntries(sessionId: string): readonly any[]
+    /** Stable, deeply immutable entries for readers. Use getEntries for an editable copy. */
+    getEntriesSnapshot?(sessionId: string): readonly any[]
     /** Only explicit user edits/retries/clears may authorize truncation; snapshots must omit options. */
     replaceSessionEntries(sessionId: string, entries: readonly any[], options?: { historyMutation: 'truncate' }): void
     subscribeMessages?(sessionId: string, listener: () => void): () => void

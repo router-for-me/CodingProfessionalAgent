@@ -75,6 +75,8 @@ describe('ChatView', () => {
     })
 
     it('renders message list in a container and syncs session', () => {
+        mockServices.chatMessages.getEntriesSnapshot = vi.fn(() => mockEntries)
+        mockServices.chatMessages.getEntries = vi.fn(() => mockEntries)
         render(
             <HostServicesProvider services={mockServices as any}>
                 <ChatView sessionId="test-session-1" />
@@ -84,6 +86,8 @@ describe('ChatView', () => {
         expect(screen.getByTestId('message-list-scroller')).toBeInTheDocument()
         expect(mockServices.sessions.setCurrentSessionId).toHaveBeenCalledWith('test-session-1')
         expect(mockServices.chatMessages.ensureSessionLoaded).toHaveBeenCalledWith('test-session-1')
+        expect(mockServices.chatMessages.getEntriesSnapshot).toHaveBeenCalledWith('test-session-1')
+        expect(mockServices.chatMessages.getEntries).not.toHaveBeenCalled()
     })
 
     it('subscribes to actual prompt building and clears the status without writing history', () => {

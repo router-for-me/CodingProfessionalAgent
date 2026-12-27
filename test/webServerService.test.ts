@@ -288,6 +288,44 @@ describe('WebServerService', () => {
     ws.close()
   })
 
+  it('delivers large native data in order as one text message without synchronously encoding the entire event', async () => {
+    const endpoint = await service.start({ host: '127.0.0.1', port: 0 })
+    const socket = new WebSocket('ws://127.0.0.1:' + endpoint.port + '/api/ws')
+    try {
+      const [clientId, messages] = await new Promise<[string, any[]]>((resolve, reject) => {
+        const received: any[] = []
+        socket.on('message', (data, binary) => {
+          const value = JSON.parse(data.toString())
+          if (value.type === 'hello') resolve([value.clientId, received])
+          else received.push({ binary, value })
+        })
+        socket.on('error', reject)
+      })
+      const data = 'a'.repeat(1024 * 1024 - 1) + '🫖"\n' + '汉字'.repeat(600000) + '\ud800'
+      const event = { operationId: 'large', sequence: 1, kind: 'sample', data }
+      const second = { operationId: 'second', sequence: 2, kind: 'sample', data: 'later' }
+      const direct = { type: 'direct', sequence: 3 }
+      const stringify = vi.spyOn(JSON, 'stringify')
+      try {
+        service.broadcastEvent(event, clientId)
+        service.broadcastEvent(event)
+        service.broadcastEvent(second)
+        expect(service.sendToClient(clientId, direct)).toBe(true)
+        expect(stringify.mock.calls.some(([value]) => value?.event?.data === data || value === data)).toBe(false)
+      } finally {
+        stringify.mockRestore()
+      }
+      await vi.waitFor(() => expect(messages).toHaveLength(3))
+      expect(messages).toEqual([
+        { binary: false, value: { type: 'event', event } },
+        { binary: false, value: { type: 'event', event: second } },
+        { binary: false, value: direct },
+      ])
+    } finally {
+      socket.close()
+    }
+  })
+
   describe('Password authentication', () => {
     it('serves auth status and rejects every protected HTTP route before login', async () => {
       const status = await service.start({

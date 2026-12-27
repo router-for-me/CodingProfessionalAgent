@@ -294,6 +294,297 @@ describe('persist pure helpers', () => {
         expect(SessionSet).toHaveBeenCalledWith(sessionId, expect.objectContaining({ scheduleId: 'task-1' }))
     })
 
+    it('sends only the sanitized suffix of the last acknowledged immutable history', async () => {
+        const id = 'delta'
+        const SessionSet = vi.fn().mockResolvedValue('r1')
+        const SessionSetDelta = vi.fn().mockResolvedValueOnce('r2').mockResolvedValueOnce('r3').mockResolvedValue('r4')
+        setHostBridge({ SessionSet, SessionSetDelta, KVStoreGet: async () => null, KVStoreSet: async () => {} } as any)
+        const save = () => savePersistedState(serializeAppState())
+        const store = useMessageStore.getState()
+        const head = assistant('head', id, 'done', 'large immutable history')
+        const next = assistant('next', id, 'streaming', 'partial')
+        store.appendEntry(head)
+        await save()
+        store.appendEntry(Object.assign({}, next, { scratch: 'never cross the bridge' }))
+        await save()
+        const done = assistant('next', id, 'done', 'complete')
+        store.replaceEntry(done)
+        await save()
+        await save()
+        expect(SessionSet).toHaveBeenCalledTimes(1)
+        expect(SessionSetDelta).toHaveBeenNthCalledWith(1, id, expect.objectContaining({
+            baseLength: 1, entryOffset: 1, expectedEntriesRevision: 'r1', entries: [next],
+        }))
+        expect(SessionSetDelta).toHaveBeenNthCalledWith(2, id, expect.objectContaining({
+            baseLength: 2, entryOffset: 1, expectedEntriesRevision: 'r2', entries: [done],
+        }))
+        expect(SessionSetDelta).toHaveBeenNthCalledWith(3, id, expect.objectContaining({
+            baseLength: 2, entryOffset: 2, expectedEntriesRevision: 'r3', entries: [],
+        }))
+        store.replaceEntry(assistant('head', id, 'done', 'edited'))
+        await save()
+        expect(SessionSet).toHaveBeenCalledTimes(2)
+        expect(SessionSet.mock.calls[1][1].entries).toHaveLength(2)
+        store.replaceSessionEntries(id, [head], { historyMutation: 'truncate' })
+        await save()
+        expect(SessionSet).toHaveBeenLastCalledWith(id, expect.objectContaining({ entries: [head], removedEntryIds: ['next'] }))
+    })
+
+    it('keeps an active assistant and ordered queued suffix incremental without authorizing old edits or removals', async () => {
+        const id = 'queue-delta'
+        const SessionSet = vi.fn().mockResolvedValue('full')
+        const SessionSetDelta = vi.fn().mockResolvedValue('tail')
+        setHostBridge({ SessionSet, SessionSetDelta } as any)
+        const store = useMessageStore.getState()
+        const save = () => saveSessionData(id, useMessageStore.getState().entriesBySession[id])
+        const queued = (key: string, pendingStatus: 'steer' | 'queue'): ConversationEntry => ({
+            kind: 'user', id: key, sessionId: id, createdAt: 100, version: 1, pendingStatus,
+            content: [{ type: 'text', text: key }],
+        })
+        const old = Array.from({ length: 600 }, (_, index) => assistant('old-' + index, id, 'done', 'immutable'))
+        const first = queued('one', 'queue')
+        const second = queued('two', 'steer')
+        store.replaceSessionEntries(id, [...old, assistant('active', id, 'streaming', 'start'), first, second])
+        await save()
+        for (const status of ['streaming', 'done'] as const) {
+            const answer = assistant('active', id, status, 'update ' + status)
+            store.replaceEntry(answer)
+            await save()
+            expect(SessionSetDelta).toHaveBeenLastCalledWith(id, expect.objectContaining({
+                baseLength: 603, entryOffset: 600, entries: [answer, first, second],
+            }))
+        }
+        const tool: ConversationEntry = { id: 'tool', sessionId: id, kind: 'toolResult', version: 1, createdAt: 90,
+            toolName: 'read', toolCallId: 'call', content: [], isError: false }
+        store.replaceEntry(tool)
+        await save()
+        expect(SessionSetDelta).toHaveBeenLastCalledWith(id, expect.objectContaining({
+            baseLength: 603, entryOffset: 601, entries: [tool, first, second],
+        }))
+        const next = assistant('next', id, 'streaming', 'next')
+        store.replaceEntry(next)
+        await save()
+        expect(SessionSetDelta).toHaveBeenLastCalledWith(id, expect.objectContaining({
+            baseLength: 604, entryOffset: 602, entries: [next, first, second],
+        }))
+        expect(SessionSet).toHaveBeenCalledOnce()
+        store.replaceEntry(assistant('active', id, 'done', 'earlier edit'))
+        await save()
+        const rows = store.getEntriesSnapshot(id)
+        store.replaceSessionEntries(id, [...rows.slice(0, -2), second, first])
+        await save()
+        store.removeEntry(id, 'one')
+        await save()
+        expect(SessionSet).toHaveBeenCalledTimes(4)
+        expect(SessionSet).toHaveBeenLastCalledWith(id, expect.objectContaining({ removedEntryIds: ['one'] }))
+    })
+
+    it('never sends a suffix to an older host or accepts a mutable or duplicate baseline', async () => {
+        const id = 'delta-legacy'
+        const store = useMessageStore.getState()
+        const head = assistant('h', id, 'done', 'head')
+        const tail = assistant('t', id, 'done', 'tail')
+        const SessionSet = vi.fn().mockResolvedValue('rev')
+        const SessionSetDelta = vi.fn().mockRejectedValue(new Error('Unknown RPC method "session:setDelta"'))
+        setHostBridge({ SessionSet, SessionSetDelta } as any)
+        const save = () => saveSessionData(id, useMessageStore.getState().entriesBySession[id])
+        store.appendEntry(head)
+        await save()
+        store.appendEntry(tail)
+        await save()
+        expect(SessionSetDelta).toHaveBeenCalledTimes(1)
+        expect(SessionSet).toHaveBeenLastCalledWith(id, expect.objectContaining({ entries: [head, tail], expectedEntriesRevision: 'rev' }))
+        const mutable = store.getEntries(id)
+        const pending = saveSessionData(id, mutable)
+        mutable.pop()
+        await pending
+        expect(SessionSet).toHaveBeenLastCalledWith(id, expect.objectContaining({ entries: [head, tail] }))
+        store.replaceSessionEntries(id, [head, tail, head])
+        await save()
+        await save()
+        expect(SessionSetDelta).toHaveBeenCalledTimes(1)
+        expect(SessionSet).toHaveBeenLastCalledWith(id, expect.objectContaining({ entries: [head, tail, head] }))
+    })
+
+    it('omits acknowledged subagents on history-only deltas but persists new and changed workers', async () => {
+        const id = 'delta-agents'
+        const SessionSet = vi.fn().mockResolvedValue('base')
+        const SessionSetDelta = vi.fn().mockResolvedValue('new')
+        setHostBridge({ SessionSet, SessionSetDelta } as any)
+        const store = useMessageStore.getState()
+        const agent = { id: 'worker', name: 'Worker', parentSessionId: id, sessionId: 'child', modelId: 'm',
+            createdAt: 1, updatedAt: 2, status: 'running' as const, icon: 'atom' as const, color: 'blue' }
+        useSubAgentStore.setState({ agents: [agent] })
+        const save = () => saveSessionData(id, useMessageStore.getState().entriesBySession[id])
+        store.appendEntry(assistant('h', id, 'done', 'head'))
+        await save()
+        expect(SessionSet.mock.calls[0][1].subAgents).toHaveLength(1)
+        store.appendEntry(assistant('t', id, 'streaming', 'partial'))
+        await save()
+        expect(SessionSetDelta.mock.calls[0][1].subAgents).toBeUndefined()
+        useSubAgentStore.setState({ agents: [{ ...agent, updatedAt: 3, status: 'completed', lastMessage: 'done' }] })
+        await save()
+        expect(SessionSetDelta.mock.calls[1][1].subAgents).toMatchObject([{ id: 'worker', lastMessage: 'done' }])
+        useSubAgentStore.setState({ agents: [agent, { ...agent, id: 'other', sessionId: 'child-2' }] })
+        await save()
+        expect(SessionSetDelta.mock.calls[2][1].subAgents).toHaveLength(2)
+    })
+
+    it.each(['remove', 'patch', 'hydrate', 'replace'] as const)('releases the acknowledged snapshot after %s evicts or replaces its owner', async (action) => {
+        const id = 'cached-' + action
+        const store = useMessageStore.getState()
+        const SessionSet = vi.fn().mockResolvedValue('saved')
+        const SessionSetDelta = vi.fn().mockResolvedValue('delta')
+        setHostBridge({ SessionSet, SessionSetDelta } as any)
+        useMessageStore.setState({ maxCachedSessions: 1 })
+        setProtectedSessionPredicate((sessionId) => sessionId === id)
+        try {
+            store.appendEntry(assistant('head', id, 'done', 'history'))
+            const previous = useMessageStore.getState().entriesBySession[id]
+            await saveSessionData(id, previous)
+            store.appendEntry(assistant('answer', 'active', 'done', 'complete'))
+            store.appendEntry({ kind: 'user', sessionId: 'active', id: 'next', createdAt: 2, pendingStatus: 'queue', content: [] })
+            expect(useMessageStore.getState().entriesBySession[id]).toBe(previous)
+            setProtectedSessionPredicate(null)
+            if (action === 'remove') store.removeEntry('active', 'next')
+            if (action === 'patch') store.patchMessage('active', 'answer', { content: 'updated' })
+            if (action === 'hydrate') store.hydrate({})
+            if (action === 'replace') store.hydrate({ [id]: [assistant('other', id, 'done', 'replacement')] })
+            expect(useMessageStore.getState().entriesBySession[id]).not.toBe(previous)
+            // Even a caller retaining the old frozen snapshot can no longer use it as a delta base.
+            await saveSessionData(id, previous)
+            expect(SessionSetDelta).not.toHaveBeenCalled()
+            expect(SessionSet).toHaveBeenCalledTimes(2)
+        } finally {
+            setProtectedSessionPredicate(null)
+            useMessageStore.setState({ maxCachedSessions: store.maxCachedSessions })
+        }
+    })
+
+    it.each([false, true])('only confirms an unchanged JSON history after application startup (migrated: %s)', async (migrated) => {
+        const id = 'preload'
+        const SessionSet = vi.fn().mockResolvedValue('full')
+        const SessionSetDelta = vi.fn().mockResolvedValue('delta')
+        const entries = [
+            { id: 'user', sessionId: id, kind: 'user', version: 1, createdAt: 1, content: [{ type: 'text', text: 'start' }] },
+            { ...assistant('answer', id, migrated ? 'streaming' : 'done', 'reply'), content: [
+                { type: 'thinking', thinking: 'reasoning' }, { type: 'text', text: 'reply', signature: 'preserved' },
+            ] },
+        ]
+        setHostBridge({
+            KVStoreGet: async () => null, KVStoreSet: async () => {}, SessionSet, SessionSetDelta,
+            SessionListSessions: async () => [{ id, title: 'Preloaded', createdAt: 1, updatedAt: 2, pinned: false }],
+            SessionGet: async () => ({ entries, entriesRevision: 'saved' }),
+        } as any)
+        const state = await loadPersistedState()
+        expect(state?.currentSessionId).toBe(id)
+        applyPersistedState(state!)
+        const tail = assistant('new', id, 'done', 'next')
+        useMessageStore.getState().appendEntry(tail)
+        await saveSessionData(id, useMessageStore.getState().entriesBySession[id])
+        if (migrated) {
+            expect(SessionSetDelta).not.toHaveBeenCalled()
+            expect(SessionSet.mock.calls[0][1].entries[1]).toMatchObject({ status: 'aborted' })
+        } else {
+            expect(SessionSetDelta).toHaveBeenCalledWith(id, expect.objectContaining({
+                expectedEntriesRevision: 'saved', entryOffset: 2, baseLength: 2, entries: [tail],
+            }))
+            expect(SessionSet).not.toHaveBeenCalled()
+            expect(useMessageStore.getState().getEntriesSnapshot(id).slice(0, 2)).toStrictEqual(entries)
+        }
+    })
+
+    it('can use an exact hydrated history for the first delta but never a migrated or merged prefix', async () => {
+        const SessionSet = vi.fn().mockResolvedValue('saved')
+        const SessionSetDelta = vi.fn().mockResolvedValue('updated')
+        const SessionGet = vi.fn(async (id: string) => ({ entriesRevision: 'loaded', entries: [
+            { ...assistant('head', id, 'done', 'stored'), ...(id === 'legacy' ? { runtimeField: true } : {}) },
+        ] }))
+        setHostBridge({ SessionSet, SessionSetDelta, SessionGet } as any)
+        for (const id of ['cold', 'strict', 'legacy', 'merged']) {
+            const store = useMessageStore.getState()
+            if (id === 'merged') store.appendEntry(assistant('head', id, 'done', 'local'))
+            if (id === 'strict') await ensureSessionLoadedStrict(id)
+            else await ensureSessionLoaded(id)
+            const tail = assistant('answer', id, 'done', 'reply')
+            store.appendEntry(tail)
+            await saveSessionData(id, useMessageStore.getState().entriesBySession[id])
+            if (id === 'cold' || id === 'strict') {
+                expect(SessionSetDelta).toHaveBeenCalledWith(id, expect.objectContaining({
+                    expectedEntriesRevision: 'loaded', entryOffset: 1, baseLength: 1, entries: [tail],
+                }))
+            } else {
+                expect(SessionSet).toHaveBeenCalledWith(id, expect.objectContaining({ entries: [
+                    assistant('head', id, 'done', id === 'merged' ? 'local' : 'stored'), tail,
+                ] }))
+            }
+        }
+    })
+
+    it('uses the complete snapshot when the remote capability broker predates delta support', async () => {
+        const id = 'legacy-broker'
+        const SessionSet = vi.fn().mockResolvedValue('full')
+        const SessionSetDelta = vi.fn().mockRejectedValue(new Error('Unknown capability method: session:setDelta'))
+        setHostBridge({ SessionSet, SessionSetDelta } as any)
+        const store = useMessageStore.getState()
+        store.appendEntry(assistant('h', id, 'done', 'head'))
+        await saveSessionData(id, useMessageStore.getState().entriesBySession[id])
+        store.appendEntry(assistant('t', id, 'done', 'tail'))
+        await saveSessionData(id, useMessageStore.getState().entriesBySession[id])
+        expect(SessionSetDelta).toHaveBeenCalledOnce()
+        expect(SessionSet.mock.calls[1][1]).toMatchObject({ entries: store.getEntries(id), expectedEntriesRevision: 'full' })
+    })
+
+    it('advances the delta base to the sent snapshot, never the live state at acknowledgment', async () => {
+        const id = 'delta-inflight'
+        const store = useMessageStore.getState()
+        let finish!: (revision: string) => void
+        const SessionSet = vi.fn().mockResolvedValue('r1')
+        const SessionSetDelta = vi.fn().mockImplementationOnce(() => new Promise<string>((resolve) => { finish = resolve }))
+            .mockResolvedValue('r3')
+        setHostBridge({ SessionSet, SessionSetDelta } as any)
+        const save = () => saveSessionData(id, useMessageStore.getState().entriesBySession[id])
+        store.appendEntry(assistant('h', id, 'done', 'head'))
+        await save()
+        store.appendEntry(assistant('t', id, 'streaming', 'partial'))
+        const pending = save()
+        await flushWrites()
+        expect(SessionSetDelta).toHaveBeenCalledOnce()
+        const latest = assistant('t', id, 'done', 'final')
+        store.replaceEntry(latest)
+        finish('r2')
+        await pending
+        await save()
+        expect(SessionSetDelta).toHaveBeenLastCalledWith(id, expect.objectContaining({ entries: [latest], expectedEntriesRevision: 'r2' }))
+        store.removeSessionMessages(id)
+        store.appendEntry(latest)
+        await save()
+        expect(SessionSet).toHaveBeenCalledTimes(2)
+        markRemoteSessionDeleted(id)
+        await save()
+        expect(SessionSetDelta).toHaveBeenCalledTimes(2)
+    })
+
+    it('uses the complete local snapshot to resolve a delta conflict, without blind retries', async () => {
+        const id = 'delta-conflict'
+        const head = assistant('h', id, 'done', 'head')
+        const tail = assistant('t', id, 'done', 'tail')
+        const reply = assistant('remote', id, 'done', 'remote reply')
+        const SessionSet = vi.fn().mockResolvedValue('r1')
+        const SessionSetDelta = vi.fn().mockRejectedValue(new Error('SESSION_HISTORY_CONFLICT'))
+        const SessionGet = vi.fn().mockResolvedValue({ entriesRevision: 'remote', entries: [head, tail, reply] })
+        setHostBridge({ SessionSet, SessionSetDelta, SessionGet } as any)
+        const store = useMessageStore.getState()
+        store.replaceSessionEntries(id, [head, tail])
+        const save = () => saveSessionData(id, useMessageStore.getState().entriesBySession[id])
+        await save()
+        await save()
+        expect(SessionSetDelta).toHaveBeenCalledOnce()
+        expect(SessionSet).toHaveBeenCalledOnce()
+        expect(store.getEntries(id)).toEqual([head, tail, reply])
+        expect(useUiStore.getState().toasts).toEqual([])
+    })
+
   it('passes the read baseline and explicit removals for retry and clear, advancing after each save', async () => {
     const sessionId = 'save-edit'
     const entries = [assistant('keep', sessionId, 'done', 'keep'), assistant('retry', sessionId, 'done', 'retry')]

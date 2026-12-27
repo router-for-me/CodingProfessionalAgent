@@ -25,6 +25,7 @@ import {
     useAgentStream,
 } from './useAgentStream'
 import { emitMessageEvent } from '@/application/events/messageEvents'
+import { broadcastStreamEvent } from './streamSnapshot'
 import { useMessageStore } from '@/stores/messageStore'
 import { createHostServices } from '@/application/services/createHostServices'
 import { useSessionStore } from '@/stores/sessionStore'
@@ -432,6 +433,244 @@ describe('useAgentStreamSync', () => {
                 }),
             ).toBe(true)
         })
+    })
+
+    it.each(['send', 'resume'] as const)('preserves local success when stopping during terminal delivery (%s)', async (mode) => {
+        const sessionId = useSessionStore.getState().createSession({ id: 'terminal-' + mode })
+        const user: UserEntry = { id: 'user', sessionId, kind: 'user', createdAt: 1, content: [{ type: 'text', text: 'start' }] }
+        if (mode === 'resume') useMessageStore.getState().replaceSessionEntries(sessionId, [user])
+        const reply = { id: 'reply', sessionId, kind: 'assistant' as const, createdAt: 2, completedAt: 3,
+            status: 'done' as const, stopReason: 'stop' as const, content: [{ type: 'text' as const, text: 'complete' }] }
+        const onRunFinish = vi.fn()
+        const closed = vi.fn()
+        let release!: () => void
+        const pending = new Promise<void>((resolve) => { release = resolve })
+        const sendSnapshot = vi.fn(() => pending)
+        Object.assign(getHostBridge()!, { SessionBroadcastStreamSnapshot: sendSnapshot })
+        service.streamChat = async function* ({ runId }) {
+            try {
+                yield { type: 'agent-start', sessionId, runId }
+                const rows = Array.from({ length: 520 }, (_, i) => ({ ...user, id: 'row-' + i }))
+                yield { type: 'agent-end', sessionId, runId, entries: [...rows, reply] }
+            } finally {
+                closed()
+            }
+        }
+        const { result, unmount } = renderHook(() => useAgentStream(sessionId), { wrapper: createWrapper(service) })
+        try {
+            await act(async () => {
+                if (mode === 'resume') await result.current.resumeSession(sessionId)
+                else await result.current.send({ sessionId, text: 'start', onRunFinish })
+                await vi.waitFor(() => expect(sendSnapshot).toHaveBeenCalledOnce())
+            })
+            expect(broadcastRunStatusMock.mock.calls.some((call: any[]) => call[1] === 'idle')).toBe(false)
+            act(() => result.current.stop())
+            expect(useMessageStore.getState().getEntriesSnapshot(sessionId).find((e) => e.id === 'reply')).toEqual(reply)
+            expect(closed).toHaveBeenCalledOnce()
+            if (mode === 'send') {
+                expect(onRunFinish).toHaveBeenCalledOnce()
+                expect(onRunFinish).toHaveBeenCalledWith(true, undefined, { aborted: false })
+            }
+            expect(service.abortCalls).toEqual([])
+            expect(result.current.isStreaming).toBe(false)
+        } finally {
+            await act(async () => { release() })
+            unmount()
+        }
+        expect(broadcastRunStatusMock.mock.calls.filter((call: any[]) => call[1] === 'idle')).toHaveLength(1)
+    })
+
+    it('uses matching mirror idle to release a missing terminal without touching the successor', () => {
+        const sessionId = useSessionStore.getState().createSession({ id: 'missed-terminal' })
+        renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
+        const emit = nativeEventListeners[0]!
+        const stream = (runId: string, type: string) => emit({ kind: 'session:stream-event', data: JSON.stringify({
+            sessionId, runId, event: { sessionId, runId, type, entry: { kind: 'assistant', sessionId, id: runId,
+                createdAt: 1, status: 'streaming', stopReason: 'pending', content: [] }, entries: [] },
+        }) })
+        const idle = (runId: string) => emit({ kind: 'session:run-status', data: JSON.stringify({ sessionId, runId, status: 'idle' }) })
+        act(() => {
+            stream('a', 'agent-start')
+            idle('different')
+            stream('wrong', 'agent-start')
+            stream('wrong', 'assistant-start')
+            idle('a')
+            stream('b', 'agent-start')
+            idle('a')
+            stream('b', 'assistant-start')
+            stream('a', 'agent-end')
+        })
+        expect(useMessageStore.getState().getEntriesSnapshot(sessionId).map((row) => row.id)).toEqual(['b'])
+    })
+
+    it.each(['error', 'aborted'])('still accepts a late authoritative snapshot after %s and idle', (type) => {
+        const sessionId = useSessionStore.getState().createSession({ id: 'late-' + type })
+        renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
+        const emit = nativeEventListeners[0]!
+        const runId = 'run-' + type
+        const stream = (kind: string, entries?: UserEntry[]) => emit({ kind: 'session:stream-event', data: JSON.stringify({
+            sessionId, runId, event: { sessionId, runId, type: kind, message: 'oops', entries },
+        }) })
+        const rows: UserEntry[] = [{ id: 'authoritative', sessionId, kind: 'user', createdAt: 1, content: [] }]
+        act(() => {
+            stream('agent-start')
+            stream(type)
+            emit({ kind: 'session:run-status', data: JSON.stringify({ sessionId, runId, status: 'idle' }) })
+            stream('agent-end', rows)
+        })
+        expect(useMessageStore.getState().getEntriesSnapshot(sessionId)).toEqual(rows)
+    })
+
+    it.each([false, true])('sends a complete terminal snapshot before idle, including on legacy hosts (%s)', async (legacy) => {
+        const sendSnapshot = vi.fn().mockResolvedValue(undefined)
+        if (legacy) sendSnapshot.mockRejectedValue(new Error('Unknown RPC method "session:broadcastStreamSnapshot"'))
+        Object.assign(getHostBridge()!, { SessionBroadcastStreamSnapshot: sendSnapshot })
+        let entries: UserEntry[] = []
+        service.streamChat = async function* ({ sessionId, runId }) {
+            yield { type: 'agent-start', sessionId, runId }
+            entries = Array.from({ length: 1200 }, (_, index) => ({
+                id: 'row-' + index, sessionId, kind: 'user', createdAt: index + 1,
+                content: [{ type: 'text', text: '完整 🍵 " ' + index }],
+            }))
+            yield { type: 'agent-end', sessionId, runId, entries, parentToolCallId: 'nested', nested: true }
+        }
+        const { result, unmount } = renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
+        await act(async () => {
+            await result.current.send('start')
+            await vi.waitFor(() => expect(broadcastRunStatusMock.mock.calls.some((call: any[]) => call[1] === 'idle')).toBe(true))
+        })
+        unmount()
+        expect(sendSnapshot).toHaveBeenCalledOnce()
+        const [sessionId, runId, header, batches] = sendSnapshot.mock.calls[0]
+        expect(header).toEqual({ type: 'agent-end', sessionId, runId, parentToolCallId: 'nested', nested: true })
+        expect(batches.length).toBeGreaterThan(1)
+        expect(batches.flatMap((batch: string) => JSON.parse(batch))).toEqual(entries)
+        const standard = broadcastStreamEventMock.mock.calls.filter((call: any[]) => call[2]?.type === 'agent-end')
+        if (legacy) expect(standard).toEqual([[sessionId, runId, { ...header, entries }]])
+        else expect(standard).toHaveLength(0)
+        const order = legacy ? broadcastStreamEventMock.mock.invocationCallOrder : sendSnapshot.mock.invocationCallOrder
+        const sent = order[order.length - 1]
+        const idle = broadcastRunStatusMock.mock.calls.findIndex((call: any[]) => call[1] === 'idle')
+        expect(sent).toBeLessThan(broadcastRunStatusMock.mock.invocationCallOrder[idle])
+        expect(useMessageStore.getState().getEntriesSnapshot(sessionId)).toEqual(entries)
+    })
+
+    it('yields and checks ownership before using native string transfer for a flat image larger than one batch', async () => {
+        const send = vi.fn().mockResolvedValue(undefined)
+        Object.assign(getHostBridge()!, { SessionBroadcastStreamSnapshot: send })
+        const entry: UserEntry = { id: 'u', sessionId: 's', kind: 'user', createdAt: 1,
+            content: [{ type: 'image', mimeType: 'image/png', data: 'x'.repeat(4 * 1024 * 1024) }] }
+        const event = { type: 'agent-end' as const, sessionId: 's', runId: 'r', entries: [entry] }
+        let current = true
+        const stale = broadcastStreamEvent('s', 'r', event, () => current)
+        current = false
+        await stale
+        expect(broadcastStreamEventMock).not.toHaveBeenCalled()
+        const pending = broadcastStreamEvent('s', 'r', event, () => true)
+        expect(broadcastStreamEventMock).not.toHaveBeenCalled()
+        await pending
+        expect(broadcastStreamEventMock).not.toHaveBeenCalled()
+        expect(send).toHaveBeenCalledOnce()
+        expect(send.mock.calls[0][3][0].content[0]).toBe(entry.content[0])
+    })
+
+    it('keeps individual oversized image and text blocks out of JSON batches in mixed tool history', async () => {
+        const send = vi.fn().mockResolvedValue(undefined)
+        Object.assign(getHostBridge()!, { SessionBroadcastStreamSnapshot: send })
+        const image = { type: 'image' as const, mimeType: 'image/png', data: 'x'.repeat(2 * 1024 * 1024) }
+        const text = { type: 'text' as const, text: '中文\n🍵'.repeat(250000) }
+        const history: UserEntry[] = Array.from({ length: 520 }, (_, i) => ({
+            id: String(i), sessionId: 's', kind: 'user', createdAt: i,
+            content: [{ type: 'toolCall', id: 't', name: 'read', arguments: {} }],
+        }))
+        const single = { ...history[0], id: 'photo', content: [image] }
+        const album = { ...history[1], id: 'album', content: [image, text, image] }
+        const entries = [...history, single, album]
+        await broadcastStreamEvent('s', 'r', { type: 'agent-end', sessionId: 's', runId: 'r', entries }, () => true)
+        expect(send).toHaveBeenCalledOnce()
+        const batches = send.mock.calls[0][3]
+        const encoded = batches.filter((batch: unknown) => typeof batch === 'string')
+        expect(Math.max(...encoded.map((batch: string) => batch.length))).toBeLessThan(1024 * 1024)
+        expect(encoded.flatMap((batch: string) => JSON.parse(batch))).toEqual(history)
+        expect(batches.at(-2).content).toEqual([image])
+        expect(batches.at(-1).content).toEqual([image, text, image])
+    })
+
+    it('packs a sparse history by payload size rather than by entry count alone', async () => {
+        const send = vi.fn().mockResolvedValue(undefined)
+        Object.assign(getHostBridge()!, { SessionBroadcastStreamSnapshot: send })
+        const entries: UserEntry[] = Array.from({ length: 12 }, (_, index) => ({
+            id: String(index), sessionId: 's', kind: 'user', createdAt: index,
+            content: [{ type: 'image', mimeType: 'image/png', data: 'x'.repeat(512 * 1024) }],
+        }))
+        await broadcastStreamEvent('s', 'r', { type: 'agent-end', sessionId: 's', runId: 'r', entries }, () => true)
+        expect(send).toHaveBeenCalledOnce()
+        const batches = send.mock.calls[0][3] as string[]
+        expect(batches.length).toBeGreaterThan(1)
+        expect(Math.max(...batches.map((text) => text.length))).toBeLessThan(2 * 1024 * 1024)
+        expect(batches.flatMap((text) => JSON.parse(text))).toEqual(entries)
+        expect(broadcastStreamEventMock).not.toHaveBeenCalled()
+    })
+
+    it('slices an oversized content array while preserving one canonical entry with escaped text', async () => {
+        const send = vi.fn().mockResolvedValue(undefined)
+        Object.assign(getHostBridge()!, { SessionBroadcastStreamSnapshot: send })
+        const content = Array.from({ length: 12000 }, (_, index) => ({ type: 'text' as const, text: '🐟 " ] } \n' + index }))
+        const entry: UserEntry = { id: 'u', sessionId: 's', kind: 'user', createdAt: 1, content }
+        const stringify = vi.spyOn(JSON, 'stringify')
+        try {
+            await broadcastStreamEvent('s', 'r', { type: 'agent-end', sessionId: 's', runId: 'r', entries: [entry] }, () => true)
+            expect(send).toHaveBeenCalledOnce()
+            expect(stringify.mock.calls.some(([v]) => v === content || v === entry || v?.[0] === entry)).toBe(false)
+        } finally {
+            stringify.mockRestore()
+        }
+        const [batch] = send.mock.calls[0][3]
+        expect(batch.content.length).toBeGreaterThan(1)
+        expect({ ...batch.fields, content: batch.content.flatMap((part: string) => JSON.parse(part)) }).toEqual(entry)
+    })
+
+    it.each([false, true])('does not pin a finished run to an unresponsive terminal mirror (legacy: %s)', async (legacy) => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        vi.stubGlobal('MessageChannel', undefined)
+        const entries = Array.from({ length: 520 }, (_, index) => ({
+            id: String(index), sessionId: 'test', kind: 'user' as const, createdAt: index, content: [],
+        }))
+        let reject!: (error: Error) => void
+        const hung = new Promise<void>((_resolve, fail) => { reject = fail })
+        const missing = new Error('Unknown capability method: session:broadcastStreamSnapshot')
+        const send = vi.fn(() => legacy ? Promise.reject(missing) : hung)
+        Object.assign(getHostBridge()!, { SessionBroadcastStreamSnapshot: send })
+        broadcastStreamEventMock.mockReturnValue(hung)
+        try {
+            const done = vi.fn()
+            const mirror = broadcastStreamEvent('test', 'run', { type: 'agent-end', sessionId: 'test', runId: 'run', entries }, () => true)
+            void mirror?.then(done)
+            await vi.advanceTimersByTimeAsync(20)
+            expect(send).toHaveBeenCalledOnce()
+            expect(done).not.toHaveBeenCalled()
+            await vi.advanceTimersByTimeAsync(10_000)
+            expect(done).toHaveBeenCalledOnce()
+            reject(missing)
+            await vi.advanceTimersByTimeAsync(1)
+            expect(broadcastStreamEventMock).toHaveBeenCalledTimes(legacy ? 1 : 0)
+        } finally {
+            vi.unstubAllGlobals()
+        }
+    })
+
+    it('drops a stale terminal flight before packing or publishing to the bridge', async () => {
+        const sendSnapshot = vi.fn()
+        Object.assign(getHostBridge()!, { SessionBroadcastStreamSnapshot: sendSnapshot })
+        let current = true
+        const entries = Array.from({ length: 1024 }, (_, index) => ({
+            id: String(index), sessionId: 'test', kind: 'user' as const, createdAt: index, content: [],
+        }))
+        const pending = broadcastStreamEvent('test', 'run', { type: 'agent-end', sessionId: 'test', runId: 'run', entries }, () => current)
+        current = false
+        await pending
+        expect(sendSnapshot).not.toHaveBeenCalled()
+        expect(broadcastStreamEventMock).not.toHaveBeenCalled()
     })
 
     it('Host mode broadcasts SessionBroadcastRunStatus and SessionBroadcastStreamEvent', async () => {

@@ -299,6 +299,84 @@ describe('Session Sync IPC & Broadcast', () => {
         expect(abortData.reason).toBe('user requested abort')
     })
 
+    it('yields between terminal batches and never publishes a partially validated snapshot', async () => {
+        const header = { type: 'agent-end', sessionId: 'sess-1', runId: 'run-1' }
+        const mirror = vi.spyOn(services.webServerService, 'broadcastEvent')
+        const tick = vi.fn()
+        let time = 0
+        const clock = vi.spyOn(performance, 'now').mockImplementation(() => time += 10)
+        try {
+            setImmediate(tick)
+            const send = (batches: string[]) => invokeRpc('session:broadcastStreamSnapshot', 'sess-1', 'run-1', header, batches)
+            await expect(send(['[1]', '[2]', 'bad'])).rejects.toThrow()
+            expect(mirror).not.toHaveBeenCalled()
+            await send(['[1]', '[2]', '[3]'])
+            expect(tick).toHaveBeenCalledOnce()
+            expect(mirror).toHaveBeenCalledOnce()
+            expect(JSON.parse(mirror.mock.calls[0][0].data!).event.entries).toEqual([1, 2, 3])
+        } finally {
+            clock.mockRestore()
+        }
+    })
+
+    it('escapes oversized native fields in slices and validates all mixed content before emitting once', async () => {
+        const header = { type: 'agent-end', sessionId: 'sess-1', runId: 'run-1' }
+        const mirror = vi.spyOn(services.webServerService, 'broadcastEvent')
+        const send = (batches: unknown[]) => invokeRpc('session:broadcastStreamSnapshot', 'sess-1', 'run-1', header, batches)
+        const text = 'x'.repeat(512 * 1024 - 1) + '🍵"\n]}' + 'z'.repeat(1024 * 1024) + '\ud800'
+        const block = { type: 'text', text, signature: text }
+        const image = { type: 'image', mimeType: 'image/png', data: 'a'.repeat(2 * 1024 * 1024) }
+        const fields = { id: 'album', kind: 'user', sessionId: 'sess-1', createdAt: 1, extra: undefined }
+        const input = { fields, content: [image, '[{"type":"text","text":"before"}]', block, image] }
+        for (const invalid of [
+            { fields, content: ['[1]', '[broken'] }, { fields: { ...fields, content: [] }, content: [] },
+            { fields: [], content: [image] }, { fields, content: [null] }, { fields, content: 'bad' },
+        ]) await expect(send(['[1]', invalid])).rejects.toThrow()
+        expect(mirror).not.toHaveBeenCalled()
+        const stringify = vi.spyOn(JSON, 'stringify')
+        try {
+            await send(['[1]', input, { fields: { kind: 'compaction', summary: text } }, '[2]'])
+            expect(stringify.mock.calls.some(([v]) => v === input || v === image || v === block ||
+                (typeof v === 'string' && v.length > 512 * 1024))).toBe(false)
+        } finally {
+            stringify.mockRestore()
+        }
+        expect(mirror).toHaveBeenCalledOnce()
+        expect(JSON.parse(mirror.mock.calls[0][0].data!).event.entries).toEqual([
+            1, { ...fields, content: [image, { type: 'text', text: 'before' }, block, image] },
+            { kind: 'compaction', summary: text }, 2,
+        ])
+    })
+
+    it('reassembles a single authoritative terminal event for peers without echoing it to the sender', async () => {
+        const header = { type: 'agent-end', sessionId: 'sess-1', runId: 'run-1', parentToolCallId: 'tool', nested: true }
+        const entries = [{ id: 'user', text: '多语言 🍵' }, { id: 'tool', value: ['\n', '"', ']'] }]
+        const mirror = vi.spyOn(services.webServerService, 'broadcastEvent')
+        const send = (batches: string[]) => invokeRpc('session:broadcastStreamSnapshot', 'sess-1', 'run-1', header, batches)
+        // Validation must not be followed by a second serialization of all decoded history.
+        const batches = entries.map((entry) => '  ' + JSON.stringify([entry]) + '\n')
+        const stringify = vi.spyOn(JSON, 'stringify')
+        try {
+            await send(['[]', batches[0], '[ ]', batches[1], '[]'])
+            const encodedHistory = stringify.mock.calls.some(([value]) =>
+                Array.isArray(value?.event?.entries) && value.event.entries.length > 0)
+            expect(encodedHistory).toBe(false)
+        } finally {
+            stringify.mockRestore()
+        }
+        expect(mirror).toHaveBeenCalledOnce()
+        const [event, source] = mirror.mock.calls[0]
+        expect(source).toBe('desktop-main')
+        expect(event.kind).toBe('session:stream-event')
+        expect(JSON.parse(event.data!)).toEqual({ sessionId: 'sess-1', runId: 'run-1', event: { ...header, entries } })
+        expect(sentEvents.some((item) => item.kind === 'session:stream-event')).toBe(false)
+        await expect(send(['[]', '{}'])).rejects.toThrow()
+        await expect(send(['[bad'])).rejects.toThrow()
+        await expect(send(['[]', '[] , []'])).rejects.toThrow()
+        await expect(invokeRpc('session:broadcastStreamSnapshot', 'sess-1', 'run-1', { ...header, entries }, ['[]'])).rejects.toThrow()
+        expect(mirror).toHaveBeenCalledOnce()
+    })
+
     it('broadcasts full session item and events on session CRUD operations (setMeta, set, delete)', async () => {
         const sessionMeta: Partial<SessionItem> & { id: string } = {
             id: 'sess-crud',
@@ -319,11 +397,18 @@ describe('Session Sync IPC & Broadcast', () => {
         expect(typeof fullItem.updatedAt).toBe('number')
 
         // 2. set entries
-        await invokeRpc('session:set', 'sess-crud', [{ id: 'entry-1', kind: 'user', content: [{ type: 'text', text: 'Hi' }] }])
+        const revision = await invokeRpc('session:set', 'sess-crud', [{ id: 'entry-1', kind: 'user', content: [{ type: 'text', text: 'Hi' }] }])
         const entriesEvent = sentEvents.find((e) => e.kind === 'session:entries-updated')
         expect(entriesEvent).toBeDefined()
         expect(entriesEvent!.operationId).toBe('entries-sess-crud')
         expect(JSON.parse(entriesEvent!.data!)).toEqual({ sessionId: 'sess-crud' })
+
+        const delta = { entryOffset: 1, baseLength: 1, expectedEntriesRevision: revision,
+            entries: [{ id: 'entry-2', sessionId: 'sess-crud', kind: 'assistant', text: 'Reply' }] }
+        const changed = await invokeRpc('session:setDelta', 'sess-crud', delta)
+        expect(changed).not.toEqual(revision)
+        await expect(invokeRpc('session:setDelta', 'sess-crud', delta)).rejects.toThrow('SESSION_HISTORY_CONFLICT')
+        expect(sentEvents.filter((e) => e.kind === 'session:entries-updated')).toHaveLength(2)
 
         // 3. delete
         await invokeRpc('session:delete', 'sess-crud')
@@ -421,15 +506,26 @@ describe('Session Sync IPC & Broadcast', () => {
             }),
         })
 
-        await fetch(`http://127.0.0.1:${port}/api/rpc`, {
+        const saved = await fetch(`http://127.0.0.1:${port}/api/rpc`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 id: 'rpc_6',
                 method: 'SessionSet',
-                args: ['sess-web-meta', { messages: [] }],
+                args: ['sess-web-meta', { entries: [{ id: 'web-prompt', kind: 'user', text: 'Hi' }] }],
             }),
         })
+
+        const tail = await fetch(`http://127.0.0.1:${port}/api/rpc`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                id: 'rpc_6_delta', method: 'SessionSetDelta',
+                args: ['sess-web-meta', { entryOffset: 1, baseLength: 1, expectedEntriesRevision: (await saved.json()).result,
+                    entries: [{ id: 'web-reply', sessionId: 'sess-web-meta', kind: 'assistant', text: 'reply' }] }],
+            }),
+        })
+        expect((await tail.json()).result).toMatch(/^[0-9a-f]{64}$/)
 
         await fetch(`http://127.0.0.1:${port}/api/rpc`, {
             method: 'POST',

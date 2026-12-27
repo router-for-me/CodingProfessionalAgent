@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { migrateLegacyMessages } from '@/features/agent-runtime/session/migration'
+import { freezeOwnedEntry } from '@/features/agent-runtime/session/historySnapshots'
 import {
   projectConversation,
   type ProjectConversationOptions,
@@ -92,6 +93,7 @@ interface MessageState {
   replaceEntry: (entry: ConversationEntry) => void
   removeEntry: (sessionId: string, entryId: string) => void
   getEntries: (sessionId: string) => ConversationEntry[]
+  getEntriesSnapshot: (sessionId: string) => readonly ConversationEntry[]
   getDisplayMessages: (
     sessionId: string,
     options?: ProjectConversationOptions,
@@ -131,15 +133,19 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function deepEqual(a: unknown, b: unknown): boolean {
+function deepEqual(a: unknown, b: unknown, pairs?: WeakMap<object, object>): boolean {
   if (Object.is(a, b)) return true
-  if (typeof a !== typeof b) return false
-  if (a === null || b === null) return a === b
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false
+  // Only allocate for distinct objects. Tool payloads can contain cycles or shared references.
+  pairs ??= new WeakMap()
+  if (pairs.has(a) || pairs.has(b)) return pairs.get(a) === b && pairs.get(b) === a
+  pairs.set(a, b)
+  pairs.set(b, a)
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b)) return false
     if (a.length !== b.length) return false
     for (let i = 0; i < a.length; i += 1) {
-      if (!deepEqual(a[i], b[i])) return false
+      if (!deepEqual(a[i], b[i], pairs)) return false
     }
     return true
   }
@@ -151,20 +157,7 @@ function deepEqual(a: unknown, b: unknown): boolean {
   if (aKeys.length !== bKeys.length) return false
   for (const key of aKeys) {
     if (!Object.prototype.hasOwnProperty.call(b, key)) return false
-    if (!deepEqual(a[key], b[key])) return false
-  }
-  return true
-}
-
-function areEntriesEqual(
-  a: readonly ConversationEntry[] | undefined,
-  b: readonly ConversationEntry[],
-): boolean {
-  if (a === b) return true
-  if (!a) return b.length === 0
-  if (a.length !== b.length) return false
-  for (let i = 0; i < a.length; i += 1) {
-    if (!deepEqual(a[i], b[i])) return false
+    if (!deepEqual(a[key], b[key], pairs)) return false
   }
   return true
 }
@@ -215,14 +208,23 @@ function createEntriesMap(
   return map
 }
 
-function freezeSessionEntries(
-  entries: ConversationEntry[],
-): ConversationEntry[] {
-  // Freeze array + top-level entries so accidental component mutation fails.
-  for (const entry of entries) {
-    Object.freeze(entry)
-  }
-  return Object.freeze(entries) as ConversationEntry[]
+// A shallowly frozen array supplied by a caller is not a trusted persistence snapshot.
+const ownedSnapshots = new WeakSet<readonly ConversationEntry[]>()
+
+export function isMessageSnapshot(entries: readonly ConversationEntry[]): boolean {
+    return ownedSnapshots.has(entries)
+}
+
+const EMPTY_ENTRIES: readonly ConversationEntry[] = Object.freeze([])
+
+function snapshotEntry(entry: ConversationEntry): ConversationEntry {
+    return freezeOwnedEntry(cloneEntry(entry))
+}
+
+function freezeEntryList(entries: ConversationEntry[]): ConversationEntry[] {
+    Object.freeze(entries)
+    ownedSnapshots.add(entries)
+    return entries
 }
 
 function setSessionEntriesWithLru(
@@ -232,7 +234,7 @@ function setSessionEntriesWithLru(
 ): { nextState: Partial<MessageState>; evictedSessionIds: string[] } {
   touchSessionAccess(sessionId)
   const next = createEntriesMap(state.entriesBySession)
-  next[sessionId] = freezeSessionEntries(entries)
+  next[sessionId] = freezeEntryList(entries)
 
   const max = state.maxCachedSessions || DEFAULT_MAX_CACHED_SESSIONS
   const allKeys = Object.keys(next)
@@ -263,12 +265,10 @@ function setSessionEntriesWithLru(
   }
 }
 
-function setSessionEntries(
-  state: MessageState,
-  sessionId: string,
-  entries: ConversationEntry[],
-): Partial<MessageState> {
-  return setSessionEntriesWithLru(state, sessionId, entries).nextState
+function emitSessionEvictions(sessionIds: readonly string[]): void {
+  for (const sessionId of sessionIds) {
+    emitMessageEvent({ type: 'session-evicted', sessionId })
+  }
 }
 
 function ownSessionEntries(
@@ -514,7 +514,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       const list = ownSessionEntries(state.entriesBySession, sessionId) ?? []
       const res = setSessionEntriesWithLru(state, sessionId, [
         ...list,
-        cloneEntry(entry),
+        snapshotEntry(entry),
       ])
       evicted = res.evictedSessionIds
       return res.nextState
@@ -523,9 +523,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     if (entries) {
       emitMessageEvent({ type: 'entries-updated', sessionId, entries })
     }
-    for (const evictedId of evicted) {
-      emitMessageEvent({ type: 'session-evicted', sessionId: evictedId })
-    }
+    emitSessionEvictions(evicted)
   },
 
   replaceEntry: (entry) => {
@@ -534,7 +532,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     set((state) => {
       const list = ownSessionEntries(state.entriesBySession, sessionId) ?? []
       const index = list.findIndex((item) => item.id === entry.id)
-      const next = cloneEntry(entry)
+      const next = snapshotEntry(entry)
       if (index === -1) {
         // Explicit upsert: missing id is appended so streaming start races are safe.
         // If there are pending user messages waiting to run, insert the active run's entry
@@ -573,20 +571,21 @@ export const useMessageStore = create<MessageState>((set, get) => ({
         skipExpensiveProjections: isStreamingAssistant,
       })
     }
-    for (const evictedId of evicted) {
-      emitMessageEvent({ type: 'session-evicted', sessionId: evictedId })
-    }
+    emitSessionEvictions(evicted)
   },
 
   removeEntry: (sessionId, entryId) => {
     let removed = false
+    let evicted: string[] = []
     set((state) => {
       const list = ownSessionEntries(state.entriesBySession, sessionId)
       if (!list) return state
       const next = list.filter((entry) => entry.id !== entryId)
       if (next.length === list.length) return state
       removed = true
-      return setSessionEntries(state, sessionId, next)
+      const res = setSessionEntriesWithLru(state, sessionId, next)
+      evicted = res.evictedSessionIds
+      return res.nextState
     })
     const entries = ownSessionEntries(get().entriesBySession, sessionId)
     emitMessageEvent({
@@ -595,15 +594,15 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       entries: entries ?? [],
       removedEntryIds: removed ? [entryId] : [],
     })
+    emitSessionEvictions(evicted)
   },
 
-  getEntries: (sessionId) => {
+  getEntries: (sessionId) => cloneEntries(get().getEntriesSnapshot(sessionId)),
+
+  getEntriesSnapshot: (sessionId) => {
     const entries = ownSessionEntries(get().entriesBySession, sessionId)
-    if (entries && entries.length > 0) {
-      touchSessionAccess(sessionId)
-      return cloneEntries(entries)
-    }
-    return []
+    if (entries?.length) touchSessionAccess(sessionId)
+    return entries ?? EMPTY_ENTRIES
   },
 
   getDisplayMessages: (sessionId, options) => {
@@ -620,22 +619,28 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     let removedEntryIds: string[] = []
     set((state) => {
       const existing = ownSessionEntries(state.entriesBySession, sessionId)
-      if (areEntriesEqual(existing, entries)) {
+      let changed = (existing?.length ?? 0) !== entries.length
+      const next = entries.map((entry, index) => {
+        const previous = existing?.[index]
+        if (previous && deepEqual(previous, entry)) return previous
+        changed = true
+        return snapshotEntry(entry)
+      })
+      if (!changed) {
         touchSessionAccess(sessionId)
         return state
       }
-      const nextIds = new Set(entries.map((entry) => entry.id))
       if (options?.historyMutation === 'truncate') {
+        const nextIds = new Set(entries.map((entry) => entry.id))
         removedEntryIds = (existing ?? []).filter((entry) => !nextIds.has(entry.id)).map((entry) => entry.id)
       }
-      const res = setSessionEntriesWithLru(state, sessionId, cloneEntries(entries))
+      const res = setSessionEntriesWithLru(state, sessionId, next)
       evicted = res.evictedSessionIds
       return res.nextState
     })
-    emitMessageEvent({ type: 'entries-updated', sessionId, entries, removedEntryIds })
-    for (const evictedId of evicted) {
-      emitMessageEvent({ type: 'session-evicted', sessionId: evictedId })
-    }
+    const snapshot = ownSessionEntries(get().entriesBySession, sessionId) ?? EMPTY_ENTRIES
+    emitMessageEvent({ type: 'entries-updated', sessionId, entries: snapshot, removedEntryIds })
+    emitSessionEvictions(evicted)
   },
 
   removeSessionMessages: (sessionId) => {
@@ -662,13 +667,17 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       const sessionId = key
       const value = (source as Record<string, unknown>)[sessionId]
       const result = migrateSession(sessionId, value)
-      next[sessionId] = freezeSessionEntries(result.entries)
+      for (const entry of result.entries) freezeOwnedEntry(entry)
+      next[sessionId] = freezeEntryList(result.entries)
       if (result.diagnostic) diagnostics.push(result.diagnostic)
       emitMessageEvent({ type: 'entries-updated', sessionId, entries: result.entries })
     }
 
+    const evicted = Object.keys(get().entriesBySession).filter((id) => !ownSessionEntries(next, id))
+    sessionAccessOrder = Object.keys(next)
     hydrateDiagnostics = diagnostics
     set({ entriesBySession: next })
+    emitSessionEvictions(evicted)
   },
 
   getHydrateDiagnostics: () => hydrateDiagnostics.slice(),
@@ -695,19 +704,18 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     const remigrated = applyLegacyPatchToEntry(target, patch)
     if (remigrated.length === 0) return
 
+    let evicted: string[] = []
     set((state) => {
       const list = ownSessionEntries(state.entriesBySession, sessionId) ?? []
       const index = list.findIndex((entry) => entry.id === messageId)
-      if (index === -1) {
-        return setSessionEntries(state, sessionId, [
-          ...list,
-          ...cloneEntries(remigrated),
-        ])
-      }
       const updated = list.slice()
-      updated[index] = cloneEntry(remigrated[0])
-      return setSessionEntries(state, sessionId, updated)
+      if (index === -1) updated.push(...remigrated.map(snapshotEntry))
+      else updated[index] = snapshotEntry(remigrated[0])
+      const res = setSessionEntriesWithLru(state, sessionId, updated)
+      evicted = res.evictedSessionIds
+      return res.nextState
     })
+    emitSessionEvictions(evicted)
   },
 
   updateToolPart: (sessionId, messageId, toolId, patch) => {

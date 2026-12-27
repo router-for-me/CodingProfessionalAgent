@@ -13,6 +13,7 @@ import { useSessionStore } from '@/stores/sessionStore'
 import { useProjectStore } from '@/stores/projectStore'
 import { useSessionRunStore } from '@/stores/sessionRunStore'
 import { useSubAgentStore } from '@/stores/subAgentStore'
+import { useToolOverlayStore } from '@/stores/toolOverlayStore'
 import { useCompactionOverlayStore } from '@/stores/compactionOverlayStore'
 import { useMessageStore } from '@/stores/messageStore'
 import { useUiStore } from '@/stores/uiStore'
@@ -181,6 +182,75 @@ describe('createHostServices', () => {
 
     afterEach(() => {
         setHostBridge(null)
+    })
+
+    it('scopes resumability and tool overlay notifications to the observed session', () => {
+        const chat = createHostServices().chatMessages!
+        const messages = useMessageStore.getState()
+        const runs = useSessionRunStore.getState()
+        const agents = useSubAgentStore.getState().agents
+        const overlays = useToolOverlayStore.getState()
+        const run = { sessionId: 'other', runId: 'r', status: 'running' as const, clientId: 'c', updatedAt: 1 }
+        const agent = {
+            id: 'agent', name: 'Agent', color: 'blue', icon: 'atom' as const, parentSessionId: 'other',
+            sessionId: 'child', modelId: 'model', status: 'running' as const, createdAt: 1, updatedAt: 1,
+        }
+        const listener = vi.fn()
+        const overlayListener = vi.fn()
+        const unsubscribe = chat.subscribeSessionResumable!('visible', listener)
+        const stopOverlays = chat.subscribeToolOverlays!('visible', overlayListener)
+        try {
+            messages.appendEntry({ id: 'u', sessionId: 'other', kind: 'user', createdAt: 1, content: [] })
+            runs.setRun('other', run)
+            useSubAgentStore.setState({ agents: [agent] })
+            overlays.patch('other', 'tool', 'r', { status: 'running' })
+            expect(listener).not.toHaveBeenCalled()
+            expect(overlayListener).not.toHaveBeenCalled()
+
+            messages.appendEntry({ id: 'u', sessionId: 'visible', kind: 'user', createdAt: 1, content: [] })
+            expect(chat.isSessionResumable!('visible')).toBe(true)
+            expect(listener).toHaveBeenCalledTimes(1)
+            runs.setRun('visible', { ...run, sessionId: 'visible' })
+            expect(chat.isSessionResumable!('visible')).toBe(false)
+            expect(listener).toHaveBeenCalledTimes(2)
+            messages.appendEntry({ id: 'a', sessionId: 'visible', kind: 'assistant', createdAt: 2,
+                content: [], status: 'done', stopReason: 'stop' })
+            runs.clearRun('visible')
+            expect(listener).toHaveBeenCalledTimes(2)
+            useSubAgentStore.setState({ agents: [{ ...agent, parentSessionId: 'visible' }] })
+            expect(listener).toHaveBeenCalledTimes(3)
+            expect(chat.isSessionResumable!('visible')).toBe(true)
+            overlays.patch('visible', 'tool', 'r', { status: 'running' })
+            expect(overlayListener).toHaveBeenCalledTimes(1)
+            expect(chat.getEntriesSnapshot!('visible')).toBe(useMessageStore.getState().entriesBySession.visible)
+        } finally {
+            unsubscribe()
+            stopOverlays()
+            useSubAgentStore.setState({ agents })
+            useToolOverlayStore.setState({ bySession: overlays.bySession })
+            useSessionRunStore.setState({ activeRuns: runs.activeRuns })
+            useMessageStore.setState({ entriesBySession: messages.entriesBySession })
+        }
+    })
+
+    it('does not copy a warm history when a read-only surface only ensures it is loaded', async () => {
+        const id = 'ensure-warm'
+        const chat = createHostServices().chatMessages!
+        const store = useMessageStore.getState()
+        const copy = vi.fn(store.getEntries)
+        setHostBridge({ SessionGet: vi.fn(async () => ({ entries: [
+            { id: 'u', kind: 'user', sessionId: id, createdAt: 1, content: [] },
+        ] })) } as any)
+        try {
+            await chat.ensureSessionLoaded!(id)
+            useMessageStore.setState({ getEntries: copy })
+            await chat.ensureSessionLoaded!(id)
+            expect(chat.getEntriesSnapshot!(id)).toHaveLength(1)
+            expect(copy).not.toHaveBeenCalled()
+        } finally {
+            useMessageStore.setState({ getEntries: store.getEntries })
+            store.removeSessionMessages(id)
+        }
     })
 
     it('notifies chat message subscribers only for their session', () => {

@@ -57,7 +57,7 @@ import {
     isSubAgentCleared,
 } from '@cpa/plugin-api'
 import { setDefaultHostServices } from '@cpa/plugin-ui'
-import { isSessionResumable } from '@/features/agent-runtime/session/unfinished'
+import { hasUnfinishedSubAgent, isSessionResumable } from '@/features/agent-runtime/session/unfinished'
 import { selectClearablePreCompactionSubAgents } from '@/features/agent-runtime/host/subAgentClear'
 import { rendererRegistry, type RendererRegistry } from '@/plugins/platform/rendererRegistry'
 import { pluginPlatformCoordinator } from '@/plugins/platform/PluginPlatformCoordinator'
@@ -99,7 +99,7 @@ import {
     flushPendingPersistence,
     flushPendingSettingsSaves,
     registerPendingSettingsSave,
-    ensureSessionLoaded,
+    ensureSessionSnapshot,
     captureSessionMetadataAcknowledgement,
     captureSessionSpeedAcknowledgement,
     selectSessionAndSyncBotRead,
@@ -435,7 +435,7 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
             atEntryId?: string,
             options?: ForkSessionExtraOptions,
         ): Promise<string | undefined> {
-            await ensureSessionLoaded(sessionId)
+            await ensureSessionSnapshot(sessionId)
             const res = forkSession({
                 sessionId,
                 messageId: atEntryId,
@@ -2024,6 +2024,9 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
         getEntries(sessionId: string): readonly any[] {
             return useMessageStore.getState().getEntries(sessionId)
         },
+        getEntriesSnapshot(sessionId: string): readonly any[] {
+            return useMessageStore.getState().getEntriesSnapshot(sessionId)
+        },
         replaceSessionEntries(sessionId: string, entries: readonly any[], options?: { historyMutation: 'truncate' }): void {
             useMessageStore.getState().replaceSessionEntries(sessionId, entries as any, options)
         },
@@ -2050,7 +2053,7 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
             }
         },
         async ensureSessionLoaded(sessionId: string): Promise<void> {
-            await ensureSessionLoaded(sessionId)
+            await ensureSessionSnapshot(sessionId)
         },
         schedulePersist(immediate?: boolean): void {
             schedulePersist(immediate)
@@ -2060,7 +2063,7 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
             atEntryId?: string,
             options?: ForkSessionExtraOptions,
         ): Promise<string | undefined> {
-            await ensureSessionLoaded(sessionId)
+            await ensureSessionSnapshot(sessionId)
             const res = forkSession({
                 sessionId,
                 messageId: atEntryId,
@@ -2077,9 +2080,9 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
         getToolOverlays(sessionId: string): Readonly<Record<string, any>> {
             return useToolOverlayStore.getState().bySession[sessionId] ?? EMPTY_TOOL_OVERLAYS
         },
-        subscribeToolOverlays(_sessionId: string, listener: () => void): () => void {
-            return useToolOverlayStore.subscribe(() => {
-                listener()
+        subscribeToolOverlays(sessionId: string, listener: () => void): () => void {
+            return useToolOverlayStore.subscribe((state, previous) => {
+                if (state.bySession[sessionId] !== previous.bySession[sessionId]) listener()
             })
         },
         isCompacting(sessionId: string): boolean {
@@ -2189,15 +2192,29 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
             if (runState && runState.status && runState.status !== 'idle') {
                 return false
             }
-            const entries = useMessageStore.getState().getEntries(sessionId)
+            const entries = useMessageStore.getState().getEntriesSnapshot(sessionId)
             const subAgents = useSubAgentStore.getState().agents
             return isSessionResumable(entries, subAgents, sessionId)
         },
         subscribeSessionResumable(sessionId: string, listener: () => void): () => void {
             if (!sessionId) return () => {}
-            const unsubMessages = useMessageStore.subscribe(listener)
-            const unsubRuns = useSessionRunStore.subscribe(listener)
-            const unsubSubAgents = useSubAgentStore.subscribe(listener)
+            let resumable = chatMessages.isSessionResumable?.(sessionId)
+            const refresh = () => {
+                const next = chatMessages.isSessionResumable?.(sessionId)
+                if (next === resumable) return
+                resumable = next
+                listener()
+            }
+            const unsubMessages = useMessageStore.subscribe((state, previous) => {
+                if (state.entriesBySession[sessionId] !== previous.entriesBySession[sessionId]) refresh()
+            })
+            const unsubRuns = useSessionRunStore.subscribe((state, previous) => {
+                if (state.activeRuns[sessionId]?.status !== previous.activeRuns[sessionId]?.status) refresh()
+            })
+            const unsubSubAgents = useSubAgentStore.subscribe((state, previous) => {
+                if (state.agents !== previous.agents &&
+                    hasUnfinishedSubAgent(state.agents, sessionId) !== hasUnfinishedSubAgent(previous.agents, sessionId)) refresh()
+            })
             return () => {
                 unsubMessages()
                 unsubRuns()
@@ -2511,7 +2528,7 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
         getClearablePreCompactionCount(parentSessionId: string): number {
             if (!parentSessionId) return 0
             const allAgents = useSubAgentStore.getState().agents
-            const entries = useMessageStore.getState().getEntries(parentSessionId)
+            const entries = useMessageStore.getState().getEntriesSnapshot(parentSessionId)
             return selectClearablePreCompactionSubAgents(allAgents, entries, {
                 parentSessionId,
                 isLive: checkSubAgentLive,
@@ -2546,11 +2563,11 @@ export function createHostServices(options: CreateHostServicesOptions = {}): Hos
             parentSessionId: string,
         ): Promise<readonly string[]> {
             if (!parentSessionId) return []
-            let entries = useMessageStore.getState().getEntries(parentSessionId)
+            let entries = useMessageStore.getState().getEntriesSnapshot(parentSessionId)
             if (entries.length === 0) {
                 try {
-                    await ensureSessionLoaded(parentSessionId)
-                    entries = useMessageStore.getState().getEntries(parentSessionId)
+                    await ensureSessionSnapshot(parentSessionId)
+                    entries = useMessageStore.getState().getEntriesSnapshot(parentSessionId)
                 } catch {
                     // Best-effort load before evaluating compaction boundary.
                 }

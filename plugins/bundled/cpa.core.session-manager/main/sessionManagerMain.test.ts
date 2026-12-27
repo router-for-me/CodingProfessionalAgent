@@ -15,7 +15,7 @@ function entriesRevision(payloads: string[]): string {
 }
 
 describe('cpa.core.session-manager main entry', () => {
-    it('registers services and all 25 session RPC methods on activation', async () => {
+    it('registers services and all 27 session RPC methods on activation', async () => {
         const harness = createPluginTestHarness(sessionManagerMainEntry, {
             manifest,
         })
@@ -26,7 +26,7 @@ describe('cpa.core.session-manager main entry', () => {
         expect(services.map((s) => s.id).sort()).toEqual(['sessionRunRegistry', 'sessionService'])
 
         const rpcs = harness.getRegistered('rpc')
-        expect(rpcs).toHaveLength(25)
+        expect(rpcs).toHaveLength(27)
         const rpcMethods = rpcs.map((r) => r.id).sort()
         expect(rpcMethods).toEqual([
             'session:abortRun',
@@ -34,6 +34,7 @@ describe('cpa.core.session-manager main entry', () => {
             'session:broadcastResumePromptState',
             'session:broadcastRunStatus',
             'session:broadcastStreamEvent',
+            'session:broadcastStreamSnapshot',
             'session:broadcastSubAgentState',
             'session:claimPendingDelegateRuns',
             'session:clearSubAgents',
@@ -51,6 +52,7 @@ describe('cpa.core.session-manager main entry', () => {
             'session:resumePromptAction',
             'session:search',
             'session:set',
+            'session:setDelta',
             'session:setMeta',
             'session:setSystemPrompt',
             'session:updateSubAgent',

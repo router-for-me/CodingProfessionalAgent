@@ -68,6 +68,10 @@ export class SessionService {
     return this.dbService.set(sessionId, data)
   }
 
+  async setDelta(sessionId: string, data: unknown): Promise<string> {
+    return this.dbService.setDelta(sessionId, data)
+  }
+
   async getSystemPrompt(sessionId: string): Promise<string | null> {
     return this.dbService.getSystemPrompt(sessionId)
   }

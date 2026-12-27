@@ -25,6 +25,7 @@ import {
     redactDeep,
     redactSecrets,
     sanitizeEvent,
+    sanitizeStreamEvent,
     type CLIProxyAPIAgentServiceDependencies,
 } from './CLIProxyAPIAgentService'
 import type { LoadResourceSnapshotInput } from './context/resourceLoader'
@@ -1463,6 +1464,119 @@ function createWorktreePrepareInput(
                     (e) => e.type === 'aborted' || e.type === 'agent-end',
                 ) || rest.length >= 0,
             ).toBe(true)
+        })
+
+        it('closes the child run on both adapters when stopped between terminal slices and accepts sendMessage', async () => {
+            const { service, fakeClient } = createService()
+            const sessionId = 'sliced-child'
+            const parentSessionId = 'parent'
+            await service.prepare({
+                baseUrl: 'http://127.0.0.1:8317', apiKey: 'key', modelId: modelBase.id, models: [modelBase],
+                reasoningLevel: 'medium', speed: 'standard', requestApproval: false, sessionId: parentSessionId,
+            })
+            service.subAgents.hydrate([{
+                id: 'child', name: 'Worker', sessionId, parentSessionId, status: 'aborted',
+                modelId: modelBase.id, color: '#3dd68c', icon: 'atom', createdAt: 1, updatedAt: 2,
+            }])
+            for (const text of ['first', 'retry']) {
+                fakeClient.queue({ kind: 'stream', final: (seed) => doneAssistant(seed, {
+                    content: [{ type: 'text', text }], stopReason: 'stop',
+                }) })
+            }
+            const stores = [0, 1].map(() => ({
+                getEntries: () => [], replaceEntry: vi.fn(), appendEntry: vi.fn(),
+                removeEntry: vi.fn(), replaceSessionEntries: vi.fn(),
+            }))
+            const adapters = stores.map((store) => createAgentEventAdapter(store))
+            const events: AgentRunEvent[] = []
+            let resume: (() => void) | undefined
+            let now = 0
+            service.subAgents.subscribe({
+                onStateChange() {},
+                onEvent(event: AgentRunEvent) {
+                    events.push(event)
+                    adapters[0].apply(event)
+                    adapters[1].apply(JSON.parse(JSON.stringify(event)))
+                    if (event.type !== 'assistant-end' || resume) return
+                    vi.spyOn(performance, 'now').mockImplementation(() => now += 10)
+                    vi.stubGlobal('MessageChannel', class {
+                        port1 = { onmessage: () => {}, close: () => {} }
+                        port2 = { postMessage: () => { resume = () => this.port1.onmessage() }, close: () => {} }
+                    })
+                },
+            })
+            const first = service.subAgents.resumeSubAgent('child', {
+                entries: Array.from({ length: 600 }, (_, i) => userEntry('u-' + i, 'prompt', sessionId)),
+            })
+            try {
+                await vi.waitFor(() => expect(resume).toBeDefined())
+                const runId = events[0].runId
+                service.subAgents.stop('child')
+                vi.unstubAllGlobals()
+                vi.restoreAllMocks()
+                resume!()
+                await first
+                expect(service.subAgents.list()[0].status).toBe('aborted')
+                expect((await service.subAgents.sendMessage('child', 'try again')).isError).toBeFalsy()
+                for (const store of stores) {
+                    expect(store.replaceEntry).toHaveBeenCalledWith(expect.objectContaining({
+                        content: [{ type: 'text', text: 'retry' }], status: 'done',
+                    }))
+                    expect(store.replaceSessionEntries).toHaveBeenCalledTimes(1)
+                }
+                expect(events.filter((e) => e.type === 'agent-end' && e.runId === runId))
+                    .toEqual([{ type: 'agent-end', sessionId, runId }])
+                for (const adapter of adapters) expect(adapter.getActiveRunId(sessionId)).toBeNull()
+            } finally {
+                vi.unstubAllGlobals()
+                resume?.()
+                await first
+                for (const adapter of adapters) adapter.dispose()
+                await service.dispose()
+            }
+        })
+
+        it('cancels between terminal slices and releases only the old token for an immediate retry', async () => {
+            const { service, fakeClient } = createService()
+            const prepared = await service.prepare({
+                baseUrl: 'http://127.0.0.1:8317', apiKey: 'key', modelId: modelBase.id, models: [modelBase],
+                reasoningLevel: 'medium', speed: 'standard', requestApproval: false,
+            })
+            fakeClient.queue({ kind: 'stream', final: (seed) => doneAssistant(seed, { stopReason: 'stop' }) })
+            const entries = Array.from({ length: 600 }, (_, i) => userEntry('u-' + i, 'prompt'))
+            const input = { prepared, sessionId: 'sess-1', entries, userEntry: entries[entries.length - 1] }
+            const iterator = service.streamChat({ ...input, runId: 'old' })
+            for (;;) {
+                const next = await iterator.next()
+                if (next.done) throw new Error('Missing assistant-end')
+                if (next.value.type === 'assistant-end') break
+            }
+            let resume!: () => void
+            let now = 0
+            vi.spyOn(performance, 'now').mockImplementation(() => now += 10)
+            vi.stubGlobal('MessageChannel', class {
+                port1 = { onmessage: () => {}, close: () => {} }
+                port2 = { postMessage: () => { resume = () => this.port1.onmessage() }, close: () => {} }
+            })
+            const terminal = iterator.next()
+            try {
+                await vi.waitFor(() => expect(resume).toBeDefined())
+                service.abort('old')
+                const retry = service.streamChat({ ...input, runId: 'new' })
+                vi.unstubAllGlobals()
+                resume()
+                expect(await terminal).toMatchObject({ done: true })
+                expect(service.isActive).toBe(true)
+                expect((await retry.next()).value).toMatchObject({ type: 'agent-start', runId: 'new' })
+                await retry.return(undefined)
+                expect(service.isActive).toBe(false)
+            } finally {
+                vi.unstubAllGlobals()
+                resume?.()
+                await terminal.catch(() => {})
+                await iterator.return(undefined)
+                await service.dispose()
+            }
         })
 
         it('allows multiple sessions to streamChat concurrently and abort independently', async () => {
@@ -3312,6 +3426,63 @@ function createWorktreePrepareInput(
                     globalThis.structuredClone = originalStructuredClone
                 }
             }
+        })
+
+        it('yields while detaching a single oversized tool result and cancels without exposing a partial clone', async () => {
+            const secret = 'key-for-test'
+            const block = { type: 'text' as const, text: 'private error ' + secret }
+            const entry = { id: 'result', kind: 'toolResult' as const, createdAt: 1, sessionId: 's', toolName: 'read',
+                toolCallId: 'call', isError: true, content: Array.from({ length: 24_000 }, () => block) }
+            const event = { type: 'agent-end' as const, sessionId: 's', runId: 'r', entries: [entry] }
+            const signal = new AbortController()
+            let time = 0
+            const clock = vi.spyOn(performance, 'now').mockImplementation(() => time += 10)
+            try {
+                const copy = sanitizeStreamEvent(event, [secret], signal.signal)
+                expect(copy).toBeInstanceOf(Promise)
+                signal.abort()
+                await expect(copy).rejects.toMatchObject({ name: 'AbortError' })
+            } finally {
+                clock.mockRestore()
+            }
+            const done = await sanitizeStreamEvent(event, [secret])
+            if (done.type !== 'agent-end' || done.entries?.[0]?.kind !== 'toolResult') throw new Error('Missing result')
+            const cloned = done.entries[0].content
+            expect(cloned).toHaveLength(entry.content.length)
+            expect(cloned[0]).toBe(cloned[cloned.length - 1])
+            expect(cloned[0]).toEqual({ type: 'text', text: 'private error [REDACTED]' })
+            expect(block.text).toContain(secret)
+        })
+
+        it('detaches large terminal snapshots in slices without changing redaction or shared references', async () => {
+            const secret = 'fixture-key'
+            const shared: Record<string, unknown> = { value: 77n }
+            shared.self = shared
+            const error = { ...userEntry('error', ''), kind: 'assistant' as const, status: 'error' as const,
+                stopReason: 'error' as const, errorMessage: 'failed ' + secret,
+                content: [{ type: 'toolCall' as const, id: 'tool', name: 'test', arguments: shared }] }
+            const result = { kind: 'toolResult' as const, id: 'result', sessionId: 'sess-1', createdAt: 2,
+                toolCallId: 'tool', toolName: 'test', isError: true, details: shared,
+                content: [{ type: 'text' as const, text: 'details ' + secret }] }
+            const users = Array.from({ length: 600 }, (_, i) => userEntry(String(i), 'keep ' + secret))
+            const input = Object.freeze({ type: 'agent-end' as const, sessionId: 'sess-1', runId: 'run',
+                entries: Object.freeze([error, ...users, result]) })
+            const pending = sanitizeStreamEvent(input, [secret])
+            expect(pending).toBeInstanceOf(Promise)
+            const event = await pending
+            expect(event).toEqual(sanitizeEvent(input, [secret]))
+            if (event.type !== 'agent-end') throw new Error('Missing terminal snapshot')
+            const rows = event.entries!
+            const first = rows[0] as typeof error
+            const last = rows[rows.length - 1] as typeof result
+            expect(first.errorMessage).toBe('failed [REDACTED]')
+            expect(last.content[0].text).toBe('details [REDACTED]')
+            expect(rows[321]).toMatchObject({ content: [{ text: 'keep ' + secret }] })
+            expect(first.content[0].arguments).toBe(last.details)
+            expect(last.details).not.toBe(shared)
+            expect(last.details.self).toBe(last.details)
+            expect(error.errorMessage).toContain(secret)
+            expect(result.content[0].text).toContain(secret)
         })
 
         it('sanitizeEvent does not mutate frozen input events', () => {

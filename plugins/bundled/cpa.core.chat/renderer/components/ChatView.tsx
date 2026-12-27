@@ -65,7 +65,7 @@ export function ChatView(props: ChatViewProps) {
     const isRemoteRunning = Boolean(activeRun && activeRun.status !== 'idle')
     const isLocalRunning = Boolean(isStreaming)
     const isRunActive = isLocalRunning || isRemoteRunning
-    const rawEntries = chatService?.getEntries?.(sessionId) ?? []
+    const rawEntries = chatService?.getEntriesSnapshot?.(sessionId) ?? chatService?.getEntries?.(sessionId) ?? []
     const isInternalPreparationNotice = (candidate: {
         kind?: string
         visibility?: string

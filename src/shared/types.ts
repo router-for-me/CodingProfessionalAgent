@@ -682,6 +682,20 @@ export interface HostTransportApi {
   subscribe?(handle: string, eventName: string, listener: (payload: unknown) => void): () => void
 }
 
+/** JSON arrays for dense data, native fields and block batches for an oversized entry. */
+export type SessionStreamSnapshotBatch = string | {
+    fields: object
+    content?: readonly (string | object)[]
+}
+
+/** Preserve the acknowledged prefix and all prior IDs in order, including queued follow-ups. */
+export interface SessionEntriesDelta {
+    expectedEntriesRevision: string
+    baseLength: number
+    entryOffset: number
+    entries: readonly unknown[]
+}
+
 export interface SessionSetSystemPromptOptions {
   isSubagent?: boolean
   parentSessionId?: string
@@ -782,6 +796,7 @@ export interface ElectronBridgeApi {
   // Sessions
   SessionGet(sessionId: string): Promise<unknown>
   SessionSet(sessionId: string, data: unknown): Promise<string>
+  SessionSetDelta?(sessionId: string, data: SessionEntriesDelta): Promise<string>
   SessionGetSystemPrompt(sessionId: string): Promise<string | null>
   SessionSetSystemPrompt(
     sessionId: string,
@@ -803,6 +818,12 @@ export interface ElectronBridgeApi {
     sessionId: string,
     runId: string,
     event: unknown,
+  ): Promise<void>
+  SessionBroadcastStreamSnapshot?(
+    sessionId: string,
+    runId: string,
+    header: unknown,
+    entryBatches: readonly SessionStreamSnapshotBatch[],
   ): Promise<void>
   SessionBroadcastSubAgentState(
     parentSessionId: string,

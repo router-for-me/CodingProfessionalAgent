@@ -772,9 +772,14 @@ describe('cpa.core.bot project & session management tools', () => {
                 now: () => NOW_MS,
             })
 
-            // Search all projects
+            // A project scan can traverse every cached conversation.
+            const snapshot = vi.fn(h.services.chatMessages.getEntries)
+            const copy = vi.spyOn(h.services.chatMessages, 'getEntries')
+            Object.assign(h.services.chatMessages, { getEntriesSnapshot: snapshot })
             const allRes = await tool.execute('c1', tool.validate({}), botToolCtx)
             expect(allRes.isError).toBe(false)
+            expect(snapshot).toHaveBeenCalledWith('sess-recent-done')
+            expect(copy).not.toHaveBeenCalled()
             const allData = parseJsonResult(allRes)
             expect(allData.completedSessionMaxAgeHours).toBe(4)
             expect(allData.matchedProjects.map((p: any) => p.id)).toEqual(['proj-a', 'proj-empty'])

@@ -591,6 +591,10 @@ function resolveSessionRunStatus(
  * Checks whether a loaded session's conversation entries indicate an unfinished turn.
  * Skips internal entries and trailing compaction markers so user -> compaction remains unfinished.
  */
+function readSessionEntries(chat: ChatMessageService | undefined, sessionId: string): readonly ConversationEntry[] {
+    return chat?.getEntriesSnapshot?.(sessionId) ?? chat?.getEntries?.(sessionId) ?? []
+}
+
 function isEntriesUnfinished(entries: readonly ConversationEntry[]): boolean {
     for (let i = entries.length - 1; i >= 0; i -= 1) {
         const entry = entries[i]
@@ -1191,7 +1195,7 @@ export function createBotSearchProjectSessionsTool(
 
                 const { isRunning, runStatus } = resolveSessionRunStatus(session.id, options.services)
                 const isResumable = Boolean(options.services?.chatMessages?.isSessionResumable?.(session.id))
-                const inMemoryEntries = (options.services?.chatMessages?.getEntries?.(session.id) ?? []) as readonly ConversationEntry[]
+                const inMemoryEntries = readSessionEntries(options.services?.chatMessages, session.id)
                 const inMemoryUnfinished = inMemoryEntries.length > 0 && isEntriesUnfinished(inMemoryEntries)
 
                 let isUnfinished =
@@ -1233,7 +1237,7 @@ export function createBotSearchProjectSessionsTool(
                                 }
                             } else if (options.services?.chatMessages?.ensureSessionLoaded) {
                                 await options.services.chatMessages.ensureSessionLoaded(session.id)
-                                verifiedEntries = (options.services.chatMessages.getEntries(session.id) ?? []) as readonly ConversationEntry[]
+                                verifiedEntries = readSessionEntries(options.services.chatMessages, session.id)
                             }
                         } catch {
                             verifiedEntries = null
@@ -1544,7 +1548,7 @@ export function createBotReadSessionOutputTool(
             let entries: readonly ConversationEntry[] = []
             if (options.services?.chatMessages) {
                 await options.services.chatMessages.ensureSessionLoaded?.(args.session_id)
-                entries = (options.services.chatMessages.getEntries(args.session_id) ?? []) as readonly ConversationEntry[]
+                entries = readSessionEntries(options.services.chatMessages, args.session_id)
             } else if (options.capabilityClient && typeof options.capabilityClient.invoke === 'function') {
                 const rawSession = (await options.capabilityClient.invoke('session:get', [args.session_id])) as {
                     entries?: ConversationEntry[]
@@ -1686,7 +1690,7 @@ export function createBotSendSessionMessageTool(
                 return errorResult(postHydrateGuard.error)
             }
 
-            const hydratedEntries = options.services.chatMessages.getEntries(args.session_id) ?? []
+            const hydratedEntries = readSessionEntries(options.services.chatMessages, args.session_id)
             const hasFirstPromptMeta = Boolean(
                 initialGuard.session.firstPromptAt || postHydrateGuard.session.firstPromptAt,
             )

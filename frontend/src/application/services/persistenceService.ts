@@ -41,7 +41,7 @@ import {
   generateSavedShortcutsConfig,
   extractShortcutsOverrides,
 } from '@cpa/plugin-api'
-import { useMessageStore } from '@/stores/messageStore'
+import { isMessageSnapshot, useMessageStore } from '@/stores/messageStore'
 import { useModelCatalogStore } from '@/stores/modelCatalogStore'
 import { useProjectStore } from '@/stores/projectStore'
 import { onRemoteSessionDelete, useSessionStore } from '@/stores/sessionStore'
@@ -193,6 +193,15 @@ const loadedSessionIds = new Set<string>()
 const staleSessionIds = new Set<string>()
 const sessionEntriesRevisions = new Map<string, string>()
 const sessionBaselineLengths = new Map<string, number>()
+// Keep only a reference to the acknowledged immutable snapshot, never a second payload copy.
+const acknowledgedEntries = new Map<string, {
+    revision: string
+    entries: ConversationEntry[]
+    subAgents?: SubAgentRecord[]
+    projectId?: string | null
+}>()
+// Keep the original read only until hydration has produced its immutable store snapshot.
+const readBaselines = new WeakMap<ConversationEntry[], { revision: string; raw: unknown[] }>()
 const historyEditGenerations = new Map<string, number>()
 const metadataEditGenerations = new Map<string, number>()
 const lastSpeedEditGeneration = new Map<string, number>()
@@ -397,6 +406,7 @@ export function markRemoteSessionDeleted(sessionId: string): void {
   pendingEntryRemovals.delete(sessionId)
   sessionEntriesRevisions.delete(sessionId)
   sessionBaselineLengths.delete(sessionId)
+  acknowledgedEntries.delete(sessionId)
   wakeBarriers.delete(sessionId)
   failedWakeSessions.delete(sessionId)
   preRunFlushAllowed.delete(sessionId)
@@ -416,7 +426,10 @@ onRemoteSessionDelete((sessionId) => {
 })
 
 subscribeMessageEvents((event) => {
-  if ((event.type === 'session-evicted' || event.type === 'session-cleared') && !hasUnsavedSessionHistory(event.sessionId)) {
+  if (event.type !== 'entries-updated' || acknowledgedEntries.get(event.sessionId)?.entries[0] !== event.entries[0]) {
+    acknowledgedEntries.delete(event.sessionId)
+  }
+  if (event.type !== 'entries-updated' && !hasUnsavedSessionHistory(event.sessionId)) {
     loadedSessionIds.delete(event.sessionId)
     sessionEntriesRevisions.delete(event.sessionId)
     sessionBaselineLengths.delete(event.sessionId)
@@ -1550,6 +1563,7 @@ export function applyPersistedState(state: PersistedAppState): void {
   try {
     // Unified Task2 migration path for legacy / mixed / canonical payloads.
     useMessageStore.getState().hydrate(state.messagesBySession ?? {})
+    for (const [id, entries] of Object.entries(state.messagesBySession ?? {})) confirmHydratedEntries(id, entries)
   } catch {
     useMessageStore.getState().hydrate({})
   }
@@ -1877,7 +1891,7 @@ export function isCanonicalHistoryPrefix(local: ConversationEntry[], remote: Con
 
 export async function loadSessionData(
   sessionId: string,
-  options?: { throwOnError?: boolean },
+  options?: { throwOnError?: boolean; forHydration?: boolean },
 ): Promise<{
   entriesRevision?: string
   entries: ConversationEntry[]
@@ -1914,6 +1928,10 @@ export async function loadSessionData(
           }
         }
         if (parsed) {
+          const raw = (data as { entries?: unknown }).entries
+          if (options?.forHydration && bridge.SessionSetDelta && typeof revision === 'string' && Array.isArray(raw)) {
+              readBaselines.set(parsed.entries, { revision, raw })
+          }
           syncLoadedWorktreeSetup(sessionId, parsed)
         }
         return parsed && {
@@ -1956,6 +1974,62 @@ export async function loadSessionEntries(
   return data ? data.entries : null
 }
 
+function confirmHydratedEntries(sessionId: string, loaded: ConversationEntry[]): void {
+    const source = readBaselines.get(loaded)
+    if (!source) return
+    readBaselines.delete(loaded)
+    const entries = useMessageStore.getState().entriesBySession[sessionId]
+    // Migrations, live merges and invalid rows must still go through a full save.
+    if (source.revision !== sessionEntriesRevisions.get(sessionId) || !entries?.length ||
+        !isMessageSnapshot(entries) || !canonicalEqual(entries, source.raw) ||
+        entries.some((entry) => entry.sessionId !== sessionId) ||
+        new Set(entries.map((entry) => entry.id)).size !== entries.length) return
+    acknowledgedEntries.set(sessionId, { revision: source.revision, entries })
+}
+
+function captureEntries(sessionId: string, entries: ConversationEntry[]): ConversationEntry[] {
+    return isMessageSnapshot(entries) ? entries : sanitizeConversationEntries({ [sessionId]: entries })[sessionId] ?? []
+}
+
+function getHistoryDelta(sessionId: string, entries: ConversationEntry[], expectedEntriesRevision?: string) {
+    const base = acknowledgedEntries.get(sessionId)
+    if (!expectedEntriesRevision || !isMessageSnapshot(entries) || base?.revision !== expectedEntriesRevision) return
+    const baseLength = base.entries.length
+    if (!baseLength || entries.length < baseLength) return
+    // A running answer and new tool results precede any queued/steer prompts.
+    let firstPending = baseLength
+    while (firstPending > 0) {
+        const row = base.entries[firstPending - 1]
+        if (row.kind !== 'user' || (row.pendingStatus !== 'queue' && row.pendingStatus !== 'steer')) break
+        firstPending--
+    }
+    let entryOffset = Math.max(0, firstPending - 1)
+    while (entryOffset < baseLength && entries[entryOffset] === base.entries[entryOffset]) entryOffset++
+    if (!entryOffset) return
+    const suffix = entries.slice(entryOffset)
+    let priorIndex = entryOffset
+    for (const row of suffix) {
+        const prior = base.entries[priorIndex]
+        if (prior?.id === row.id) {
+            if (prior.kind !== row.kind) return
+            if (priorIndex < firstPending) {
+                if (firstPending < baseLength && (prior.kind !== 'assistant' || prior.status !== 'streaming')) return
+                if (row.kind === 'user' && row.pendingStatus) return
+            }
+            priorIndex++
+        } else if (priorIndex < firstPending) return
+    }
+    if (priorIndex !== baseLength) return
+    const ids = new Set(suffix.map((entry) => entry.id))
+    if (ids.size !== suffix.length) return
+    for (let index = 0; index < entryOffset; index++) {
+        if (entries[index] !== base.entries[index] || ids.has(entries[index].id)) return
+    }
+    const sanitized = sanitizeConversationEntries({ [sessionId]: suffix })[sessionId]
+    if (sanitized.length !== suffix.length || sanitized.some((entry) => entry.sessionId !== sessionId)) return
+    return { expectedEntriesRevision, entryOffset, baseLength, entries: sanitized }
+}
+
 export async function saveSessionData(
   sessionId: string,
   entries: ConversationEntry[],
@@ -1966,7 +2040,7 @@ export async function saveSessionData(
   if (deletedRemoteSessionIds.has(sessionId)) return
   const epoch = sessionWriteEpochs.get(sessionId) ?? 0
   const editGeneration = options?.snapshotGeneration ?? historyEditGenerations.get(sessionId) ?? 0
-  const capturedEntries = sanitizeConversationEntries({ [sessionId]: entries })[sessionId] ?? []
+  const capturedEntries = captureEntries(sessionId, entries)
   const revisionAtEnqueue = options ? options.expectedEntriesRevision : sessionEntriesRevisions.get(sessionId)
   const previous = sessionWrites.get(sessionId)
   const write = (previous ?? Promise.resolve()).catch(() => {}).then(() => {
@@ -1974,7 +2048,8 @@ export async function saveSessionData(
     const live = useMessageStore.getState().entriesBySession[sessionId]
     const currentRevision = sessionEntriesRevisions.get(sessionId)
     if (revisionAtEnqueue !== currentRevision && options &&
-      (!live || !canonicalEqual(sanitizeConversationEntries({ [sessionId]: live })[sessionId], capturedEntries))) return
+      (!live || (live !== capturedEntries && !canonicalEqual(sanitizeConversationEntries({ [sessionId]: live })[sessionId],
+        sanitizeConversationEntries({ [sessionId]: capturedEntries })[sessionId])))) return
     const superseded = live && revisionAtEnqueue !== currentRevision &&
       editGeneration <= (acknowledgedHistoryGenerations.get(sessionId) ?? 0)
     if (superseded && !hasPendingHistoryEdit(sessionId) && !hasPendingSessionMetadata(sessionId) &&
@@ -2466,8 +2541,11 @@ async function writeSessionData(
   const metadataGeneration = metadataEditGenerations.get(sessionId) ?? 0
   const titleGeneration = titleEditGenerations.get(sessionId) ?? 0
   const agentGeneration = agentEditGenerations.get(sessionId) ?? 0
-  const sanitized =
-    sanitizeConversationEntries({ [sessionId]: entries })[sessionId] ?? []
+  const bridge = getHostBridge()
+  const delta = bridge?.SessionSetDelta && typeof bridge.SessionSet === 'function' && !retry && !explicitRemovals && !pendingEntryRemovals.get(sessionId)?.size
+    ? getHistoryDelta(sessionId, entries, expectedEntriesRevision) : undefined
+  const sanitizeAll = () => sanitizeConversationEntries({ [sessionId]: entries })[sessionId] ?? []
+  const sanitized = delta?.entries ?? sanitizeAll()
   const sessionAgents =
     subAgents ??
     agentsForParent(useSubAgentStore.getState().agents, sessionId)
@@ -2503,9 +2581,9 @@ async function writeSessionData(
     useWorktreeSetupStore.getState().getSetup(sessionId) ??
     session?.worktreeSetup
 
-  const retainedIds = new Set(sanitized.map((entry) => entry.id))
-  const removals = new Map(Array.from(pendingEntryRemovals.get(sessionId) ?? [])
-    .filter(([id]) => !retainedIds.has(id)))
+  const pendingRemovals = pendingEntryRemovals.get(sessionId)
+  const retainedIds = pendingRemovals?.size ? new Set(sanitized.map((entry) => entry.id)) : undefined
+  const removals = new Map(Array.from(pendingRemovals ?? []).filter(([id]) => !retainedIds?.has(id)))
   const removedEntryIds = explicitRemovals
     ? Array.from(new Set([...explicitRemovals, ...removals.keys()]))
     : Array.from(removals.keys())
@@ -2543,17 +2621,34 @@ async function writeSessionData(
       : {}),
   }
 
-  const bridge = getHostBridge()
   if (bridge?.SessionSet) {
     let revision: string
+    const fullPayload = () => delta ? { ...payload, entries: sanitizeAll() } : payload
     inFlightSessionSets.set(sessionId, (inFlightSessionSets.get(sessionId) ?? 0) + 1)
     try {
-      revision = await bridge.SessionSet(sessionId, payload)
+      if (delta && bridge.SessionSetDelta) {
+        try {
+          const base = acknowledgedEntries.get(sessionId)
+          const update = { ...payload, ...delta }
+          if (!subAgents && base?.projectId === projectId &&
+              !hasPendingEdit(agentEditGenerations, acknowledgedAgentGenerations, sessionId) &&
+              canonicalEqual(base.subAgents, sanitizedSubAgents)) {
+              delete update.subAgents
+          }
+          revision = await bridge.SessionSetDelta(sessionId, update)
+        } catch (error) {
+          // A newer web client can be connected to a host without the delta RPC.
+          if (!/Unknown (?:RPC|capability) method/i.test(String(error))) throw error
+          revision = await bridge.SessionSet(sessionId, fullPayload())
+        }
+      } else {
+        revision = await bridge.SessionSet(sessionId, payload)
+      }
     } catch (error) {
       if (String(error).includes('SESSION_DELETED')) markRemoteSessionDeleted(sessionId)
       if (String(error).includes('SESSION_HISTORY_CONFLICT') && !deletedRemoteSessionIds.has(sessionId)) {
         if (retry) throw new Error('SESSION_HISTORY_PENDING: Remote history changed again')
-        return await resolveSessionWriteConflict(sessionId, payload, subAgents, error)
+        return await resolveSessionWriteConflict(sessionId, fullPayload(), subAgents, error)
       }
       throw error
     } finally {
@@ -2571,7 +2666,15 @@ async function writeSessionData(
       preRunFlushAllowed.delete(sessionId)
     }
     sessionEntriesRevisions.set(sessionId, revision)
-    sessionBaselineLengths.set(sessionId, sanitized.length)
+    sessionBaselineLengths.set(sessionId, delta ? entries.length : sanitized.length)
+    if (bridge.SessionSetDelta && revision && isMessageSnapshot(entries) && entries.length &&
+        useMessageStore.getState().entriesBySession[sessionId]?.[0] === entries[0] &&
+        (delta || (sanitized.length === entries.length && sanitized.every((entry) => entry.sessionId === sessionId) &&
+            new Set(sanitized.map((entry) => entry.id)).size === entries.length))) {
+        acknowledgedEntries.set(sessionId, { revision, entries, subAgents: sanitizedSubAgents, projectId })
+    } else {
+        acknowledgedEntries.delete(sessionId)
+    }
     acknowledgedHistoryGenerations.set(sessionId, historyGeneration)
     acknowledgedMetadataGenerations.set(sessionId,
       Math.max(acknowledgedMetadataGenerations.get(sessionId) ?? 0, metadataGeneration))
@@ -2849,7 +2952,7 @@ function hydrateSessionFromDisk(
   const initialEntries = useMessageStore.getState().entriesBySession[sessionId]
   const initiallyUnsaved = hasUnsavedSessionHistory(sessionId)
   const promise = (async () => {
-    const loaded = await loadSessionData(sessionId)
+    const loaded = await loadSessionData(sessionId, { forHydration: true })
     const live = useMessageStore.getState().getEntries(sessionId)
     if (deletedRemoteSessionIds.has(sessionId) || (sessionReadEpochs.get(sessionId) ?? 0) !== epoch) return live
     if (!loaded) return live
@@ -2880,6 +2983,7 @@ function hydrateSessionFromDisk(
         acknowledgedAgentGenerations.set(sessionId, agentEditGenerations.get(sessionId) ?? 0)
       }
     }
+    confirmHydratedEntries(sessionId, loaded.entries)
     loadedSessionIds.add(sessionId)
     staleSessionIds.delete(sessionId)
     return entries
@@ -2901,6 +3005,15 @@ export async function hydrateEmptySessionFromDisk(
   sessionId: string,
 ): Promise<ConversationEntry[]> {
   return hydrateSessionFromDisk(sessionId, false)
+}
+
+/** Read-only callers need hydration, not a fresh mutable copy of a warm session. */
+export async function ensureSessionSnapshot(sessionId: string, strict = false): Promise<readonly ConversationEntry[]> {
+    if (!staleSessionIds.has(sessionId) && loadedSessionIds.has(sessionId)) {
+        const current = useMessageStore.getState().getEntriesSnapshot(sessionId)
+        if (current.length) return current
+    }
+    return strict ? ensureSessionLoadedStrict(sessionId) : ensureSessionLoaded(sessionId)
 }
 
 export async function ensureSessionLoaded(
@@ -2931,7 +3044,7 @@ export async function ensureSessionLoadedStrict(
   const epoch = sessionReadEpochs.get(sessionId) ?? 0
   const initialEntries = useMessageStore.getState().entriesBySession[sessionId]
   const initiallyUnsaved = hasUnsavedSessionHistory(sessionId)
-  const loaded = await loadSessionData(sessionId, { throwOnError: true })
+  const loaded = await loadSessionData(sessionId, { throwOnError: true, forHydration: true })
   const live = useMessageStore.getState().getEntries(sessionId)
   if (deletedRemoteSessionIds.has(sessionId) || (sessionReadEpochs.get(sessionId) ?? 0) !== epoch) {
     return live
@@ -2966,6 +3079,7 @@ export async function ensureSessionLoadedStrict(
   if ((!mergeLive || !sessionEntriesRevisions.has(sessionId)) && loaded.entriesRevision) {
     sessionEntriesRevisions.set(sessionId, loaded.entriesRevision)
   }
+  confirmHydratedEntries(sessionId, loaded.entries)
   loadedSessionIds.add(sessionId)
   staleSessionIds.delete(sessionId)
   return entries
@@ -3311,7 +3425,7 @@ export async function loadPersistedState(): Promise<PersistedAppState | null> {
 
       // Preload current active session if available
       if (state.currentSessionId) {
-        const loadedData = await loadSessionData(state.currentSessionId)
+        const loadedData = await loadSessionData(state.currentSessionId, { forHydration: true })
         if (loadedData) {
           if (loadedData.entries && loadedData.entries.length > 0) {
             messagesBySession[state.currentSessionId] = loadedData.entries
@@ -3395,7 +3509,7 @@ export async function savePersistedState(
     if (options?.sessionIds && !options.sessionIds.has(sessionId)) continue
     if (isRemoteActive(sessionId)) continue
     sessionSnapshots.set(sessionId, {
-      entries: sanitizeConversationEntries({ [sessionId]: state.messagesBySession[sessionId] })[sessionId] ?? [],
+      entries: captureEntries(sessionId, state.messagesBySession[sessionId]),
       options: serializedOptions?.get(sessionId) ?? {
         expectedEntriesRevision: sessionEntriesRevisions.get(sessionId),
         snapshotGeneration: historyEditGenerations.get(sessionId) ?? 0,
@@ -4221,6 +4335,7 @@ export function __resetPersistenceForTests(): void {
   staleSessionIds.clear()
   sessionEntriesRevisions.clear()
   sessionBaselineLengths.clear()
+  acknowledgedEntries.clear()
   historyEditGenerations.clear()
   metadataEditGenerations.clear()
   lastSpeedEditGeneration.clear()

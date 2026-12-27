@@ -40,6 +40,7 @@ vi.mock('@/lib/platform', async (importOriginal) => ({
 }))
 import { setHostBridge } from '@/application/services/hostTransport'
 import {
+    ensureSessionLoadedStrict,
     registerPendingSettingsSave,
     selectSessionAndSyncBotRead,
 } from '@/application/services/persistenceService'
@@ -3874,6 +3875,40 @@ describe('useAgentStream bot execution policies', () => {
             readOnlyPolicy: false,
         })
         desktopHook.unmount()
+    })
+
+    it('tracks visible Bot replies without copying cached history on each event', async () => {
+        const id = 'bot-sess-1'
+        const store = useMessageStore.getState()
+        const copy = vi.fn(store.getEntries)
+        store.appendEntry({ id: 'head', sessionId: id, kind: 'user', content: [], createdAt: 1 })
+        await ensureSessionLoadedStrict(id)
+        const head = store.getEntriesSnapshot(id)[0]
+        useMessageStore.setState({ getEntries: copy })
+        const finish = vi.fn()
+        service.streamImpl = async function* (input) {
+            const scope = { sessionId: id, runId: input.runId }
+            yield { type: 'agent-start', ...scope }
+            const entry = { kind: 'assistant' as const, id: 'a', sessionId: id, status: 'done' as const,
+                stopReason: 'stop' as const, createdAt: 2, content: [{ type: 'text' as const, text: 'Seen' }] }
+            yield { type: 'assistant-start', ...scope, entry }
+            yield { type: 'assistant-end', ...scope, entry }
+            yield { type: 'agent-end', ...scope }
+        }
+        const hook = renderHook(() => useAgentStream(id), { wrapper: wrapWithService(service) })
+        try {
+            await act(async () => {
+                await hook.result.current.send({ sessionId: id, botId: 'bot-1', text: 'Hello', turnVisibility: 'visible',
+                    clearProjectContext: true, onRunFinish: finish })
+            })
+            await waitFor(() => expect(finish.mock.calls[0]?.[0]).toBe(true))
+            expect(copy).not.toHaveBeenCalled()
+            expect(service.streamCalls[0]?.entries[0]).toBe(head)
+            expect(useSessionStore.getState().sessions[0].unread).toBeFalsy()
+        } finally {
+            hook.unmount()
+            useMessageStore.setState({ getEntries: store.getEntries })
+        }
     })
 
     it('only marks a background Bot session unread when it actually sends new visible dialog content to the user', async () => {

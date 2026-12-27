@@ -341,6 +341,7 @@ describe('cpa.core.manage-todo-list renderer entry and TodoProgressBar', () => {
         }
         const chatMessages = {
             getEntries: vi.fn(() => entries),
+            getEntriesSnapshot: vi.fn(() => entries),
             getToolOverlays: vi.fn(() => overlays),
             ensureSessionLoaded: vi.fn(async () => undefined),
             subscribeMessages: vi.fn(() => () => {}),
@@ -356,6 +357,8 @@ describe('cpa.core.manage-todo-list renderer entry and TodoProgressBar', () => {
         expect(await screen.findByTestId('todo-progress-pill')).toBeInTheDocument()
         expect(screen.getByTestId('todo-pill-text-step')).toHaveTextContent('Step 2 / 2')
         expect(chatMessages.subscribeToolOverlays).toHaveBeenCalledWith('sess-live', expect.any(Function))
+        expect(chatMessages.getEntriesSnapshot).toHaveBeenCalledWith('sess-live')
+        expect(chatMessages.getEntries).not.toHaveBeenCalled()
         expect(useTodoListStore.getState().getTodos('sess-live')).toEqual([
             { id: 1, title: 'First', description: '', status: 'completed' },
             { id: 2, title: 'Second', description: '', status: 'in-progress' },

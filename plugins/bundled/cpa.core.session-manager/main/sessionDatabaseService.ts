@@ -11,6 +11,7 @@ import type {
   GroupedMetricsItem,
   MetricTimeGranularity,
   SessionItem,
+  SessionEntriesDelta,
   SessionRightSidebarState,
   SessionSearchResultItem,
   SessionSetSystemPromptOptions,
@@ -27,6 +28,8 @@ import {
   parseRightSidebar,
   parseWorktreeSetup,
 } from './sessionSqliteSchema.js'
+import { summarizeTurn, type TurnPrefix } from './sessionTurnMetrics.js'
+import { hashHistory, SessionHistoryCheckpoints } from './sessionHistoryCheckpoint.js'
 import { getAppConfigDirName } from '@cpa/plugin-api'
 
 export { parseRightSidebar, parseWorktreeSetup }
@@ -121,8 +124,13 @@ function botDisplayFields(value: any) {
     return { message, question, prompt, query, text }
 }
 
+function isPendingPrompt(entry: any): boolean {
+    return entry?.kind === 'user' && (entry.pendingStatus === 'queue' || entry.pendingStatus === 'steer')
+}
+
 interface StoredEntry {
   id: string
+  kind: string
   entry_index: number
   payload_json: string
 }
@@ -190,6 +198,7 @@ export class SessionDatabaseService {
   private statementCache = new Map<string, Statement>()
   // Only paged Bots need a read generation. Appends do not invalidate an older prefix.
   private readonly botHistoryVersions = new Map<string, number>()
+  private historyCheckpoints!: SessionHistoryCheckpoints
   private searchIndexBackfillTimer: ReturnType<typeof setTimeout> | null = null
 
   private getStatement(sql: string): Statement {
@@ -273,6 +282,7 @@ export class SessionDatabaseService {
 
     // Create Tables and Indexes
     this.createTables()
+    this.historyCheckpoints = new SessionHistoryCheckpoints(this.db)
     this.scheduleSearchIndexBackfill()
   }
 
@@ -494,6 +504,60 @@ export class SessionDatabaseService {
   }
 
   async set(sessionId: string, data: unknown): Promise<string> {
+    return this.save(sessionId, data)
+  }
+
+  async setDelta(sessionId: string, data: unknown): Promise<string> {
+    return this.save(sessionId, data, true)
+  }
+
+  private validateDelta(sessionId: string, data: unknown, existing: StoredEntry[], start: number) {
+    const delta = data as SessionEntriesDelta & { id?: string; removedEntryIds?: unknown }
+    if (!delta || (delta.id !== undefined && delta.id !== sessionId) || !Array.isArray(delta.entries) ||
+        typeof delta.expectedEntriesRevision !== 'string' || delta.baseLength !== start + existing.length ||
+        !Number.isSafeInteger(delta.entryOffset) || delta.entryOffset <= 0 || delta.entryOffset > delta.baseLength ||
+        delta.entries.length + delta.entryOffset < delta.baseLength ||
+        (delta.removedEntryIds !== undefined && (!Array.isArray(delta.removedEntryIds) || delta.removedEntryIds.length))) {
+        throw new Error('SESSION_HISTORY_CONFLICT: Invalid history delta')
+    }
+    // Only the persisted suffix can authorize edits before the last position.
+    let firstPending = existing.length
+    while (firstPending > 0) {
+        const row = existing[firstPending - 1]
+        if (row.kind !== 'user' || !isPendingPrompt(JSON.parse(row.payload_json))) break
+        firstPending--
+    }
+    const tailStart = Math.max(0, firstPending - 1)
+    const offset = delta.entryOffset - start
+    if (offset < tailStart) throw new Error('SESSION_HISTORY_CONFLICT: Invalid history delta range')
+    const ids = new Set<string>()
+    let priorIndex = offset
+    for (const entry of delta.entries) {
+        const id = entry?.id
+        if (typeof id !== 'string' || !id || ids.has(id) || entry.sessionId !== sessionId || 'type' in entry ||
+            !['user', 'assistant', 'toolResult', 'compaction'].includes(entry.kind)) {
+            throw new Error('SESSION_HISTORY_CONFLICT: Invalid history delta identity')
+        }
+        const previous = existing[priorIndex]
+        if (previous?.id === id) {
+            if (previous.kind !== entry.kind || (priorIndex < firstPending && isPendingPrompt(entry))) {
+                throw new Error('SESSION_HISTORY_CONFLICT: Invalid history delta replacement')
+            }
+            if (priorIndex < firstPending && firstPending < existing.length &&
+                (previous.kind !== 'assistant' || JSON.parse(previous.payload_json).status !== 'streaming')) {
+                throw new Error('SESSION_HISTORY_CONFLICT: Not a streaming answer')
+            }
+            priorIndex++
+        } else if (priorIndex < firstPending || this.getStatement('SELECT 1 FROM session_entries WHERE id = ?').get(id)) {
+            throw new Error('SESSION_HISTORY_CONFLICT: Invalid history delta insertion')
+        }
+        ids.add(id)
+    }
+    if (priorIndex !== existing.length) throw new Error('SESSION_HISTORY_CONFLICT: Missing history delta entries')
+    return { offset, tailStart }
+  }
+
+  private save(sessionId: string, data: unknown, delta = false): string {
     if (!sessionId || typeof sessionId !== 'string') throw new Error('Invalid session ID')
     const db = this.getDb()
 
@@ -631,15 +695,6 @@ export class SessionDatabaseService {
       }
       if (typeof record.systemPrompt === 'string' && record.systemPrompt.length > 0) {
         systemPrompt = record.systemPrompt
-      }
-    }
-
-    if (!firstPromptAt && Array.isArray(entries)) {
-      const firstUser = entries.find(
-        (e: any) => e && (e.kind === 'user' || e.role === 'user'),
-      )
-      if (firstUser && typeof firstUser.createdAt === 'number' && firstUser.createdAt > 0) {
-        firstPromptAt = firstUser.createdAt
       }
     }
 
@@ -794,17 +849,7 @@ export class SessionDatabaseService {
           OR project_id IS NOT COALESCE(@projectId, project_id))
     `)
 
-    const entryIds = entries.map((entry, index): string => {
-      const id = entry?.id
-      if (id != null && typeof id !== 'string') {
-        throw new Error('Invalid session entry ID: expected a string')
-      }
-      return id || `${sessionId}-entry-${index}-${now}-${Math.random().toString(36).slice(2, 6)}`
-    })
-    const lastIndexById = new Map(entryIds.map((id, index) => [id, index]))
-    const hasDuplicateEntryIds = lastIndexById.size < entryIds.length
-    const isLastOccurrence = (index: number) => lastIndexById.get(entryIds[index]) === index
-    const incomingPayloads = entries.map((entry) => JSON.stringify(entry))
+    const suffixPayloads = entries.map((entry) => JSON.stringify(entry))
     const guard = data && !Array.isArray(data) && typeof data === 'object'
       ? data as { expectedEntriesRevision?: string; removedEntryIds?: string[] }
       : {}
@@ -812,13 +857,40 @@ export class SessionDatabaseService {
     let invalidatesBotPages = false
     const saveTransaction = db.transaction(() => {
       this.assertSessionWritable(sessionId, parentSessionId)
-      const existing = this.getStatement(
-        'SELECT id, entry_index, payload_json FROM session_entries WHERE session_id = ? ORDER BY entry_index ASC',
-      ).all(sessionId) as StoredEntry[]
+      const dimensions = JSON.stringify([projectId, parentSessionId, isSubagent, modelId, reasoningEffort, speed])
+      const checkpoint = delta ? this.historyCheckpoints.get(sessionId, dimensions) : undefined
+      const start = checkpoint?.tailStart ?? 0
+      const existing = (checkpoint
+        ? this.getStatement('SELECT id, kind, entry_index, payload_json FROM session_entries WHERE session_id = ? AND entry_index >= ? ORDER BY entry_index ASC').all(sessionId, start)
+        : this.getStatement('SELECT id, kind, entry_index, payload_json FROM session_entries WHERE session_id = ? ORDER BY entry_index ASC').all(sessionId)
+      ) as StoredEntry[]
+      const range = delta ? this.validateDelta(sessionId, data, existing, start) : undefined
+      const entryOffset = range?.offset ?? 0
+      const digestStart = checkpoint ? 0 : range?.tailStart ?? 0
+      const baseDigest = delta ? checkpoint ?? hashHistory(existing.map((row) => row.payload_json), digestStart) : undefined
+      const prefix = existing.slice(0, entryOffset)
+      if (entryOffset) {
+        entries = [...prefix.map((row) => {
+            const entry = JSON.parse(row.payload_json)
+            if (entry?.id !== row.id) throw new Error('SESSION_HISTORY_CONFLICT: Invalid stored prefix')
+            return entry
+        }), ...entries]
+      }
+      const incomingPayloads = entryOffset ? [...prefix.map((row) => row.payload_json), ...suffixPayloads] : suffixPayloads
+      const entryIds = entries.map((entry, index): string => {
+        const id = entry?.id
+        if (id != null && typeof id !== 'string') {
+          throw new Error('Invalid session entry ID: expected a string')
+        }
+        return id || `${sessionId}-entry-${index}-${now}-${Math.random().toString(36).slice(2, 6)}`
+      })
+      const lastIndexById = new Map(entryIds.map((id, index) => [id, index]))
+      const hasDuplicateEntryIds = lastIndexById.size < entryIds.length
+      const isLastOccurrence = (index: number) => lastIndexById.get(entryIds[index]) === index
       const historyUnchanged = existing.length === incomingPayloads.length &&
         existing.every((row, index) => row.payload_json === incomingPayloads[index])
       const currentRevision = guard.expectedEntriesRevision !== undefined
-        ? entriesRevision(existing.map((row) => row.payload_json))
+        ? baseDigest?.revision ?? entriesRevision(existing.map((row) => row.payload_json))
         : undefined
       if (guard.expectedEntriesRevision !== undefined) {
         if (guard.expectedEntriesRevision !== currentRevision) {
@@ -859,6 +931,13 @@ export class SessionDatabaseService {
           }
         }
       }
+
+      const firstUserIndex = entries.findIndex((e: any) => e && (e.kind === 'user' || e.role === 'user'))
+      const firstUser = entries[firstUserIndex]
+      const priorPrompt = checkpoint?.firstPromptBeforeTail
+      const initialPrompt = priorPrompt !== undefined ? priorPrompt :
+        typeof firstUser?.createdAt === 'number' && firstUser.createdAt > 0 ? firstUser.createdAt : null
+      if (!firstPromptAt) firstPromptAt = initialPrompt
 
       // 1. Upsert session row
       upsertSessionStmt.run({
@@ -904,7 +983,26 @@ export class SessionDatabaseService {
       const effectiveParentSessionId = sessionMeta?.parent_session_id ?? parentSessionId ?? null
       const effectiveIsSubagent = sessionMeta?.is_subagent ?? isSubagent ?? 0
 
-      if (effectiveIsSubagent === 0 && effectiveParentSessionId === null) {
+      if (effectiveIsSubagent === 0 && effectiveParentSessionId === null && delta) {
+        // Cold deltas may also have an outdated prefix document from a different writer.
+        const searchChanged = !checkpoint || (!historyUnchanged &&
+          extractSearchableSessionText(existing.slice(entryOffset).map((row) => JSON.parse(row.payload_json))) !==
+          extractSearchableSessionText(entries.slice(entryOffset)))
+        if (searchChanged) {
+            // A trigram update retokenizes the entire session. Mark the document stale atomically;
+            // the existing search/backfill path repairs it before querying, even after a restart.
+            this.getStatement(`
+                UPDATE session_search_docs SET updated_at = -1, has_unicode_case = -1
+                WHERE session_id = ? AND has_unicode_case >= 0
+            `).run(sessionId)
+        } else {
+            this.getStatement(`
+                UPDATE session_search_docs SET updated_at = (SELECT updated_at FROM sessions WHERE id = @id)
+                WHERE session_id = @id AND has_unicode_case >= 0
+                  AND updated_at IS NOT (SELECT updated_at FROM sessions WHERE id = @id)
+            `).run({ id: sessionId })
+        }
+      } else if (effectiveIsSubagent === 0 && effectiveParentSessionId === null) {
         const searchableEntries = hasDuplicateEntryIds ? entries.filter((_, index) => isLastOccurrence(index)) : entries
         const searchText = extractSearchableSessionText(searchableEntries)
         const change = this.getStatement(`
@@ -931,7 +1029,7 @@ export class SessionDatabaseService {
       // 2. Apply only validated removals and changed entries.
       const existingById = new Map(existing.map((row) => [row.id, row]))
       for (const row of existing) {
-        if (botHistoryVersion !== undefined && lastIndexById.get(row.id) !== row.entry_index) {
+        if (botHistoryVersion !== undefined && lastIndexById.get(row.id) !== row.entry_index - start) {
           invalidatesBotPages = true
         }
         if (!lastIndexById.has(row.id)) deleteEntryStmt.run(sessionId, row.id)
@@ -943,13 +1041,13 @@ export class SessionDatabaseService {
         const payload = incomingPayloads[i]
         const previous = existingById.get(entryId)
         if (previous && previous.payload_json === payload) {
-          if (previous.entry_index !== i) moveEntryStmt.run(i, entryId)
+          if (previous.entry_index !== start + i) moveEntryStmt.run(start + i, entryId)
         } else {
           const kind = entry?.kind || entry?.type || 'unknown'
           if (previous && kind === 'user') invalidatesBotPages = true
           const version = typeof entry?.version === 'number' ? entry.version : 1
           const entryCreatedAt = entry?.createdAt || entry?.timestamp || now
-          insertEntryStmt.run(entryId, sessionId, kind, version, entryCreatedAt, i, payload)
+          insertEntryStmt.run(entryId, sessionId, kind, version, entryCreatedAt, start + i, payload)
         }
       }
 
@@ -1115,136 +1213,46 @@ export class SessionDatabaseService {
       }
 
       // 4. Reconcile derived rows without rewriting unchanged historical metrics.
-      const turnRows = this.reconcileMetricRows('conversation_turns', sessionId)
-      const skillRows = this.reconcileMetricRows('skill_invocations', sessionId)
-      const isolatedRows = this.reconcileMetricRows('isolated_model_invocations', sessionId)
-      const seenInvocationIds = new Set<string>()
-      const turns = this.extractTurnsFromEntries(entries)
+      const turnRows = this.reconcileMetricRows('conversation_turns', sessionId, checkpoint?.turnIds)
+      const skillRows = this.reconcileMetricRows('skill_invocations', sessionId, checkpoint?.turnIds)
+      const isolatedRows = this.reconcileMetricRows('isolated_model_invocations', sessionId, checkpoint?.turnIds)
+      const seenInvocationIds = new Set(checkpoint?.turnPrefix?.invocationIds)
+      for (const id of seenInvocationIds) isolatedRows.retain(id)
+
+      let tailStart = Math.max(0, entries.length - 1)
+      while (tailStart > 0 && isPendingPrompt(entries[tailStart])) tailStart--
+      const turnIds: string[] = []
+      let turnPrefix: TurnPrefix | undefined
+      const turns = this.extractTurnsFromEntries(entries, Boolean(checkpoint?.turnPrefix))
       for (let tIdx = 0; tIdx < turns.length; tIdx++) {
         const turn = turns[tIdx]
+        const prior = tIdx === 0 ? checkpoint?.turnPrefix : undefined
         const userEntry = turn.userEntry
-        const turnId = userEntry?.id || `${sessionId}-turn-${tIdx}`
+        const turnId = prior?.id || userEntry?.id || `${sessionId}-turn-${tIdx}`
         const existingTurn = turnRows.previous(turnId)
-
-        const assistantEntries = turn.entries.filter(
-          (e) => e && (e.kind === 'assistant' || e.type === 'assistant'),
+        const startedAt = prior?.startedAt ?? (
+          typeof userEntry?.createdAt === 'number' ? userEntry.createdAt :
+          typeof userEntry?.timestamp === 'number' ? userEntry.timestamp :
+          typeof existingTurn?.started_at === 'number' ? existingTurn.started_at : now
         )
-        const lastAssistant =
-          assistantEntries.length > 0 ? assistantEntries[assistantEntries.length - 1] : null
 
-        const turnModelId =
-          lastAssistant?.model || lastAssistant?.modelId || modelId || null
-
+        // The checkpoint cuts immediately before the last non-pending entry. Fold
+        // only its immutable predecessors into a reusable, content-free rollup.
+        const last = turn.entries.at(-1)
+        const inTail = (lastIndexById.get(last?.id) ?? -1) >= tailStart
+        if (inTail) turnIds.push(turnId)
+        const split = last === entries[tailStart] && (prior || turn.entries.length > 1)
+        const stable = split ? turn.entries.slice(0, -1) : turn.entries
+        let metrics = summarizeTurn(stable, startedAt, prior?.metrics)
+        let turnSkills = this.extractSkillsFromTurn(userEntry, stable, prior?.skills)
+        if (split) {
+            turnPrefix = { id: turnId, startedAt, metrics, skills: turnSkills, invocationIds: prior?.invocationIds.slice() ?? [] }
+            metrics = summarizeTurn([last], startedAt, metrics)
+            turnSkills = this.extractSkillsFromTurn(undefined, [last], turnSkills)
+        }
+        const turnModelId = metrics.modelId || modelId || null
         const turnSpeed = existingTurn?.speed || speed || 'standard'
-        const turnReasoningEffort =
-          existingTurn &&
-          existingTurn.reasoning_effort !== undefined &&
-          existingTurn.reasoning_effort !== null
-            ? existingTurn.reasoning_effort
-            : lastAssistant?.reasoningEffort ||
-              lastAssistant?.reasoning_effort ||
-              reasoningEffort ||
-              null
-
-        const startedAt =
-          typeof userEntry?.createdAt === 'number'
-            ? userEntry.createdAt
-            : typeof userEntry?.timestamp === 'number'
-              ? userEntry.timestamp
-              : typeof existingTurn?.started_at === 'number'
-                ? existingTurn.started_at
-                : now
-
-        let completedAt = startedAt
-        for (const entry of turn.entries) {
-          if (
-            entry &&
-            (entry.kind === 'assistant' ||
-              entry.type === 'assistant' ||
-              entry.kind === 'compaction' ||
-              entry.type === 'compaction')
-          ) {
-            const ts =
-              typeof entry.completedAt === 'number'
-                ? entry.completedAt
-                : typeof entry.createdAt === 'number'
-                  ? entry.createdAt
-                  : typeof entry.timestamp === 'number'
-                    ? entry.timestamp
-                    : 0
-            if (ts > completedAt) {
-              completedAt = ts
-            }
-          }
-        }
-
-        const durationMs = Math.max(0, completedAt - startedAt)
-        const turnStatus =
-          (lastAssistant && typeof lastAssistant.status === 'string' && lastAssistant.status) ||
-          'done'
-
-        let tokensInput = 0
-        let tokensOutput = 0
-        let tokensCacheRead = 0
-        let tokensCacheWrite = 0
-        let tokensReasoning = 0
-        let tokensTotal = 0
-
-        let costInput = 0.0
-        let costOutput = 0.0
-        let costCacheRead = 0.0
-        let costCacheWrite = 0.0
-        let costTotal = 0.0
-
-        const usageEntries: any[] = turn.entries.filter(
-          (e) =>
-            e &&
-            (e.kind === 'assistant' ||
-              e.type === 'assistant' ||
-              e.kind === 'compaction' ||
-              e.type === 'compaction'),
-        )
-
-        for (const entryWithUsage of usageEntries) {
-          const u = entryWithUsage?.usage
-          if (u && typeof u === 'object') {
-            const inp = Number(u.input ?? u.prompt_tokens ?? u.inputTokens) || 0
-            const out = Number(u.output ?? u.completion_tokens ?? u.outputTokens) || 0
-            const cr =
-              Number(u.cacheRead ?? u.cache_read ?? u.cached_tokens ?? u.cacheReadTokens) || 0
-            const cw = Number(u.cacheWrite ?? u.cache_write ?? u.cacheWriteTokens) || 0
-            const r = Number(u.reasoning ?? u.reasoning_tokens ?? u.reasoningTokens) || 0
-            const tot =
-              typeof u.totalTokens === 'number'
-                ? u.totalTokens
-                : typeof u.total_tokens === 'number'
-                  ? u.total_tokens
-                  : inp + out
-
-            tokensInput += inp
-            tokensOutput += out
-            tokensCacheRead += cr
-            tokensCacheWrite += cw
-            tokensReasoning += r
-            tokensTotal += tot
-
-            if (u.cost && typeof u.cost === 'object') {
-              const c = u.cost
-              const cinp = Number(c.input) || 0.0
-              const cout = Number(c.output) || 0.0
-              const ccr = Number(c.cacheRead ?? c.cache_read) || 0.0
-              const ccw = Number(c.cacheWrite ?? c.cache_write) || 0.0
-              const ctot =
-                typeof c.total === 'number' ? c.total : cinp + cout + ccr + ccw
-
-              costInput += cinp
-              costOutput += cout
-              costCacheRead += ccr
-              costCacheWrite += ccw
-              costTotal += ctot
-            }
-          }
-        }
+        const turnReasoningEffort = existingTurn?.reasoning_effort ?? (metrics.reasoningEffort || reasoningEffort || null)
 
         turnRows.save({
           id: turnId,
@@ -1256,20 +1264,20 @@ export class SessionDatabaseService {
           speed: turnSpeed,
           reasoning_effort: turnReasoningEffort,
           started_at: startedAt,
-          completed_at: completedAt,
-          duration_ms: durationMs,
-          tokens_input: tokensInput,
-          tokens_output: tokensOutput,
-          tokens_cache_read: tokensCacheRead,
-          tokens_cache_write: tokensCacheWrite,
-          tokens_reasoning: tokensReasoning,
-          tokens_total: tokensTotal,
-          cost_input: costInput,
-          cost_output: costOutput,
-          cost_cache_read: costCacheRead,
-          cost_cache_write: costCacheWrite,
-          cost_total: costTotal,
-          status: turnStatus,
+          completed_at: metrics.completedAt,
+          duration_ms: Math.max(0, metrics.completedAt - startedAt),
+          tokens_input: metrics.tokensInput,
+          tokens_output: metrics.tokensOutput,
+          tokens_cache_read: metrics.tokensCacheRead,
+          tokens_cache_write: metrics.tokensCacheWrite,
+          tokens_reasoning: metrics.tokensReasoning,
+          tokens_total: metrics.tokensTotal,
+          cost_input: metrics.costInput,
+          cost_output: metrics.costOutput,
+          cost_cache_read: metrics.costCacheRead,
+          cost_cache_write: metrics.costCacheWrite,
+          cost_total: metrics.costTotal,
+          status: metrics.status,
         })
 
         // Persist isolated calls as accounting records, not synthetic chat turns.
@@ -1286,6 +1294,7 @@ export class SessionDatabaseService {
             const parsed = parseIsolatedModelInvocation(invocation, entry.toolCallId)
             if (!parsed || seenInvocationIds.has(parsed.id)) continue
             seenInvocationIds.add(parsed.id)
+            if (split && entry !== last) turnPrefix!.invocationIds.push(parsed.id)
             isolatedRows.save({
               invocation_id: parsed.id,
               turn_id: turnId,
@@ -1305,7 +1314,6 @@ export class SessionDatabaseService {
         }
 
         // Extract skills for this turn
-        const turnSkills = this.extractSkillsFromTurn(userEntry, turn.entries)
         for (let sIdx = 0; sIdx < turnSkills.length; sIdx++) {
           const skillName = turnSkills[sIdx]
           skillRows.save({
@@ -1325,9 +1333,15 @@ export class SessionDatabaseService {
       if (hasDuplicateEntryIds) {
         return entriesRevision(incomingPayloads.filter((_, index) => isLastOccurrence(index)))
       }
-      return historyUnchanged && currentRevision !== undefined
-        ? currentRevision
-        : entriesRevision(incomingPayloads)
+      if (!entries.length || !entries.every((entry) => entry?.id && entry.kind && !entry.type)) {
+        return historyUnchanged && currentRevision !== undefined ? currentRevision : entriesRevision(incomingPayloads)
+      }
+      const digest = hashHistory(incomingPayloads.slice(digestStart), tailStart - digestStart, baseDigest?.beforeTail)
+      const firstPromptBeforeTail = firstUserIndex >= 0 && firstUserIndex < tailStart ? initialPrompt : priorPrompt
+      this.historyCheckpoints.save(sessionId, {
+          ...digest, dimensions, firstPromptBeforeTail, turnIds, turnPrefix, tailStart: start + tailStart,
+      })
+      return digest.revision
     })
 
     const revision = saveTransaction()
@@ -1337,14 +1351,19 @@ export class SessionDatabaseService {
     return revision
   }
 
-  private reconcileMetricRows(table: MetricTable, sessionId: string) {
+  private reconcileMetricRows(table: MetricTable, sessionId: string, turnIds?: string[]) {
     const key = table === 'isolated_model_invocations' ? 'invocation_id' : 'id'
-    const rows = this.getStatement(`SELECT * FROM ${table} WHERE session_id = ?`).all(sessionId) as MetricRow[]
+    const turnKey = table === 'conversation_turns' ? 'id' : 'turn_id'
+    const rows = (turnIds
+        ? turnIds.flatMap((id) => this.getStatement(`SELECT * FROM ${table} WHERE session_id = ? AND ${turnKey} = ?`).all(sessionId, id))
+        : this.getStatement(`SELECT * FROM ${table} WHERE session_id = ?`).all(sessionId)
+    ) as MetricRow[]
     const pending = new Map(rows.map((row) => [String(row[key]), row]))
     let insert: Statement | undefined
     let update: Statement | undefined
     return {
       previous: (id: string) => pending.get(id),
+      retain: (id: string) => pending.delete(id),
       save: (row: MetricRow) => {
         const id = String(row[key])
         const previous = pending.get(id)
@@ -1681,7 +1700,7 @@ export class SessionDatabaseService {
           this.getStatement(`
             UPDATE session_search_docs
             SET updated_at = ?, has_unicode_case = cpa_has_non_ascii_cased(content_text)
-            WHERE session_id = ?
+            WHERE session_id = ? AND has_unicode_case >= 0
           `).run(newUpdatedAt, meta.id)
         }
 
@@ -3435,9 +3454,14 @@ export class SessionDatabaseService {
 
   private extractTurnsFromEntries(
     entries: any[],
+    continuesTurn = false,
   ): Array<{ userEntry: any; entries: any[] }> {
     const turns: Array<{ userEntry: any; entries: any[] }> = []
     let currentTurn: { userEntry: any; entries: any[] } | null = null
+    if (continuesTurn) {
+        currentTurn = { userEntry: undefined, entries: [] }
+        turns.push(currentTurn)
+    }
 
     for (const entry of entries) {
       if (entry && (entry.kind === 'user' || entry.type === 'user')) {
@@ -3454,8 +3478,8 @@ export class SessionDatabaseService {
     return turns
   }
 
-  private extractSkillsFromTurn(userEntry: any, turnEntries: any[]): string[] {
-    const skills = new Set<string>()
+  private extractSkillsFromTurn(userEntry: any, turnEntries: any[], prior?: string[]): string[] {
+    const skills = new Set<string>(prior)
 
     // Source A: User Entry text
     const userTexts: string[] = []

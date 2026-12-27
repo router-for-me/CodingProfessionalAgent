@@ -301,7 +301,7 @@ function migrateAssistantParts(
                     type: 'toolCall',
                     id: toolId,
                     name: toolName,
-                    arguments: args,
+                    arguments: deepCloneJson(args),
                 })
 
                 const toolResult = migrateInlineToolResult(
@@ -711,10 +711,7 @@ function normalizeContentBlocks(value: unknown): ContentBlock[] {
             blocks.push({
                 type: 'text',
                 text: item.text,
-                signature:
-                    typeof item.signature === 'string'
-                        ? item.signature
-                        : undefined,
+                ...(typeof item.signature === 'string' ? { signature: item.signature } : {}),
             })
             continue
         }
@@ -734,10 +731,7 @@ function normalizeContentBlocks(value: unknown): ContentBlock[] {
             blocks.push({
                 type: 'thinking',
                 thinking: item.thinking,
-                signature:
-                    typeof item.signature === 'string'
-                        ? item.signature
-                        : undefined,
+                ...(typeof item.signature === 'string' ? { signature: item.signature } : {}),
             })
             continue
         }
