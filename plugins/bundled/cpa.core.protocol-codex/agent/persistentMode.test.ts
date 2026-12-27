@@ -635,7 +635,88 @@ describe('Codex persistent mode protocol support', () => {
         ).toBe(true)
     })
 
-    it('does not fabricate a 24-hour budget when catalog model_messages omits or invalidates persistent_turn_budget, and deactivates persistent mode on summary requests', () => {
+    it('appends a persistent checkpoint without starting a new turn or changing a warmed prefix', () => {
+        const model = makeModel()
+        const summaryPrompt = makeUser('sum', 'Summarize checkpoint', BASE_EPOCH_MS + 7_200_000)
+        for (const base of ['persistent', 'high']) {
+            const state = createPersistentSessionState()
+            const entries = [
+                makeUser('u', 'Work', BASE_EPOCH_MS, base),
+                makeAssistantText('a', 'Progress', BASE_EPOCH_MS + 5_000, base),
+            ]
+            const input = {
+                model,
+                sessionId: 'sess-1',
+                systemPrompt: 'Sys',
+                reasoningEffort: 'persistent',
+                baseReasoningEffort: base,
+                persistentSessionState: state,
+            }
+            const warm = buildCodexRequest({ ...input, entries })
+            const before = clonePersistentSessionState(state)
+            const summary = buildCodexRequest({ ...input, entries: [...entries, summaryPrompt], isSummary: true })
+
+            expect(summary.reasoning).toEqual(warm.reasoning)
+            expect(summary.input).toEqual([
+                ...warm.input,
+                { role: 'user', content: [{ type: 'input_text', text: 'Summarize checkpoint' }] },
+            ])
+            expect(state).toEqual(before)
+        }
+    })
+
+    it.each(['', 'Old'])('refreshes persistent instructions after the warm prefix (previous: "%s")', (instructions) => {
+        const model = makeModel()
+        const entries = [makeUser('u', 'Work', BASE_EPOCH_MS, 'persistent')]
+        const state = createPersistentSessionState()
+        const input = {
+            sessionId: 'sess-1', systemPrompt: 'Sys', reasoningEffort: 'persistent', persistentSessionState: state,
+        }
+        const warm = buildCodexRequest({
+            ...input, entries, model: { ...model, persistentConfig: { ...model.persistentConfig, instructions } },
+        })
+        const before = clonePersistentSessionState(state)
+        const summary = buildCodexRequest({
+            ...input,
+            entries: [...entries, makeUser('sum', 'Summarize', BASE_EPOCH_MS + 7_200_000)],
+            model: { ...model, persistentConfig: { ...model.persistentConfig, instructions: 'New' } },
+            isSummary: true,
+        })
+        const notice = instructions ? `${PERSISTENT_REPLACEMENT_NOTICE}\n\n` : ''
+        expect(summary.input.slice(0, warm.input.length)).toEqual(warm.input)
+        expect(summary.input.slice(warm.input.length)).toMatchObject([
+            { role: 'developer', content: [{ text: `<persistent_mode>\n${notice}New\n</persistent_mode>` }] },
+            { role: 'user', content: [{ text: 'Summarize' }] },
+        ])
+        expect(state).toEqual(before)
+    })
+
+    it('switches to persistent only after a cached high prefix without starting a summary deadline', () => {
+        const entries = [makeUser('u', 'Work', BASE_EPOCH_MS, 'high')]
+        const input = {
+            model: makeModel(),
+            sessionId: 'sess-1',
+            systemPrompt: 'Sys',
+            baseReasoningEffort: 'high',
+            persistentSessionState: createPersistentSessionState(),
+        }
+        const warm = buildCodexRequest({ ...input, entries, reasoningEffort: 'high' })
+        const summary = buildCodexRequest({
+            ...input,
+            entries: [...entries, makeUser('sum', 'Summarize', BASE_EPOCH_MS + 7_200_000)],
+            reasoningEffort: 'persistent',
+            isSummary: true,
+        })
+        expect(summary.reasoning?.effort).toBe('high')
+        expect(summary.input.slice(0, warm.input.length)).toEqual(warm.input)
+        expect(summary.input.slice(warm.input.length)).toMatchObject([
+            { type: 'configuration_update', reasoning: { effort: 'disabled' } },
+            { role: 'developer', content: [{ text: expect.stringContaining('<persistent_mode>') }] },
+            { role: 'user', content: [{ text: 'Summarize' }] },
+        ])
+    })
+
+    it('does not fabricate a 24-hour budget when the catalog omits or invalidates it, and honors an unset summary effort', () => {
         const noBudgetModel = makeModel({
             persistentConfig: {
                 instructions: 'Persistent without budget.',
@@ -653,7 +734,7 @@ describe('Codex persistent mode protocol support', () => {
         expect(noBudgetDev.some((t) => t.startsWith('<persistent_mode>'))).toBe(true)
         expect(noBudgetDev.some((t) => t.startsWith('<developer_instructions>'))).toBe(false)
 
-        // Cached summary request on a persistent-only model preserves warm prefix and deactivates persistent before summary prompt
+        // An unset summary effort must not implicitly inherit persistent from a pinned base.
         const persistentOnlyModel = makeModel({
             reasoningLevels: [{ id: 'persistent', requestValue: 'persistent' }],
         })
@@ -1196,7 +1277,7 @@ describe('Codex persistent mode protocol support', () => {
         )
     })
 
-    it('preserves prefix when toolResult + steer switches to high, renews overdue compaction cutting at an older steer timestamp, rolls back uncommitted renewal anchors on failed retry, and blocks requestValue="persistent" aliases on summaries', () => {
+    it('preserves prefix when toolResult + steer switches to high, renews overdue compaction cutting at an older steer timestamp, rolls back uncommitted renewal anchors on failed retry, and supports requestValue="persistent" aliases on summaries', () => {
         const model = makeModel() // 2h budget, 1h refreshIntervalSeconds
         const state = createPersistentSessionState()
         const u1 = makeUser('u1', 'Start', BASE_EPOCH_MS, 'persistent') // 08:00
@@ -1890,7 +1971,7 @@ describe('Codex persistent mode protocol support', () => {
         expect(rollbackState.turnBudgetAnchors.get('u1')).toBe(BASE_EPOCH_MS)
         expect(rollbackState.pendingLiveTurnAnchor).toBeNull()
 
-        // 4. Reasoning level alias { id: 'long', requestValue: 'persistent' } is blocked on summary requests
+        // 4. An isolated summary can select persistent through its catalog alias.
         const aliasModel = makeModel({
             reasoningLevels: [{ id: 'long', requestValue: 'persistent' }],
         })
@@ -1903,14 +1984,13 @@ describe('Codex persistent mode protocol support', () => {
             maxOutputTokens: 2048,
             isSummary: true,
         })
-        expect(aliasSummaryReq.reasoning).toBeUndefined()
-        expect(
-            developerTexts(aliasSummaryReq.input).some(
-                (t) =>
-                    t.startsWith('<persistent_mode>') ||
-                    t.startsWith('<developer_instructions>'),
-            ),
-        ).toBe(false)
+        expect(aliasSummaryReq.reasoning?.effort).toBe('disabled')
+        expect(aliasSummaryReq).not.toHaveProperty('max_output_tokens')
+        expect(aliasSummaryReq.input).toMatchObject([
+            { role: 'developer', content: [{ text: 'SummarySys' }] },
+            { role: 'developer', content: [{ text: expect.stringContaining('<persistent_mode>\nStay persistent') }] },
+            { role: 'user', content: [{ text: 'Summarize' }] },
+        ])
 
         // 5. 08:00 persistent -> 09:05 tool completes -> switch to 'high' & compact at 09:06 -> 09:07 high step -> 09:20 switch back to 'persistent': warm & cold both give 11:20:00 UTC (never 11:05 or 11:06)
         const tailHighCompState = createPersistentSessionState()

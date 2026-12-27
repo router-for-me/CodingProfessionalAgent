@@ -961,14 +961,6 @@ export function convertConversationToCodexInput(
         return lastEmittedTimestampMs
     }
 
-    const clampSummaryEffort = (effort: string | undefined): string | undefined => {
-        if (!options?.isSummaryRequest) return effort
-        const mapped = mapEffortToRequestValue(effort, model) ?? effort
-        return isPersistentReasoningEffort(mapped) || isPersistentReasoningEffort(effort)
-            ? undefined
-            : effort
-    }
-
     const flushCompletedToolBatch = (
         forceLiveTail?: boolean,
         skipTrackerEmission = false,
@@ -1130,9 +1122,7 @@ export function convertConversationToCodexInput(
             }
         }
 
-        const effectiveTailEffort = isSummaryReq
-            ? resolveSummaryEpochWarmEffort()
-            : clampSummaryEffort(targetEffort)
+        const effectiveTailEffort = isSummaryReq ? resolveSummaryEpochWarmEffort() : targetEffort
         const tailPersistent =
             effectiveTailEffort !== undefined
                 ? isPersistentReasoningEffort(effectiveTailEffort)
@@ -1194,7 +1184,7 @@ export function convertConversationToCodexInput(
     const effortForUser = (entry: UserEntry, index: number): string | undefined => {
         const recordedEffort = mapEffortToRequestValue(entry.reasoningEffort, model)
         if (isSummaryReq && index === entries.length - 1) {
-            return clampSummaryEffort(targetEffort ?? recordedEffort)
+            return targetEffort ?? recordedEffort
         }
         let hasLaterUser = false
         for (let nextIndex = index + 1; nextIndex < effectiveInputEnd; nextIndex += 1) {
@@ -1249,7 +1239,7 @@ export function convertConversationToCodexInput(
                         ? 'persistent'
                         : (isSummaryReq
                               ? (resolveSummaryEpochWarmEffort() ?? currentLogicalEffort)
-                              : clampSummaryEffort(targetEffort))
+                              : targetEffort)
                 const stepPersistent = isPersistentReasoningEffort(uEffort ?? fallbackStepEffort)
                 if (
                     !foundPostCompactionStep &&
@@ -1294,7 +1284,7 @@ export function convertConversationToCodexInput(
                   ? (summaryWarmEffort !== undefined
                         ? isPersistentReasoningEffort(summaryWarmEffort)
                         : lastPreCompactionPersistent)
-                  : isPersistentReasoningEffort(clampSummaryEffort(targetEffort)))
+                  : isPersistentReasoningEffort(targetEffort))
         return sawPreCompactionStep
             ? (lastPreCompactionPersistent && postPersistent)
             : postPersistent
@@ -1351,17 +1341,15 @@ export function convertConversationToCodexInput(
 
             const isUncommittedCompactionUser =
                 activeCompactionId !== undefined && !activeCompactionHasCommittedResponse
-            const isLiveUserEntry = isSummaryReq
-                ? index === entries.length - 1
-                : (index > lastCommittedEntryIndex || isUncommittedCompactionUser)
+            const isLiveUserEntry =
+                !isSummaryReq && (index > lastCommittedEntryIndex || isUncommittedCompactionUser)
             if (isLiveUserEntry) {
                 persistentTracker.clearUncommittedBoundary(
                     scopedBoundaryKey(`after:${lastBoundaryAnchorId}`),
                 )
             }
-            const rawUserEffort = effortForUser(entry, index)
-            const isTrailingSummaryTurn = isSummaryReq && index === entries.length - 1
-            if (isTrailingSummaryTurn) {
+            const resolvedUserEffort = effortForUser(entry, index)
+            if (isSummaryReq && index === entries.length - 1) {
                 const priorTailKey = scopedBoundaryKey(`after:${lastBoundaryAnchorId}`)
                 const priorTailSnap = persistentTracker.getRecordedBoundarySnapshot(priorTailKey)
                 const priorTailEffort = mapEffortToRequestValue(
@@ -1395,28 +1383,23 @@ export function convertConversationToCodexInput(
                         )
                     }
                 }
+
+                // Finish replaying the warm prefix. The checkpoint is not a new user turn:
+                // sync the selected mode and current instructions without a deadline timestamp.
+                flushCompletedToolBatch(false, !isPersistentReasoningEffort(currentLogicalEffort))
+                applyReasoningEffort(resolvedUserEffort, false)
+                persistentTracker.applyEffortBoundary(input, resolvedUserEffort, undefined)
+                input.push(item)
+                return input
             }
-            const resolvedUserEffort = isTrailingSummaryTurn
-                ? clampSummaryEffort(rawUserEffort)
-                : rawUserEffort
-            const clampedTargetEffort = clampSummaryEffort(targetEffort)
-            const preFlushEffortCandidate = isTrailingSummaryTurn
-                ? currentLogicalEffort
-                : isSummaryReq
-                  ? (resolvedUserEffort ?? currentLogicalEffort)
-                  : (resolvedUserEffort ?? currentLogicalEffort ?? clampedTargetEffort)
-            const skipBatchBeforeUser = !isPersistentReasoningEffort(preFlushEffortCandidate)
+            const effectiveTurnEffort =
+                resolvedUserEffort ?? currentLogicalEffort ?? (isSummaryReq ? undefined : targetEffort)
             flushCompletedToolBatch(
-                !isSummaryReq && isLiveUserEntry ? true : undefined,
-                skipBatchBeforeUser,
+                isLiveUserEntry ? true : undefined,
+                !isPersistentReasoningEffort(effectiveTurnEffort),
             )
-            applyReasoningEffort(resolvedUserEffort, !isTrailingSummaryTurn)
-            const effectiveTurnEffort = isTrailingSummaryTurn
-                ? (resolvedUserEffort ?? clampedTargetEffort)
-                : isSummaryReq
-                  ? (resolvedUserEffort ?? currentLogicalEffort)
-                  : (resolvedUserEffort ?? currentLogicalEffort ?? clampedTargetEffort)
-            if (!isSummaryReq && isLiveUserEntry) {
+            applyReasoningEffort(resolvedUserEffort)
+            if (isLiveUserEntry) {
                 persistentTracker.recordLiveBoundaryEffort(
                     scopedBoundaryKey(`user:${entry.id}`),
                     effectiveTurnEffort,
@@ -1761,24 +1744,17 @@ export function convertConversationToCodexInput(
     }
 
     // The active setting takes effect on this request, even without a new user turn.
-    const isSummaryRequest = Boolean(options?.isSummaryRequest)
-    const effectiveTargetEffort = clampSummaryEffort(targetEffort)
-    const tailEffectiveEffortCandidate = isSummaryRequest
-        ? effectiveTargetEffort
-        : effectiveTargetEffort ?? currentLogicalEffort
+    const tailEffectiveEffort = isSummaryReq ? targetEffort : targetEffort ?? currentLogicalEffort
     const tailBoundaryKey = scopedBoundaryKey(`after:${lastBoundaryAnchorId}`)
     const tailNeedsPersistentSync =
         input.length > 0 &&
-        persistentTracker.needsLiveTailSync(tailEffectiveEffortCandidate, tailBoundaryKey)
-    const tailWillChangeEffort = willReasoningEffortChange(effectiveTargetEffort)
+        persistentTracker.needsLiveTailSync(tailEffectiveEffort, tailBoundaryKey)
+    const tailWillChangeEffort = willReasoningEffortChange(targetEffort)
     const tailOverridesToolBatch = tailWillChangeEffort || tailNeedsPersistentSync
 
     flushCompletedToolBatch(true, tailOverridesToolBatch)
 
-    const tailChanged = applyReasoningEffort(effectiveTargetEffort)
-    const tailEffectiveEffort = isSummaryRequest
-        ? effectiveTargetEffort
-        : effectiveTargetEffort ?? currentLogicalEffort
+    const tailChanged = applyReasoningEffort(targetEffort)
     if (
         tailChanged ||
         tailNeedsPersistentSync ||

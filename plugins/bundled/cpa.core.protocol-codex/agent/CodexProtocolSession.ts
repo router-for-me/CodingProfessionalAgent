@@ -5,6 +5,7 @@
 
 import type {
     AgentStreamEvent,
+    ModelCatalogEntry,
     ProtocolSession,
     ProtocolSessionContext,
     ProtocolStreamInput,
@@ -19,6 +20,9 @@ import {
 import {
     clonePersistentSessionState,
     createPersistentSessionState,
+    formatPersistentModeText,
+    isPersistentReasoningEffort,
+    resolveEffectivePersistentInstructions,
     type PersistentSessionState,
 } from './persistentMode.js'
 import type { CodexRequestSpeed } from './codexRequest.js'
@@ -95,6 +99,14 @@ export class CodexProtocolSession implements ProtocolSession {
             streamIdleTimeoutMs: options.streamIdleTimeoutMs,
             wallClockCheckIntervalMs: options.wallClockCheckIntervalMs,
         })
+    }
+
+    estimateIsolatedSummaryOverheadChars(model: ModelCatalogEntry, reasoningEffort?: string): number {
+        if (!isPersistentReasoningEffort(reasoningEffort)) return 0
+        const instructions = resolveEffectivePersistentInstructions(model, undefined, {
+            isSubAgent: this.isSubAgent,
+        })
+        return instructions ? formatPersistentModeText(instructions).length : 0
     }
 
     public async *stream(

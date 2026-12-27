@@ -9,7 +9,7 @@ import {
     supportsConfigurationUpdate,
 } from './codexMessages'
 import {
-    isPersistentReasoningEffort, toCodexWireReasoningEffort,
+    toCodexWireReasoningEffort,
     type PersistentSessionState,
 } from './persistentMode'
 import type {
@@ -67,10 +67,9 @@ function shouldIncludeReasoning(effort: string | undefined): effort is string {
 function resolveBaseReasoningEffort(
     entries: readonly ConversationEntry[],
     model: ModelCatalogEntry,
-    currentEffort?: string,
+    mappedCurrentEffort?: string,
     explicitBaseEffort?: string,
 ): string | undefined {
-    const mappedCurrentEffort = mapEffortToRequestValue(currentEffort, model)
     if (explicitBaseEffort !== undefined) {
         return mapEffortToRequestValue(explicitBaseEffort, model) ?? mappedCurrentEffort
     }
@@ -132,17 +131,11 @@ export function buildCodexRequest(input: BuildCodexRequestInput): CodexResponseC
 
     const isSummaryRequest = Boolean(isSummary)
     const canUpdateConfiguration = supportsConfigurationUpdate(model)
-    const rawCurrentEffort = mapEffortToRequestValue(reasoningEffort, model)
-    const currentEffort =
-        isSummaryRequest && isPersistentReasoningEffort(rawCurrentEffort)
-            ? undefined
-            : rawCurrentEffort
+    const currentEffort = mapEffortToRequestValue(reasoningEffort, model)
     const resolvedBaseEffort = resolveBaseReasoningEffort(
         entries,
         model,
-        isSummaryRequest && isPersistentReasoningEffort(rawCurrentEffort)
-            ? undefined
-            : reasoningEffort,
+        currentEffort,
         explicitBaseEffort,
     )
     const toolNames =

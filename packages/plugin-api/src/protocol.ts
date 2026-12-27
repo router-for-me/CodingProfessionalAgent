@@ -319,6 +319,8 @@ export interface ProtocolSessionContext {
 
 export interface ProtocolSession {
     readonly id?: string
+    /** Extra UTF-16 units the protocol adds to an isolated summary beyond the system and user prompts. */
+    estimateIsolatedSummaryOverheadChars?(model: ModelCatalogEntry, reasoningEffort?: string): number
     stream(
         input: ProtocolStreamInput,
         options?: ProtocolStreamOptions

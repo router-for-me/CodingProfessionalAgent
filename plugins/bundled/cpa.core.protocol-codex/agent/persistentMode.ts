@@ -369,6 +369,10 @@ export function resolveEffectivePersistentTurnBudget(
     }
 }
 
+export function formatPersistentModeText(instructions: string): string {
+    return `<persistent_mode>\n${instructions}\n</persistent_mode>`
+}
+
 function makeDeveloperMessage(text: string): CodexDeveloperMessageItem {
     return {
         type: 'message',
@@ -964,21 +968,17 @@ export class PersistentContextTracker {
             if (nextInstructions === null) {
                 if (this.activeInstructions !== null) {
                     input.push(
-                        makeDeveloperMessage(
-                            `<persistent_mode>\n${PERSISTENT_REMOVAL_NOTICE}\n</persistent_mode>`,
-                        ),
+                        makeDeveloperMessage(formatPersistentModeText(PERSISTENT_REMOVAL_NOTICE)),
                     )
                     this.activeInstructions = null
                 }
             } else if (this.activeInstructions === null) {
-                input.push(
-                    makeDeveloperMessage(`<persistent_mode>\n${nextInstructions}\n</persistent_mode>`),
-                )
+                input.push(makeDeveloperMessage(formatPersistentModeText(nextInstructions)))
                 this.activeInstructions = nextInstructions
             } else {
                 input.push(
                     makeDeveloperMessage(
-                        `<persistent_mode>\n${PERSISTENT_REPLACEMENT_NOTICE}\n\n${nextInstructions}\n</persistent_mode>`,
+                        formatPersistentModeText(`${PERSISTENT_REPLACEMENT_NOTICE}\n\n${nextInstructions}`),
                     ),
                 )
                 this.activeInstructions = nextInstructions

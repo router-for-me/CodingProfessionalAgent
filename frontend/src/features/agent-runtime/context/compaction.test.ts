@@ -737,7 +737,7 @@ describe('compactConversation', () => {
             true,
         )
 
-        // Even when fastContextCompaction is false, autonomous 'persistent' mode must never be used for summarization
+        // Full-quality summaries inherit persistent even when a standard high level is available.
         const persistentSummaryModel: ModelCatalogEntry = {
             ...summaryModel,
             reasoningLevels: [
@@ -759,8 +759,9 @@ describe('compactConversation', () => {
             },
             summaryRetryDelaysMs: [],
         })
-        expect(pCalls.length).toBeGreaterThanOrEqual(1)
-        expect(pCalls.every((call) => call.input.reasoningEffort === 'high')).toBe(true)
+        expect(pCalls.map((call) => call.input.reasoningEffort)).toEqual(['persistent', 'persistent'])
+        expect(pCalls.every((call) => call.options?.isSummary)).toBe(true)
+        expect(resolveSummaryReasoningEffort(persistentSummaryModel, 'persistent')).toBe('low')
 
         // Split-turn mid-turn compaction preserves enclosing open turn ID & original start timestamp
         const splitEntries: ConversationEntry[] = [
@@ -812,11 +813,13 @@ describe('compactConversation', () => {
                 content: [{ type: 'text', text: 'recent tool output' }],
             },
         ]
+        const { client: splitClient, calls: splitCalls } = makeSummaryClient()
         const splitCompacted = await compactConversation(splitEntries, {
-            client: pClient,
+            client: splitClient,
             model: persistentSummaryModel,
             sessionId: 's-split',
             reasoningEffort: 'persistent',
+            fastContextCompaction: false,
             settings: {
                 ...DEFAULT_COMPACTION_SETTINGS,
                 keepRecentTokens: 200,
@@ -824,6 +827,7 @@ describe('compactConversation', () => {
             now: () => 1_700_000_500_000,
             summaryRetryDelaysMs: [],
         })
+        expect(splitCalls.map((call) => call.input.reasoningEffort)).toEqual(['persistent'])
         expect(splitCompacted.entry.firstKeptEntryId).toBe('a-step-2')
         expect(splitCompacted.entry.openTurnId).toBe('u-long-turn')
         expect(splitCompacted.entry.openTurnStartedAt).toBe(1_700_000_000_000)
@@ -1865,6 +1869,10 @@ describe('compaction input headroom without explicit output limits', () => {
         })
 
         expect(calls).toHaveLength(1)
+        expect(calls[0]!.input).toMatchObject({
+            reasoningEffort: 'persistent',
+            baseReasoningEffort: 'persistent',
+        })
         expect(calls[0]!.options).toMatchObject({ isSummary: true, promptCacheKey: 's1' })
         expect(calls[0]!.options).not.toHaveProperty('maxOutputTokens')
     })
@@ -2617,7 +2625,7 @@ describe('cached compaction (pi-cached-compaction semantics)', () => {
         expect(compacted.entry.openTurnId).toBe('u-root')
         expect(compacted.entry.openTurnStartedAt).toBe(1_700_000_000_000)
 
-        // Reasoning alias { id: 'long', requestValue: 'persistent' } is downgraded on both fast and full-quality summaries
+        // Persistent aliases are only downgraded for fast summaries.
         const aliasModel: ModelCatalogEntry = {
             ...model,
             id: 'gpt-6.3-astra',
@@ -2644,7 +2652,7 @@ describe('cached compaction (pi-cached-compaction semantics)', () => {
             now: () => 1_700_003_020_000,
             summaryRetryDelaysMs: [],
         })
-        expect(aliasCalls.every((c) => c.input.reasoningEffort === 'high')).toBe(true)
+        expect(aliasCalls.map((call) => call.input.reasoningEffort)).toEqual(['persistent'])
 
         // Mid-turn compaction after a 1h persistent deadline renewal persists the renewed openTurnStartedAt
         const refreshingModel: ModelCatalogEntry = {

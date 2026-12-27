@@ -86,7 +86,7 @@ export const NO_PRIOR_HISTORY_SUMMARY = [
 export const SUMMARY_RETRY_DELAYS_MS = [2_000, 4_000, 8_000] as const
 
 /**
- * Summarization is extraction work, so do not inherit expensive reasoning.
+ * Fast summarization is extraction work, so do not inherit expensive reasoning.
  * Prefer low, minimal, or medium when available. If the catalog exposes only
  * expensive levels, omit reasoning and let the provider use its default.
  * Main conversation requests stay unchanged.
@@ -124,12 +124,7 @@ export function resolveSummaryReasoningEffort(
     return preferred?.requestValue
 }
 
-/**
- * Even when fastContextCompaction is disabled (full-quality summarization),
- * summarization must never execute in autonomous `persistent` mode (which injects
- * long-horizon execution directives and a root turn budget). Preserve non-persistent
- * efforts verbatim, and downgrade `persistent` to a standard reasoning level.
- */
+/** Full-quality summaries inherit the session effort, including supported persistent aliases. */
 export function resolveFullQualitySummaryReasoningEffort(
     model: ModelCatalogEntry,
     requested: string | undefined,
@@ -145,13 +140,12 @@ export function resolveFullQualitySummaryReasoningEffort(
             option.id.trim().toLowerCase() === normalized ||
             option.requestValue.trim().toLowerCase() === normalized,
     )
-    const isPersistentRequested =
-        normalized === 'persistent' ||
-        (requestedOption !== undefined && isPersistentOpt(requestedOption))
-    if (!isPersistentRequested) {
-        return requested
+    if (requestedOption && isPersistentOpt(requestedOption)) {
+        return requestedOption.requestValue
     }
+    if (normalized !== 'persistent') return requested
 
+    // Only use a fallback if the catalog has revoked persistent support.
     const byId = (id: string) =>
         model.reasoningLevels.find(
             (option) => option.id.trim().toLowerCase() === id && !isPersistentOpt(option),
@@ -1269,8 +1263,8 @@ function trimSectionBody(
 function fitIsolatedPromptToContextWindow(
     promptText: string,
     model: ModelCatalogEntry,
-    systemPrompt: string = SUMMARIZATION_SYSTEM_PROMPT,
-    userPromptPrefixLength = 0,
+    promptOverheadChars: number,
+    protocolOverheadChars: number,
 ): string {
     if (
         typeof model.contextWindow !== 'number' ||
@@ -1279,7 +1273,7 @@ function fitIsolatedPromptToContextWindow(
     ) {
         return promptText
     }
-    const overheadChars = systemPrompt.length + userPromptPrefixLength
+    const overheadChars = promptOverheadChars + protocolOverheadChars
     const contextWindow = Math.floor(model.contextWindow)
     const minOutput = Math.min(
         typeof model.maxTokens === 'number' && model.maxTokens > 0
@@ -1287,6 +1281,25 @@ function fitIsolatedPromptToContextWindow(
             : MIN_DYNAMIC_SUMMARY_OUTPUT_TOKENS,
         MIN_DYNAMIC_SUMMARY_OUTPUT_TOKENS,
     )
+    const promptCharLimit = (fixedChars: number): number => {
+        const available = contextWindow - Math.ceil((overheadChars + fixedChars) / 4)
+        // On tiny windows, leave space for both history and output after protocol instructions.
+        let margin = SUMMARY_INPUT_SAFETY_MARGIN_TOKENS
+        if (protocolOverheadChars > 0) {
+            if (available <= 2) {
+                throw new Error(
+                    'Isolated summarization skipped: insufficient remaining context window for summary input',
+                )
+            }
+            margin = Math.min(margin, Math.floor(available / 2))
+        }
+        const remaining = available - margin
+        if (remaining <= 1) return promptText.length
+        const reserve = remaining - minOutput >= 64
+            ? minOutput
+            : Math.min(minOutput, Math.max(1, Math.floor(remaining / 2)))
+        return (contextWindow - reserve - margin) * 4 - overheadChars
+    }
     const convOpen = '<conversation>\n'
     const convClose = '\n</conversation>\n\n'
     if (promptText.startsWith(convOpen)) {
@@ -1324,24 +1337,7 @@ function fitIsolatedPromptToContextWindow(
                     : 0) +
                 coreInstructions.length
 
-            const totalFixedTokens =
-                Math.ceil((overheadChars + fixedChars) / 4) +
-                SUMMARY_INPUT_SAFETY_MARGIN_TOKENS
-            const remainingForBodyAndOutput = contextWindow - totalFixedTokens
-            if (remainingForBodyAndOutput <= 1) {
-                return promptText
-            }
-            const targetOutputReserve =
-                remainingForBodyAndOutput - minOutput >= 64
-                    ? minOutput
-                    : Math.min(
-                          minOutput,
-                          Math.max(1, Math.floor(remainingForBodyAndOutput / 2)),
-                      )
-            const maxTotalInputTokens = contextWindow - targetOutputReserve
-            const maxPromptChars =
-                (maxTotalInputTokens - SUMMARY_INPUT_SAFETY_MARGIN_TOKENS) * 4 -
-                overheadChars
+            const maxPromptChars = promptCharLimit(fixedChars)
             if (promptText.length <= maxPromptChars) {
                 return promptText
             }
@@ -1409,25 +1405,7 @@ function fitIsolatedPromptToContextWindow(
         }
     }
 
-    const fallbackFixedTokens =
-        Math.ceil(overheadChars / 4) +
-        SUMMARY_INPUT_SAFETY_MARGIN_TOKENS
-    const fallbackRemaining = contextWindow - fallbackFixedTokens
-    if (fallbackRemaining <= 1) {
-        return promptText
-    }
-    const fallbackOutputReserve =
-        fallbackRemaining - minOutput >= 64
-            ? minOutput
-            : Math.min(minOutput, Math.max(1, Math.floor(fallbackRemaining / 2)))
-    const fallbackMaxChars =
-        (contextWindow - fallbackOutputReserve - SUMMARY_INPUT_SAFETY_MARGIN_TOKENS) *
-            4 -
-        overheadChars
-    if (promptText.length <= fallbackMaxChars) {
-        return promptText
-    }
-    return sliceUtf16PrefixSafe(promptText, Math.max(1, fallbackMaxChars))
+    return sliceUtf16PrefixSafe(promptText, Math.max(1, promptCharLimit(0)))
 }
 
 function estimateCachedSummaryInputTokens(
@@ -2075,9 +2053,14 @@ async function runIsolatedSummary(params: {
     const effectiveSystemPrompt = hasSessionSystemPrompt
         ? sessionSystemPrompt!
         : SUMMARIZATION_SYSTEM_PROMPT
-    const effectiveUserPrompt = hasSessionSystemPrompt
-        ? `${CONTEXT_CHECKPOINT_USER_PROMPT_PREFIX}${promptText}`
-        : promptText
+    const userPrefix = hasSessionSystemPrompt ? CONTEXT_CHECKPOINT_USER_PROMPT_PREFIX : ''
+    const extraChars = client.estimateIsolatedSummaryOverheadChars?.(model, reasoningEffort) ?? 0
+    const effectiveUserPrompt = userPrefix + fitIsolatedPromptToContextWindow(
+        promptText,
+        model,
+        effectiveSystemPrompt.length + userPrefix.length,
+        Number.isFinite(extraChars) && extraChars > 0 ? Math.ceil(extraChars) : 0,
+    )
 
     const maxAttempts = 1 + retryDelaysMs.length
     let lastError: unknown
@@ -2358,16 +2341,6 @@ export async function compactConversation(
     }
 
     if (summaryText === undefined) {
-        const hasSessionSystemPrompt =
-            typeof options.sessionSystemPrompt === 'string' &&
-            options.sessionSystemPrompt.trim().length > 0
-        const effectiveIsolatedSystemPrompt = hasSessionSystemPrompt
-            ? options.sessionSystemPrompt!
-            : SUMMARIZATION_SYSTEM_PROMPT
-        const effectiveIsolatedPrefixLength = hasSessionSystemPrompt
-            ? CONTEXT_CHECKPOINT_USER_PROMPT_PREFIX.length
-            : 0
-
         if (preparation.isSplitTurn && preparation.turnPrefixEntries.length > 0) {
             const hasHistoryMessages = preparation.historyEntries.length > 0
             const hasPreviousSummary = Boolean(preparation.previousSummary)
@@ -2380,15 +2353,10 @@ export async function compactConversation(
             let historyUsage: Usage | undefined
 
             if (hasHistoryMessages || hasPreviousSummary) {
-                const historyPrompt = fitIsolatedPromptToContextWindow(
-                    buildHistoryPromptText(
-                        preparation.historyEntries,
-                        preparation.previousSummary,
-                        options.customInstructions,
-                    ),
-                    options.model,
-                    effectiveIsolatedSystemPrompt,
-                    effectiveIsolatedPrefixLength,
+                const historyPrompt = buildHistoryPromptText(
+                    preparation.historyEntries,
+                    preparation.previousSummary,
+                    options.customInstructions,
                 )
                 const historyEntry = await runIsolatedSummary({
                     client: options.client,
@@ -2413,12 +2381,7 @@ export async function compactConversation(
                 historyUsage = undefined
             }
 
-            const prefixPrompt = fitIsolatedPromptToContextWindow(
-                buildTurnPrefixPromptText(preparation.turnPrefixEntries),
-                options.model,
-                effectiveIsolatedSystemPrompt,
-                effectiveIsolatedPrefixLength,
-            )
+            const prefixPrompt = buildTurnPrefixPromptText(preparation.turnPrefixEntries)
             const prefixEntry = await runIsolatedSummary({
                 client: options.client,
                 model: options.model,
@@ -2440,15 +2403,10 @@ export async function compactConversation(
             summaryText = `${historyResult}\n\n---\n\n**Turn Context (split turn):**\n\n${prefixResult}`
             usage = mergeUsage(historyUsage, prefixEntry.usage)
         } else {
-            const historyPrompt = fitIsolatedPromptToContextWindow(
-                buildHistoryPromptText(
-                    preparation.historyEntries,
-                    preparation.previousSummary,
-                    options.customInstructions,
-                ),
-                options.model,
-                effectiveIsolatedSystemPrompt,
-                effectiveIsolatedPrefixLength,
+            const historyPrompt = buildHistoryPromptText(
+                preparation.historyEntries,
+                preparation.previousSummary,
+                options.customInstructions,
             )
             const historyEntry = await runIsolatedSummary({
                 client: options.client,

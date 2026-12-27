@@ -19,6 +19,7 @@ import {
     buildWebSocketHeaders,
     CodexClient,
     CodexConnectionManager,
+    CodexProtocolSession,
     type CodexResponseCreate,
 } from '../../../../../plugins/bundled/cpa.core.protocol-codex/agent/index'
 import { createToolsFromProviders } from '../providers/ToolFactoryProvider'
@@ -1128,6 +1129,126 @@ describe('agent runtime end-to-end integration', () => {
         expect(events.some((e) => e.type === 'compaction-end')).toBe(true)
         expect(events.some((e) => e.type === 'assistant-end')).toBe(true)
         service.dispose()
+    })
+
+    it.each([false, true])('keeps persistent across automatic compaction and resume (isolated fallback: %s)', async (fallback) => {
+        const { service, bridge, now } = createHarness({ compactionSettings: { keepRecentTokens: 1 } })
+        const sessionId = 'sess-persistent-compact'
+        const model: ModelCatalogEntry = {
+            ...visionModel,
+            contextWindow: 272_000,
+            reasoningLevels: [
+                { id: 'high', requestValue: 'high' },
+                { id: 'persistent', requestValue: 'persistent' },
+            ],
+            persistentConfig: { instructions: 'Keep working.', turnBudget: null },
+        }
+        bridge.setFile(TARGET_ABS, 'file contents')
+        seedOpenSocket(bridge)
+        bridge.queueWebSocketSendResponse(functionCallFrames('resp_read', [{
+            callId: 'call_read', itemId: 'fc_read', name: 'read', args: { path: TARGET_FILE }, outputIndex: 0,
+        }], 262_646))
+        seedOpenSocket(bridge)
+        bridge.queueWebSocketSendResponse(textFrames('resp_cached', fallback ? 'Malformed summary' : validSummary()))
+        if (fallback) {
+            seedOpenSocket(bridge)
+            bridge.queueWebSocketSendResponse(textFrames('resp_fallback', validTurnPrefix()))
+        }
+        seedOpenSocket(bridge)
+        bridge.queueWebSocketSendResponse(textFrames('resp_resumed', 'Finished'))
+
+        try {
+            const prepared = await service.prepare({
+                baseUrl: BASE_URL, apiKey: API_KEY, modelId: model.id, models: [model],
+                reasoningLevel: 'persistent', speed: 'fast', fastContextCompaction: false,
+                requestApproval: false, projectPath: PROJECT,
+            })
+            const events = await collect(service.streamChat({
+                prepared, sessionId, runId: 'run-persistent', entries: [],
+                userEntry: userEntry('u', 'Read the file', sessionId, { createdAt: now(), reasoningEffort: 'persistent' }),
+            }))
+            expect(events.some((event) => event.type === 'error')).toBe(false)
+            expect(events.filter((event) => event.type === 'compaction-end')).toMatchObject([
+                { entry: { kind: 'compaction', openTurnId: 'u', openTurnStartedAt: now() } },
+            ])
+            expect(events.filter((event) => event.type === 'assistant-end').slice(-1)).toMatchObject([
+                { entry: { reasoningEffort: 'persistent', content: [{ text: 'Finished' }] } },
+            ])
+            const bodies = parseSentBodies(bridge)
+            expect(bodies).toHaveLength(fallback ? 4 : 3)
+            const cached = bodies[1]!
+            expect(cached.prompt_cache_key).toBe(sessionId)
+            expect(cached.tool_choice).toBe('none')
+            expect(cached.input.slice(0, bodies[0]!.input.length)).toEqual(bodies[0]!.input)
+            expect(cached.input[cached.input.length - 1]).toMatchObject({
+                role: 'user', content: [{ text: expect.stringContaining('Stop working on the task') }],
+            })
+            for (const body of bodies) {
+                expect(body.reasoning?.effort).toBe('disabled')
+                expect(body.input.some((item) => 'type' in item && item.type === 'configuration_update')).toBe(false)
+                expect(body.input).toContainEqual(expect.objectContaining({
+                    role: 'developer',
+                    content: [{ type: 'input_text', text: '<persistent_mode>\nKeep working.\n</persistent_mode>' }],
+                }))
+                expect(body).not.toHaveProperty('max_output_tokens')
+            }
+            if (fallback) {
+                expect(bodies[2]!.prompt_cache_key).not.toBe(sessionId)
+                expect(bodies[2]!.tools).toBeUndefined()
+            }
+        } finally {
+            await service.dispose()
+        }
+    })
+
+    it.each([4_000, 1_600, 1_000])('accounts for persistent instructions in an isolated summary (window: %i)', async (contextWindow) => {
+        const sessionId = 'sess-persistent-headroom'
+        const bridge = new FakeNativeBridge()
+        const client = new CodexProtocolSession({ bridge, sessionId, apiKey: API_KEY, baseUrl: BASE_URL })
+        const model: ModelCatalogEntry = {
+            ...visionModel,
+            contextWindow,
+            reasoningLevels: [{ id: 'persistent', requestValue: 'persistent' }],
+            persistentConfig: { turnBudget: null },
+        }
+        const entries = [
+            userEntry('u0', 'A'.repeat(12_000), sessionId),
+            assistantDone('a0', 'B'.repeat(12_000), sessionId, contextWindow - 10),
+            userEntry('u1', 'Recent', sessionId),
+        ]
+        seedOpenSocket(bridge)
+        bridge.queueWebSocketSendResponse(textFrames('resp_summary', validSummary()))
+        try {
+            const result = compactConversation(entries, {
+                client, model, sessionId, reasoningEffort: 'persistent', fastContextCompaction: false,
+                cachedContext: {
+                    systemPrompt: 'Sys', modelId: model.id, requestEntries: entries.slice(0, 2), lastCachedAt: 900,
+                },
+                settings: { keepRecentTokens: 1 },
+                now: () => 1_000,
+            })
+            if (contextWindow === 1_000) {
+                await expect(result).rejects.toThrow(/insufficient remaining context window/i)
+                expect(parseSentBodies(bridge)).toHaveLength(0)
+                return
+            }
+            await result
+            const bodies = parseSentBodies(bridge)
+            expect(bodies).toHaveLength(1)
+            const body = bodies[0]!
+            expect(body.prompt_cache_key).not.toBe(sessionId)
+            expect(body.reasoning?.effort).toBe('disabled')
+            expect(body).not.toHaveProperty('max_output_tokens')
+            const texts = body.input.flatMap((item) => 'role' in item
+                ? item.content.map((part) => 'text' in part ? part.text : '')
+                : [])
+            expect(texts).toContainEqual(expect.stringContaining('<persistent_mode>'))
+            expect(texts).toContainEqual(expect.stringContaining('## Critical Context'))
+            const inputTokens = Math.ceil(texts.join('').length / 4)
+            expect(inputTokens).toBeLessThanOrEqual(contextWindow - (contextWindow === 4_000 ? 1_024 + 512 : 1))
+        } finally {
+            await client.dispose()
+        }
     })
 
     it('manual compact is isolated, force path, and does not append a user entry', async () => {
