@@ -485,7 +485,7 @@ export function MessageList({
                         </button>
                       </div>
                     )}
-                    {visibleMessages.map((message) => {
+                    {visibleMessages.map((message, index) => {
                       if (message.kind === 'compaction') {
                         return <CompactionDivider key={message.id} />
                       }
@@ -494,6 +494,9 @@ export function MessageList({
                       const isPendingUser =
                         isUser && Boolean((message as any).pendingStatus) && !isBotSession
                       const isHighlighted = !isUser && flashingTurnKeys.has(message.id)
+                      const followedByCompaction = index === visibleMessages.length - 1
+                        ? effectiveIsCompacting
+                        : visibleMessages[index + 1]?.kind === 'compaction'
                       return (
                         <div
                           key={message.id}
@@ -527,6 +530,7 @@ export function MessageList({
                             }
                             toolOverlays={toolOverlays}
                             isBotSession={isBotSession}
+                            suppressActions={!isUser && followedByCompaction}
                             highlightUnread={isHighlighted}
                           />
                         </div>
@@ -843,6 +847,7 @@ interface AssistantMessagesSection {
   type: 'messages'
   messages: DisplayChatMessage[]
   merged: DisplayChatMessage
+  isCutByCompaction: boolean
 }
 
 interface AssistantCompactionSection {
@@ -891,6 +896,7 @@ function splitAssistantTurnSections(
       type: 'messages',
       messages: currentMessages,
       merged: finalMerged,
+      isCutByCompaction,
     })
     currentMessages = []
   }
@@ -1050,7 +1056,7 @@ function CompactAssistantTurnWithCompaction({
                 suppressBotBubble={isBotSession}
                 suppressTurnHeader
                 forceExpanded
-                suppressActions={!isLast}
+                suppressActions={section.isCutByCompaction}
               />
             )
           })
@@ -1126,6 +1132,7 @@ function CompactAssistantTurnWithCompaction({
                     isBotSession={isBotSession}
                     suppressBotBubble={isBotSession}
                     suppressTurnHeader
+                    suppressActions={section.isCutByCompaction}
                     collapsedText={trailingAssistantText(
                       last?.parts,
                       last?.content ?? merged.content,

@@ -352,6 +352,53 @@ describe('MessageList compact thinking placeholder', () => {
     ).toBeTruthy()
   })
 
+  it.each([false, true])('hides assistant actions above a pending compaction divider (compact=%s)', (compactActivity) => {
+    render(
+      <MessageList
+        compactActivity={compactActivity}
+        isRunActive
+        isCompacting
+        messages={[{
+          kind: 'message', id: 'a1', sessionId: 's1', role: 'assistant',
+          content: 'before', status: 'done', createdAt: 1000, completedAt: 2000,
+        }]}
+        onApproveTool={() => undefined}
+        onRejectTool={() => undefined}
+      />,
+    )
+
+    expect(screen.getByText('before')).toBeInTheDocument()
+    expect(screen.getByTestId('compaction-progress')).toBeInTheDocument()
+    expect(screen.queryByTestId('assistant-message-actions')).not.toBeInTheDocument()
+  })
+
+  it.each([false, true])('shows assistant actions only after a completed compaction divider (compact=%s)', (compactActivity) => {
+    const messages: DisplayMessage[] = [
+      {
+        kind: 'message', id: 'a1', sessionId: 's1', role: 'assistant',
+        content: 'before', status: 'done', createdAt: 1000, completedAt: 2000,
+      },
+      { kind: 'compaction', id: 'c1', sessionId: 's1', createdAt: 3000 },
+    ]
+    const props = { compactActivity, onApproveTool: vi.fn(), onRejectTool: vi.fn() }
+    const { rerender } = render(<MessageList {...props} messages={messages} />)
+
+    expect(screen.getByText('before')).toBeInTheDocument()
+    expect(screen.getByTestId('compaction-divider')).toBeInTheDocument()
+    expect(screen.queryByTestId('assistant-message-actions')).not.toBeInTheDocument()
+    if (compactActivity) {
+      fireEvent.click(screen.getByTestId('turn-header').querySelector('button')!)
+      expect(screen.queryByTestId('assistant-message-actions')).not.toBeInTheDocument()
+    }
+
+    rerender(<MessageList {...props} messages={[...messages, {
+      kind: 'message', id: 'a2', sessionId: 's1', role: 'assistant',
+      content: 'after', status: 'done', createdAt: 4000, completedAt: 5000,
+    }]} />)
+    const actions = screen.getByTestId('assistant-message-actions')
+    expect(screen.getByText('after').compareDocumentPosition(actions) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
   it('keeps the original turn timer above a compaction divider', () => {
     const messages: DisplayMessage[] = [
       {
