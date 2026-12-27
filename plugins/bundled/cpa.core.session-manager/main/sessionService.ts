@@ -9,7 +9,8 @@ import type { QueryMetricsOptions, QueryMetricsResult, SessionItem, SessionSearc
 export interface SessionServiceOptions extends SessionDatabaseOptions {}
 
 export interface SessionReadOptions {
-  view?: 'bot-chat-v1' | 'subagents-v1'
+  view?: 'bot-chat-v1' | 'subagents-v1' | 'history-v1' | 'activity-v1'
+  pageEntries?: boolean
   beforeIndex?: number
 }
 
@@ -52,16 +53,22 @@ export class SessionService {
     if (options?.view === 'subagents-v1') {
       return { id: sessionId, subAgents: this.dbService.getSubAgents(sessionId, true) }
     }
-    if (options?.view === 'bot-chat-v1') {
-      const botId = (await this.getMeta(sessionId))?.botId
-      if (!botId) return this.get(sessionId)
-      const before = options.beforeIndex
-      if (before !== undefined && (!Number.isSafeInteger(before) || before <= 0)) {
-        throw new Error('Invalid Bot history cursor')
-      }
-      return { botId, ...this.dbService.getBotChatPage(sessionId, before) }
+    if (options?.view !== 'bot-chat-v1' && options?.view !== 'history-v1' && options?.view !== 'activity-v1') {
+      return this.get(sessionId)
     }
-    return this.get(sessionId)
+    const meta = await this.getMeta(sessionId)
+    if (!meta) return null
+    if (options.view === 'activity-v1') return this.dbService.getActivity(sessionId)
+    const raw = options.view === 'history-v1'
+    // Preserve the old Bot-capable client's full ordinary snapshot unless it opts into paging.
+    if (!raw && !meta.botId && options.pageEntries !== true) return this.get(sessionId)
+    const before = options.beforeIndex
+    if (before !== undefined && (!Number.isSafeInteger(before) || before <= 0)) {
+      throw new Error('Invalid session history cursor')
+    }
+    const mode = raw ? 'raw' : meta.botId ? 'bot' : 'chat'
+    const page = this.dbService.getHistoryPage(sessionId, mode, before)
+    return meta.botId ? { ...page, botId: meta.botId } : page
   }
 
   async set(sessionId: string, data: unknown): Promise<string> {

@@ -1,4 +1,4 @@
-import { createHash, type Hash } from 'node:crypto'
+import { createHash, randomUUID, type Hash } from 'node:crypto'
 import type { Database } from 'better-sqlite3'
 import type { TurnPrefix } from './sessionTurnMetrics.js'
 
@@ -7,6 +7,7 @@ export interface HistoryCheckpoint {
     beforeTail: Hash
     tailStart: number
     turnIds: string[]
+    activityBeforeTail: { latestEntryTimestamp: number; latestActivityTimestamp: number }
     turnPrefix?: TurnPrefix
     // Undefined if the first user is still in the mutable tail (or there is none).
     firstPromptBeforeTail?: number | null
@@ -34,10 +35,12 @@ export class SessionHistoryCheckpoints {
     private readonly valid
     private readonly mark
     private readonly evict
+    private readonly pageToken
+    private readonly trackPages
 
     constructor(db: Database) {
         db.exec(`
-            CREATE TEMP TABLE history_guards (session_id TEXT PRIMARY KEY, revision TEXT, version INTEGER) WITHOUT ROWID;
+            CREATE TEMP TABLE history_guards (session_id TEXT PRIMARY KEY, revision TEXT, version INTEGER, page_token TEXT) WITHOUT ROWID;
             CREATE TEMP TRIGGER invalidate_insert BEFORE INSERT ON main.session_entries BEGIN
                 DELETE FROM history_guards WHERE session_id = NEW.session_id
                     OR session_id = (SELECT session_id FROM session_entries WHERE id = NEW.id);
@@ -61,17 +64,35 @@ export class SessionHistoryCheckpoints {
         `)
         this.evict = db.prepare('DELETE FROM history_guards WHERE session_id = ?')
         this.mark = db.prepare(`
-            INSERT OR REPLACE INTO history_guards VALUES (?, ?, (SELECT data_version FROM pragma_data_version))
+            INSERT OR REPLACE INTO history_guards VALUES (?, ?, (SELECT data_version FROM pragma_data_version), ?)
+        `)
+        this.pageToken = db.prepare(`
+            SELECT page_token FROM history_guards WHERE session_id = ? AND version = (SELECT data_version FROM pragma_data_version)
+        `).pluck()
+        // Starting a paged read must never revive an obsolete write checkpoint.
+        this.trackPages = db.prepare(`
+            INSERT INTO history_guards (session_id, version, page_token) VALUES (?, (SELECT data_version FROM pragma_data_version), ?)
+            ON CONFLICT(session_id) DO UPDATE SET revision = CASE WHEN version = excluded.version THEN revision END,
+                version = excluded.version, page_token = excluded.page_token
         `)
     }
 
-    get(sessionId: string, dimensions: string): HistoryCheckpoint | undefined {
-        const checkpoint = this.recent.get(sessionId)
-        if (checkpoint?.dimensions === dimensions && this.valid.get(sessionId, checkpoint.revision)) return checkpoint
+    pageVersion(sessionId: string, start = false): string | undefined {
+        const token = this.pageToken.get(sessionId) as string | null | undefined
+        if (token || !start) return token ?? undefined
+        const fresh = randomUUID()
+        this.trackPages.run(sessionId, fresh)
+        return fresh
     }
 
-    save(sessionId: string, checkpoint: HistoryCheckpoint): void {
-        this.mark.run(sessionId, checkpoint.revision)
+    get(sessionId: string, dimensions?: string): HistoryCheckpoint | undefined {
+        const checkpoint = this.recent.get(sessionId)
+        if (!checkpoint || (dimensions !== undefined && checkpoint.dimensions !== dimensions)) return undefined
+        return this.valid.get(sessionId, checkpoint.revision) ? checkpoint : undefined
+    }
+
+    save(sessionId: string, checkpoint: HistoryCheckpoint, pageVersion?: string): void {
+        this.mark.run(sessionId, checkpoint.revision, pageVersion ?? null)
         this.recent.delete(sessionId)
         this.recent.set(sessionId, checkpoint)
         if (this.recent.size > 64) {

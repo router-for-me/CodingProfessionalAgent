@@ -288,6 +288,8 @@ export interface NativeEvent {
   kind: NativeEventKind
   /** Origin client omitted from fan-out to prevent expensive transport self-echo. */
   sourceClientId?: string
+  /** Optional alternate payload for WebSocket clients opting into compact events. */
+  compactData?: string
   data?: string
   encoding?: NativeEventEncoding
   exitCode?: number

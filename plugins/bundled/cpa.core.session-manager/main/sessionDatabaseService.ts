@@ -46,6 +46,20 @@ const SKILL_DIR_REGEX = /(?:^|\/)([a-zA-Z0-9_-]+)\/(?:SKILL|skill)\.md$/i
 const SKILLS_FILE_REGEX = /(?:^|\/)skills\/([a-zA-Z0-9_-]+)\.md$/i
 const NON_ASCII_CASED_RE = /(?:(?=[^\x00-\x7f])\p{Cased}|\u0307)/u
 
+// Reserve space for the RPC envelope and tunnel metadata below the 64 MiB limit.
+const MAX_HISTORY_BYTES = 60 * 1024 * 1024
+
+// Mirror the two client watermarks. Unknown kinds affect the entry clock only.
+function recordActivity(clocks: { latestEntryTimestamp: number; latestActivityTimestamp: number }, entry: any): boolean {
+  if (typeof entry?.id !== 'string') return false
+  const { kind, createdAt, completedAt } = entry
+  const timestamp = Math.max(typeof createdAt === 'number' ? createdAt : 0, typeof completedAt === 'number' ? completedAt : 0)
+  clocks.latestEntryTimestamp = Math.max(clocks.latestEntryTimestamp, timestamp)
+  if (kind !== 'assistant' && kind !== 'user' && kind !== 'toolResult' && kind !== 'compaction') return false
+  if (kind !== 'compaction') clocks.latestActivityTimestamp = Math.max(clocks.latestActivityTimestamp, timestamp)
+  return true
+}
+
 export interface SessionFilePayload {
   id: string
   version?: number
@@ -196,8 +210,6 @@ export class SessionDatabaseService {
   private readonly customDir?: string
   private readonly getHomeDir: () => string
   private statementCache = new Map<string, Statement>()
-  // Only paged Bots need a read generation. Appends do not invalidate an older prefix.
-  private readonly botHistoryVersions = new Map<string, number>()
   private historyCheckpoints!: SessionHistoryCheckpoints
   private searchIndexBackfillTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -388,9 +400,48 @@ export class SessionDatabaseService {
     }
   }
 
-  // Use the indexed reverse scan so each RPC reads just one page, not the whole
-  // session. A single visible message can exceed the soft budget (e.g. a photo).
-  getBotChatPage(sessionId: string, beforeIndex?: number) {
+  // Keep the full history out of background unread/run reconciliation. Timestamps
+  // can be out of order, and a trailing compaction must not expose an older reply.
+  getActivity(sessionId: string) {
+    return this.getDb().transaction(() => this.readActivity(sessionId))()
+  }
+
+  private readActivity(sessionId: string) {
+    const checkpoint = this.historyCheckpoints.get(sessionId)
+    const clocks = { latestEntryTimestamp: 0, latestActivityTimestamp: 0, ...checkpoint?.activityBeforeTail }
+    const rows = this.getStatement(
+      'SELECT entry_index, payload_json FROM session_entries WHERE session_id = ? ORDER BY entry_index DESC',
+    ).iterate(sessionId) as IterableIterator<StoredEntry>
+    let last
+    for (const { entry_index, payload_json } of rows) {
+      let entry
+      try {
+        entry = JSON.parse(payload_json)
+      } catch {
+        continue
+      }
+      if (recordActivity(clocks, entry) && !last) {
+        const { id, kind, createdAt, completedAt, status, stopReason, interrupted, errorMessage } = entry
+        // Preserve short interruption messages; other errors only need a nonempty marker.
+        const message = typeof errorMessage === 'string' ? errorMessage : undefined
+        last = { id, kind, createdAt, completedAt, status, stopReason, interrupted,
+          errorMessage: message && message.length > 256 ? 'error' : message }
+      }
+      if (last && checkpoint && entry_index <= checkpoint.tailStart) break
+    }
+    if (last && Buffer.byteLength(JSON.stringify(last)) > MAX_HISTORY_BYTES) throw new Error('SESSION_HISTORY_TOO_LARGE')
+    return { id: sessionId, entries: last ? [last] : [], ...clocks }
+  }
+
+  // Read one indexed page, newest first. Only Bot presentation is lossy; raw
+  // history (including forks) and ordinary chats retain every entry field.
+  getHistoryPage(sessionId: string, mode: 'bot' | 'chat' | 'raw', beforeIndex?: number) {
+    // Capture rows and their prefix token from one SQLite snapshot, even with other connections.
+    return this.getDb().transaction(() => this.readHistoryPage(sessionId, mode, beforeIndex))()
+  }
+
+  private readHistoryPage(sessionId: string, mode: 'bot' | 'chat' | 'raw', beforeIndex?: number) {
+    const budget = mode === 'bot' ? 1024 * 1024 : 2 * 1024 * 1024
     const rows = this.getStatement(
       'SELECT entry_index, payload_json FROM session_entries WHERE session_id = ? AND entry_index < ? ORDER BY entry_index DESC',
     ).iterate(sessionId, beforeIndex ?? Number.MAX_SAFE_INTEGER) as IterableIterator<StoredEntry>
@@ -399,33 +450,46 @@ export class SessionDatabaseService {
     let scanned = 0
     let nextBeforeIndex: number | undefined
     for (const row of rows) {
+      const storedBytes = Buffer.byteLength(row.payload_json)
       let entry
-      try {
-        entry = botChatEntry(JSON.parse(row.payload_json))
-      } catch {
-        continue // Match get()'s handling of corrupt rows.
+      let size = storedBytes + 1
+      if (mode === 'bot') {
+        try {
+          entry = botChatEntry(JSON.parse(row.payload_json))
+        } catch {
+          continue // Preserve the legacy projection's corrupt-row behavior.
+        }
+        size = Buffer.byteLength(JSON.stringify(entry)) + 1
       }
-      const size = Buffer.byteLength(JSON.stringify(entry)) + 1
-      if (entries.length && (entries.length >= 1000 || bytes + size > 1024 * 1024 || scanned >= 16 * 1024 * 1024)) {
+      if (entries.length && (entries.length >= 1000 || bytes + size > budget || scanned >= 16 * 1024 * 1024)) {
         nextBeforeIndex = row.entry_index + 1
         break
       }
+      // A photo may exceed the soft page budget. Never put a single unsendable
+      // item on the wire or let the cursor silently skip it.
+      if (size > MAX_HISTORY_BYTES) throw new Error('SESSION_HISTORY_TOO_LARGE')
+      if (mode !== 'bot') {
+        try {
+          entry = JSON.parse(row.payload_json)
+        } catch {
+          throw new Error('SESSION_HISTORY_INVALID')
+        }
+      }
       entries.push(entry)
       bytes += size
-      scanned += Buffer.byteLength(row.payload_json)
+      scanned += storedBytes
     }
-    const historyVersion = this.botHistoryVersions.get(sessionId) ?? 0
-    if (nextBeforeIndex !== undefined) this.botHistoryVersions.set(sessionId, historyVersion)
+    const historyVersion = this.historyCheckpoints.pageVersion(sessionId, nextBeforeIndex !== undefined)
     return {
       id: sessionId,
-      historyVersion: String(historyVersion),
+      historyVersion: historyVersion ?? '0',
       entries: entries.reverse(),
       nextBeforeIndex,
-      ...(beforeIndex === undefined ? { subAgents: this.getSubAgents(sessionId, true) } : {}),
+      ...(beforeIndex === undefined && mode !== 'raw' ? { subAgents: this.getSubAgents(sessionId, true, bytes) } : {}),
     }
   }
 
-  getSubAgents(sessionId: string, compact = false) {
+  getSubAgents(sessionId: string, compact = false, pageBytes = 0) {
     const subAgentRows = this.getStatement(
         `SELECT id, session_id, parent_session_id, parent_tool_call_id, name, model_id, reasoning_effort, speed, status, color, icon,
                 ${compact ? '' : 'last_message, role_prompt,'}
@@ -461,7 +525,7 @@ export class SessionDatabaseService {
         updated_at: number
       }>
 
-    return subAgentRows.map((row) => ({
+    const agents = subAgentRows.map((row) => ({
       id: row.id,
       name: row.name,
       color: row.color ?? undefined,
@@ -501,6 +565,10 @@ export class SessionDatabaseService {
         ? { startHookState: row.start_hook_state }
         : {}),
     }))
+    if (compact && agents.length && pageBytes + Buffer.byteLength(JSON.stringify(agents)) > MAX_HISTORY_BYTES) {
+      throw new Error('SESSION_HISTORY_TOO_LARGE')
+    }
+    return agents
   }
 
   async set(sessionId: string, data: unknown): Promise<string> {
@@ -853,10 +921,10 @@ export class SessionDatabaseService {
     const guard = data && !Array.isArray(data) && typeof data === 'object'
       ? data as { expectedEntriesRevision?: string; removedEntryIds?: string[] }
       : {}
-    const botHistoryVersion = this.botHistoryVersions.get(sessionId)
-    let invalidatesBotPages = false
     const saveTransaction = db.transaction(() => {
       this.assertSessionWritable(sessionId, parentSessionId)
+      const historyVersion = this.historyCheckpoints.pageVersion(sessionId)
+      let invalidatesPages = false
       const dimensions = JSON.stringify([projectId, parentSessionId, isSubagent, modelId, reasoningEffort, speed])
       const checkpoint = delta ? this.historyCheckpoints.get(sessionId, dimensions) : undefined
       const start = checkpoint?.tailStart ?? 0
@@ -1028,9 +1096,12 @@ export class SessionDatabaseService {
 
       // 2. Apply only validated removals and changed entries.
       const existingById = new Map(existing.map((row) => [row.id, row]))
+      const previousTail = existing.at(-1)
+      let tailStart = Math.max(0, entries.length - 1)
+      while (tailStart > 0 && isPendingPrompt(entries[tailStart])) tailStart--
       for (const row of existing) {
-        if (botHistoryVersion !== undefined && lastIndexById.get(row.id) !== row.entry_index - start) {
-          invalidatesBotPages = true
+        if (historyVersion !== undefined && lastIndexById.get(row.id) !== row.entry_index - start) {
+          invalidatesPages = true
         }
         if (!lastIndexById.has(row.id)) deleteEntryStmt.run(sessionId, row.id)
       }
@@ -1044,7 +1115,15 @@ export class SessionDatabaseService {
           if (previous.entry_index !== start + i) moveEntryStmt.run(start + i, entryId)
         } else {
           const kind = entry?.kind || entry?.type || 'unknown'
-          if (previous && kind === 'user') invalidatesBotPages = true
+          if (historyVersion && previousTail && start + i <= previousTail.entry_index) {
+            // The live answer can precede queued prompts, even across a page boundary.
+            // Delta validation already checked its persisted streaming status. Moves,
+            // removals and changes to queued prompts still invalidate the prefix.
+            const atEnd = previous === previousTail && previous.kind === kind && kind !== 'user'
+            const beforeQueue = i === tailStart && i < entries.length - 1 && kind === 'assistant' &&
+              previous?.kind === 'assistant' && (range !== undefined || JSON.parse(previous.payload_json).status === 'streaming')
+            if (!atEnd && !beforeQueue) invalidatesPages = true
+          }
           const version = typeof entry?.version === 'number' ? entry.version : 1
           const entryCreatedAt = entry?.createdAt || entry?.timestamp || now
           insertEntryStmt.run(entryId, sessionId, kind, version, entryCreatedAt, start + i, payload)
@@ -1219,8 +1298,6 @@ export class SessionDatabaseService {
       const seenInvocationIds = new Set(checkpoint?.turnPrefix?.invocationIds)
       for (const id of seenInvocationIds) isolatedRows.retain(id)
 
-      let tailStart = Math.max(0, entries.length - 1)
-      while (tailStart > 0 && isPendingPrompt(entries[tailStart])) tailStart--
       const turnIds: string[] = []
       let turnPrefix: TurnPrefix | undefined
       const turns = this.extractTurnsFromEntries(entries, Boolean(checkpoint?.turnPrefix))
@@ -1338,17 +1415,15 @@ export class SessionDatabaseService {
       }
       const digest = hashHistory(incomingPayloads.slice(digestStart), tailStart - digestStart, baseDigest?.beforeTail)
       const firstPromptBeforeTail = firstUserIndex >= 0 && firstUserIndex < tailStart ? initialPrompt : priorPrompt
+      const activityBeforeTail = { latestEntryTimestamp: 0, latestActivityTimestamp: 0, ...checkpoint?.activityBeforeTail }
+      for (let i = 0; i < tailStart; i++) recordActivity(activityBeforeTail, entries[i])
       this.historyCheckpoints.save(sessionId, {
-          ...digest, dimensions, firstPromptBeforeTail, turnIds, turnPrefix, tailStart: start + tailStart,
-      })
+          ...digest, dimensions, firstPromptBeforeTail, turnIds, turnPrefix, tailStart: start + tailStart, activityBeforeTail,
+      }, historyVersion && invalidatesPages ? crypto.randomUUID() : historyVersion)
       return digest.revision
     })
 
-    const revision = saveTransaction()
-    if (botHistoryVersion !== undefined && invalidatesBotPages) {
-      this.botHistoryVersions.set(sessionId, botHistoryVersion + 1)
-    }
-    return revision
+    return saveTransaction()
   }
 
   private reconcileMetricRows(table: MetricTable, sessionId: string, turnIds?: string[]) {
@@ -1536,7 +1611,6 @@ export class SessionDatabaseService {
     })
 
     deleteTx()
-    this.botHistoryVersions.delete(sessionId)
   }
 
   async list(): Promise<string[]> {

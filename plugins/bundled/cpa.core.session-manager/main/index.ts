@@ -154,12 +154,19 @@ export const sessionManagerMainEntry = definePluginEntry({
                     const data = snapshot
                         ? await encodeStreamSnapshot(sessionId, runId, value, batches)
                         : JSON.stringify({ sessionId, runId, event: value })
+                    // Compact clients reconcile entries via paged reads after idle. Other
+                    // clients still need the authoritative terminal snapshot in this event.
+                    const compactData = value && typeof value === 'object' && 'type' in value && value.type === 'agent-end'
+                        && (snapshot || 'entries' in value)
+                        ? JSON.stringify({ sessionId, runId, event: { ...value, entries: undefined } })
+                        : undefined
                     emitEvent({
                         operationId: 'stream-' + sessionId,
                         sequence: Date.now(),
                         kind: 'session:stream-event',
                         sourceClientId: rpcCtx.clientId,
                         data,
+                        ...(compactData !== undefined ? { compactData } : {}),
                     }, rpcCtx)
                 },
             }

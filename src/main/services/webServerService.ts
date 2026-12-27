@@ -99,6 +99,7 @@ export class WebServerService {
     private loopbackTransition: Promise<void> = Promise.resolve()
     private readonly pendingSends = new WeakMap<WebSocket, Promise<void>>()
     private clientIds: Map<WebSocket, string> = new Map()
+    private readonly compactClients = new WeakSet<WebSocket>()
     private running = false
     private currentHost = '127.0.0.1'
     private currentPort = 18080
@@ -910,10 +911,12 @@ export class WebServerService {
         }
     }
 
-    broadcastEvent(event: NativeEvent, excludeClientId?: string): void {
+    broadcastEvent(source: NativeEvent, excludeClientId?: string): void {
         if (!this.hasAnyListenerRunning() || (this.clients.size === 0 && this.loopbackClients.size === 0)) {
             return
         }
+        const { compactData, ...event } = source
+        let compactPayload: string | undefined
         let payload: string | Promise<Buffer[]> | undefined
         for (const client of this.iterateAllClients()) {
             if (excludeClientId && this.clientIds.get(client) === excludeClientId) {
@@ -921,6 +924,11 @@ export class WebServerService {
             }
             if (client.readyState === 1) { // WebSocket.OPEN
                 try {
+                    if (compactData !== undefined && this.compactClients.has(client)) {
+                        compactPayload ??= JSON.stringify({ type: 'event', event: { ...event, data: compactData } })
+                        this.sendOrdered(client, compactPayload)
+                        continue
+                    }
                     payload ??= typeof event.data === 'string' && event.data.length > EVENT_CHUNK_SIZE
                         ? encodeEventFrames(event, event.data)
                         : JSON.stringify({ type: 'event', event })
@@ -1153,7 +1161,8 @@ export class WebServerService {
             }
         })
 
-        wss.on('connection', (ws) => {
+        wss.on('connection', (ws, request) => {
+            if (request.headers['x-cpa-compact-events'] === '1') this.compactClients.add(ws)
             const clientId = this.identityAdapter.generateWsClientId()
             targetClients.add(ws)
             this.clientIds.set(ws, clientId)

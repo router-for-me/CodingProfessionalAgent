@@ -288,6 +288,36 @@ describe('WebServerService', () => {
     ws.close()
   })
 
+  it('sends compact event data only to opted-in sockets, in order and without leaking the full copy', async () => {
+    const { port } = await service.start({ host: '127.0.0.1', port: 0 })
+    const url = 'ws://127.0.0.1:' + port + '/api/ws'
+    const phone = new WebSocket(url, { headers: { 'X-CPA-Compact-Events': '1' } })
+    const browser = new WebSocket(url)
+    try {
+      const [mobile, web] = await Promise.all([phone, browser].map(socket => new Promise<any[]>((resolve, reject) => {
+        const received: any[] = []
+        socket.on('message', raw => {
+          const value = JSON.parse(raw.toString())
+          if (value.type === 'hello') resolve(received)
+          else received.push(value.event)
+        })
+        socket.on('error', reject)
+      })))
+      const header = { operationId: 'snapshot', sequence: 1, kind: 'sample' }
+      const data = '汉字'.repeat(300_000)
+      const second = { operationId: 'next', sequence: 2, kind: 'sample', data: 'idle' }
+      service.broadcastEvent({ ...header, data, compactData: 'summary' })
+      service.broadcastEvent(second)
+      await vi.waitFor(() => expect([mobile.length, web.length]).toEqual([2, 2]))
+      expect(mobile[0].data.length).toBe(7)
+      expect(mobile).toEqual([{ ...header, data: 'summary' }, second])
+      expect(web).toEqual([{ ...header, data }, second])
+    } finally {
+      phone.close()
+      browser.close()
+    }
+  })
+
   it('delivers large native data in order as one text message without synchronously encoding the entire event', async () => {
     const endpoint = await service.start({ host: '127.0.0.1', port: 0 })
     const socket = new WebSocket('ws://127.0.0.1:' + endpoint.port + '/api/ws')
