@@ -635,6 +635,62 @@ describe('MessageList compact thinking placeholder', () => {
     expect(screen.getByRole('separator', { name: 'Context compacted' })).toBeInTheDocument()
   })
 
+  it('shares one overlay scan across compacted history, live tools and streaming updates', () => {
+    const ownKeys = vi.fn(Reflect.ownKeys)
+    const overlays = new Proxy({
+      legacy: { toolCallId: 'review|old', status: 'awaiting_approval' as const },
+    }, { ownKeys })
+    const messages: DisplayMessage[] = [
+      {
+        kind: 'message',
+        role: 'assistant',
+        sessionId: 's',
+        id: 'before',
+        createdAt: 1,
+        content: '',
+        status: 'done',
+        parts: Array.from({ length: 32 }, (_, i) => ({
+          type: 'tool_call' as const,
+          id: 'history-' + i,
+          name: 'read',
+          args: {},
+          status: 'done' as const,
+        })),
+      },
+      { kind: 'compaction', id: 'cut', sessionId: 's', createdAt: 2 },
+      {
+        kind: 'message',
+        role: 'assistant',
+        sessionId: 's',
+        id: 'after',
+        createdAt: 3,
+        content: '',
+        status: 'streaming',
+        parts: [{ type: 'tool_call', id: 'review|new', name: 'bash', args: {}, status: 'running' }],
+      },
+    ]
+    const onApproveTool = vi.fn()
+    const props = {
+      compactActivity: true,
+      isRunActive: true,
+      messages,
+      onApproveTool,
+      onRejectTool: vi.fn(),
+    }
+    const { rerender } = render(<MessageList {...props} toolOverlays={overlays} />)
+    expect(screen.getAllByTestId('tool-activity')).toHaveLength(2)
+    fireEvent.click(screen.getByTestId('tool-activity-expand'))
+    rerender(<MessageList {...props} messages={[...messages]} toolOverlays={overlays} />)
+    fireEvent.click(screen.getByRole('button', { name: /Approve/i }))
+    expect(onApproveTool).toHaveBeenCalledWith('review|new')
+    expect(ownKeys).toHaveBeenCalledTimes(1)
+
+    rerender(
+      <MessageList {...props} toolOverlays={{ legacy: { toolCallId: 'review', status: 'done' } }} />,
+    )
+    expect(screen.queryByRole('button', { name: /Approve/i })).not.toBeInTheDocument()
+  })
+
   it('does not shimmer completed tools before compaction even when the turn is actively streaming', () => {
     const now = Date.now()
     const messages: DisplayMessage[] = [

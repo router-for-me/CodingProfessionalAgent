@@ -1,5 +1,12 @@
 import { memo, useEffect, useMemo, useState } from 'react'
-import { ImagePreviewOverlay, Terminal, cn, useTranslation, type PreviewImageItem } from '@cpa/plugin-ui'
+import {
+  ImagePreviewOverlay,
+  Terminal,
+  cn,
+  findToolOverlay,
+  useTranslation,
+  type PreviewImageItem,
+} from '@cpa/plugin-ui'
 import type {
   ToolCardDetails,
   ToolCardImage,
@@ -42,22 +49,6 @@ const STATUS_KEY: Record<ToolCardStatus, string> = {
 
 const DEFAULT_COLLAPSE = 240
 
-function normalizeToolCallId(id?: string): string {
-  if (!id) return ''
-  return id.split('|', 1)[0] ?? id
-}
-
-function findOverlay(toolOverlays?: Readonly<Record<string, any>>, id?: string): any {
-  if (!toolOverlays || !id) return undefined
-  const normalized = normalizeToolCallId(id)
-  return (
-    toolOverlays[id] ??
-    toolOverlays[normalized] ??
-    toolOverlays[`call_${normalized}`] ??
-    Object.values(toolOverlays).find((o: any) => normalizeToolCallId(o.toolCallId || '') === normalized)
-  )
-}
-
 function mergeResultImages(
   canonical?: readonly ToolCardImage[],
   overlay?: readonly ToolCardImage[],
@@ -73,7 +64,7 @@ function mergeResultImages(
  */
 export const ToolCard = memo(function ToolCard(props: ToolCardProps) {
   const part = (props.part ?? props.value ?? {}) as ToolCardPart
-  const overlay = findOverlay(props.toolOverlays, part.id)
+  const overlay = findToolOverlay(props.toolOverlays, part.id)
   const onApprove = props.onApprove ?? props.onApproveTool ?? (() => {})
   const onReject = props.onReject ?? props.onRejectTool ?? (() => {})
   const status = (props.statusOverride ?? overlay?.status ?? part.status ?? 'running') as ToolCardStatus

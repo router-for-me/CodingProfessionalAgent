@@ -1,5 +1,14 @@
 import { useEffect, useMemo, useState } from 'react'
-import { cn, ImagePreviewOverlay, useHostServices, useTranslation, PluginSurface, type PreviewImageItem } from '@cpa/plugin-ui'
+import {
+    cn,
+    findToolOverlay,
+    ImagePreviewOverlay,
+    useHostServices,
+    useTranslation,
+    PluginSurface,
+    type PluginPartHostProps,
+    type PreviewImageItem,
+} from '@cpa/plugin-ui'
 
 const SAFE_EXEC_IMAGE_MIME = /^image\/(png|jpe?g|gif|webp|bmp|avif)$/i
 const SAFE_EXEC_IMAGE_DATA_URL = /^data:image\/(png|jpe?g|gif|webp|bmp|avif);base64,/i
@@ -17,22 +26,6 @@ function toExecImageSrc(image: { mimeType: string; data: string }): string {
     return `data:${image.mimeType};base64,${image.data}`
 }
 
-function normalizeToolCallId(id?: string): string {
-    if (!id) return ''
-    return id.split('|', 1)[0] ?? id
-}
-
-function findOverlay(toolOverlays: Readonly<Record<string, any>> | undefined, id?: string): any {
-    if (!toolOverlays || !id) return undefined
-    const normalized = normalizeToolCallId(id)
-    return (
-        toolOverlays[id] ??
-        toolOverlays[normalized] ??
-        toolOverlays['call_' + normalized] ??
-        Object.values(toolOverlays).find((item: any) => normalizeToolCallId(item?.toolCallId || '') === normalized)
-    )
-}
-
 function mergeDetails(canonical: Record<string, any> | undefined, live: Record<string, any> | undefined): Record<string, any> {
     const base = canonical ?? {}
     const current = live ?? {}
@@ -43,12 +36,12 @@ function mergeDetails(canonical: Record<string, any> | undefined, live: Record<s
     }
 }
 
-export function ExecToolCard(props: any) {
+export function ExecToolCard(props: PluginPartHostProps) {
     const services = useHostServices()
     const { t } = useTranslation()
     const [previewImageId, setPreviewImageId] = useState<string | null>(null)
     const part = props.part ?? props.value ?? {}
-    const overlay = findOverlay(props.toolOverlays, part.id)
+    const overlay = findToolOverlay(props.toolOverlays, part.id)
     const details = mergeDetails(props.details ?? part.details, overlay?.details)
     const result = part.result ?? overlay?.partialOutput ?? props.partialOutput ?? ''
     const status = details.status ?? (/\bterminated\b/.test(result) ? 'terminated' : /\byielded\b/.test(result) ? 'yielded' : /\bmissing\b|\bfailed\b/.test(result) ? 'failed' : part.status === 'done' ? 'completed' : part.status === 'error' ? 'failed' : 'running')

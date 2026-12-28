@@ -49,6 +49,19 @@ describe('Code Mode settings and cards', () => {
         expect(screen.getByText('todo nested card')).toBeInTheDocument()
         expect(screen.getByText('cell_id: cell-1')).toBeInTheDocument()
     })
+    it('shares the alias index between exec and wait without leaking the previous cell', () => {
+        const ownKeys = vi.fn(Reflect.ownKeys)
+        const overlays = new Proxy({
+            first: { toolCallId: 'exec|old', details: { cellId: 'cell-a' } },
+            second: { toolCallId: 'wait|old', details: { cellId: 'cell-b' } },
+        }, { ownKeys })
+        const { rerender } = render(<ExecToolCard part={{ id: 'exec|new', name: 'exec' }} toolOverlays={overlays} />)
+        expect(screen.getByText('cell_id: cell-a')).toBeInTheDocument()
+        rerender(<ExecToolCard part={{ id: 'wait|new', name: 'wait' }} toolOverlays={overlays} />)
+        expect(screen.getByText('cell_id: cell-b')).toBeInTheDocument()
+        expect(screen.queryByText('cell_id: cell-a')).not.toBeInTheDocument()
+        expect(ownKeys).toHaveBeenCalledTimes(1)
+    })
     it('shows wait identity and termination intent', async () => {
         await i18n.changeLanguage('en')
         render(<HostServicesProvider services={services()}><ExecToolCard value={{ id: 'wait', name: 'wait', args: { cell_id: 'cell-2', terminate: true }, status: 'done', result: 'Cell cell-2 terminated.' }} /></HostServicesProvider>)

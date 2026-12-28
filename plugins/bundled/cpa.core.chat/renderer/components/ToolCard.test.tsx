@@ -58,6 +58,19 @@ describe('ToolCard', () => {
     )
   })
 
+  it('shares the alias index across cards and uses the first matching composite ID', () => {
+    const ownKeys = vi.fn(Reflect.ownKeys)
+    const overlays = new Proxy({
+      old: { toolCallId: 'task|old', status: 'error' },
+      newer: { toolCallId: 'task|newer', status: 'done' },
+    }, { ownKeys })
+    const { rerender } = render(<ToolCard part={part({ id: 'unknown' })} toolOverlays={overlays} />)
+    expect(screen.getByTestId('tool-status')).toHaveAttribute('data-tool-status', 'running')
+    rerender(<ToolCard part={part({ id: 'task|new' })} toolOverlays={overlays} />)
+    expect(screen.getByTestId('tool-status')).toHaveAttribute('data-tool-status', 'error')
+    expect(ownKeys).toHaveBeenCalledTimes(1)
+  })
+
   it('shows bash partial tail as preformatted output', () => {
     render(
       <ToolCard

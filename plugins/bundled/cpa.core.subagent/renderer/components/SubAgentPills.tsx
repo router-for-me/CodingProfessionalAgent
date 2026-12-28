@@ -1,4 +1,5 @@
 import {
+  createToolOverlayLookup,
   useHostServices,
   useSubAgents,
   useToolOverlays,
@@ -73,21 +74,7 @@ function resolveToolStatus(
   return overlayStatus
 }
 
-function findToolOverlay(
-  toolOverlays: Readonly<Record<string, any>> | undefined,
-  id: string,
-): any {
-  if (!toolOverlays || !id) return undefined
-  const normalized = normalizeToolCallId(id)
-  return (
-    toolOverlays[id] ??
-    toolOverlays[normalized] ??
-    toolOverlays[`call_${normalized}`] ??
-    Object.values(toolOverlays).find(
-      (o: any) => normalizeToolCallId(o?.toolCallId || '') === normalized,
-    )
-  )
-}
+const findToolOverlay = createToolOverlayLookup(normalizeToolCallId)
 
 /** Failed / incomplete spawn_agent calls never created a sub-agent and must not render badges. */
 function shouldShowSpawnPill(
@@ -102,32 +89,37 @@ function shouldShowSpawnPill(
   return hasNonEmptyPrompt(part.args)
 }
 
-function sameAgent(record: { id: string; sessionId?: string; name: string }, identifier: string): boolean {
-  const target = identifier.toLowerCase()
-  return (
-    record.id === identifier ||
-    record.sessionId === identifier ||
-    record.name.toLowerCase() === target
-  )
-}
+const followUpsBySnapshot = new WeakMap<object, { ids: Set<string>; names: Set<string> }>()
 
 function followUpTargetsAgent(
   record: { id: string; sessionId?: string; name: string } | undefined,
   overlays: Readonly<Record<string, any>> | undefined,
 ): boolean {
   if (!record || !overlays) return false
-  for (const overlay of Object.values(overlays)) {
-    const nested = overlay?.details?.nestedTools
-    if (!Array.isArray(nested)) continue
-    for (const item of nested) {
-      if (!item || typeof item !== 'object') continue
-      if (!isSendMessageName(String(item.name ?? item.toolName ?? ''))) continue
-      if (!isToolRunning(item.status)) continue
-      const identifier = agentIdentifier(item.args ?? item.arguments)
-      if (identifier && sameAgent(record, identifier)) return true
+  let targets = followUpsBySnapshot.get(overlays)
+  if (!targets) {
+    targets = { ids: new Set(), names: new Set() }
+    for (const overlay of Object.values(overlays)) {
+      const nested = overlay?.details?.nestedTools
+      if (!Array.isArray(nested)) continue
+      for (const item of nested) {
+        if (!item || typeof item !== 'object') continue
+        if (!isSendMessageName(String(item.name ?? item.toolName ?? ''))) continue
+        if (!isToolRunning(item.status)) continue
+        const identifier = agentIdentifier(item.args ?? item.arguments)
+        if (!identifier) continue
+        targets.ids.add(identifier)
+        targets.names.add(identifier.toLowerCase())
+      }
     }
+    followUpsBySnapshot.set(overlays, targets)
   }
-  return false
+  if (targets.ids.size === 0) return false
+  return (
+    targets.ids.has(record.id) ||
+    (record.sessionId !== undefined && targets.ids.has(record.sessionId)) ||
+    targets.names.has(record.name.toLowerCase())
+  )
 }
 
 function dedupeSubagentPills<T extends { part: SpawnToolPart; record?: { id: string }; isRunning: boolean; isQueued: boolean }>(

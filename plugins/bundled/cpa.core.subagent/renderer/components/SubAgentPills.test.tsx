@@ -873,6 +873,45 @@ describe('SubAgentPills', () => {
     expect(button).toHaveClass('text-[var(--text-muted)]')
   })
 
+  it('indexes nested follow-ups once per snapshot, matching exact IDs and case-insensitive names', () => {
+    const agents = ['Ada', 'Bea', 'Cal', 'Dan'].map((name, i) => ({
+      id: 'agent-' + i, sessionId: 'child-' + i, name, parentSessionId: 's',
+      parentToolCallId: 'spawn-' + i, status: 'completed', createdAt: 1, updatedAt: 2,
+    }))
+    const parts = agents.map((agent) => ({
+      id: agent.parentToolCallId, name: 'spawn_agent', args: {}, status: 'done',
+    }))
+    const host = { subAgents: { getAgents: () => agents } }
+    const ownKeys = vi.fn(Reflect.ownKeys)
+    const overlays = new Proxy({
+      exec: {
+        toolCallId: 'exec',
+        details: { nestedTools: [
+          { name: 'send_message', status: 'running', args: { agent_id: 'AGENT-0' } },
+          { toolName: 'send_input', status: 'queued', arguments: { target: 'child-1' } },
+          { name: 'send_message', status: 'awaiting_approval', args: { agentId: 'CAL' } },
+          { name: 'send_message', status: 'done', args: { agent_id: 'agent-3' } },
+        ] },
+      },
+    }, { ownKeys })
+    const view = (snapshot: typeof overlays) => (
+      <HostServicesProvider services={host as any}>
+        <SubAgentPills sessionId="s" parts={parts} toolOverlays={snapshot} />
+      </HostServicesProvider>
+    )
+    const { rerender } = render(view(overlays))
+    rerender(view(overlays))
+    expect(screen.getByText('Ada')).not.toHaveClass('animate-text-shimmer')
+    expect(screen.getByText('Bea')).toHaveClass('animate-text-shimmer')
+    expect(screen.getByText('Cal')).toHaveClass('animate-text-shimmer')
+    expect(screen.getByText('Dan')).not.toHaveClass('animate-text-shimmer')
+    expect(ownKeys.mock.calls.length).toBeLessThanOrEqual(2)
+
+    rerender(view({ exec: { toolCallId: 'exec', details: { nestedTools: [] } } }))
+    expect(screen.getByText('Bea')).not.toHaveClass('animate-text-shimmer')
+    expect(screen.getByText('Cal')).not.toHaveClass('animate-text-shimmer')
+  })
+
   it('reactivates the original badge from a nested send_message instead of adding another', () => {
     const mockAgents: readonly SubAgentRecord[] = [
       {

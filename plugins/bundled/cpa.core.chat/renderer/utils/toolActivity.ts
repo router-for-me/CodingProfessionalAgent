@@ -1,3 +1,4 @@
+import { findToolOverlay } from '@cpa/plugin-ui'
 import type { DisplayMessagePart, ToolCardStatus } from '../types.js'
 
 export type TFunction = (key: string, options?: any) => string
@@ -624,26 +625,10 @@ function nestedSubagentRecords(
   part: Extract<DisplayMessagePart, { type: 'tool_call' }>,
   overlays?: Readonly<Record<string, { toolCallId?: string; details?: unknown }>>,
 ): readonly unknown[] {
-  const overlay = findActivityOverlay(overlays, part.id)
+  const overlay = findToolOverlay(overlays, part.id)
   const live = nestedToolsOf(overlay?.details)
   if (live.length > 0) return live
   return nestedToolsOf(part.details)
-}
-
-function findActivityOverlay(
-  overlays: Readonly<Record<string, { toolCallId?: string; details?: unknown }>> | undefined,
-  id: string,
-): { toolCallId?: string; details?: unknown } | undefined {
-  if (!overlays || !id) return undefined
-  const normalized = normalizeToolCallId(id)
-  return (
-    overlays[id] ??
-    overlays[normalized] ??
-    overlays[`call_${normalized}`] ??
-    Object.values(overlays).find(
-      (overlay) => normalizeToolCallId(overlay?.toolCallId || '') === normalized,
-    )
-  )
 }
 
 function nestedToolsOf(details: unknown): readonly unknown[] {

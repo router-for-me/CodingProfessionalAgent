@@ -8,13 +8,13 @@ import {
   HelpCircle,
   Wrench,
   cn,
+  findToolOverlay,
   useTranslation,
 } from '@cpa/plugin-ui'
 import type { DisplayMessagePart, ToolLiveOverlay } from '../types.js'
 import { ToolCard, type ToolCardDetails, type ToolCardImage } from './ToolCard.js'
 import {
   isToolRunning,
-  normalizeToolCallId,
   summarizeToolActivity,
   type TFunction,
   type ToolActivityKind,
@@ -61,13 +61,13 @@ export const ToolActivityStack = memo(function ToolActivityStack({
     streaming ||
     header.running ||
     parts.some((part) => {
-      const overlay = findActivityOverlay(toolOverlays, part.id)
+      const overlay = findToolOverlay(toolOverlays, part.id)
       const status = resolveToolStatus(part.status, overlay?.status)
       return isToolRunning(status)
     })
 
   const awaiting = parts.filter((part) => {
-    const overlay = findActivityOverlay(toolOverlays, part.id)
+    const overlay = findToolOverlay(toolOverlays, part.id)
     const status = resolveToolStatus(part.status, overlay?.status)
     return status === 'awaiting_approval'
   })
@@ -149,7 +149,7 @@ export const ToolActivityStack = memo(function ToolActivityStack({
       {!canExpandHistory && detailId === latest.id ? (
         <ToolDetails
           part={latest}
-          overlay={findActivityOverlay(toolOverlays, latest.id)}
+          overlay={findToolOverlay(toolOverlays, latest.id)}
           onApproveTool={onApproveTool}
           onRejectTool={onRejectTool}
         />
@@ -161,7 +161,7 @@ export const ToolActivityStack = memo(function ToolActivityStack({
           data-testid="tool-activity-history"
         >
           {parts.map((part, index) => {
-            const overlay = findActivityOverlay(toolOverlays, part.id)
+            const overlay = findToolOverlay(toolOverlays, part.id)
             const status = resolveToolStatus(part.status, overlay?.status)
             const summary = summarizeToolActivity(
               toActivityPart(part, status),
@@ -211,7 +211,7 @@ export const ToolActivityStack = memo(function ToolActivityStack({
 
       {awaiting.map((part) => {
         if (detailId === part.id) return null
-        const overlay = findActivityOverlay(toolOverlays, part.id)
+        const overlay = findToolOverlay(toolOverlays, part.id)
         return (
           <ToolCard
             key={`approve-${part.id}`}
@@ -298,22 +298,6 @@ function mergeToolDetails(
   }
 }
 
-function findActivityOverlay(
-  toolOverlays: Readonly<Record<string, ToolLiveOverlay>> | undefined,
-  id?: string,
-): ToolLiveOverlay | undefined {
-  if (!toolOverlays || !id) return undefined
-  const normalized = normalizeToolCallId(id)
-  return (
-    toolOverlays[id] ??
-    toolOverlays[normalized] ??
-    toolOverlays[`call_${normalized}`] ??
-    Object.values(toolOverlays).find(
-      (overlay) => normalizeToolCallId(overlay?.toolCallId || '') === normalized,
-    )
-  )
-}
-
 function stackHeader(
   parts: readonly ToolCallPart[],
   toolOverlays: Readonly<Record<string, ToolLiveOverlay>> | undefined,
@@ -323,7 +307,7 @@ function stackHeader(
   if (!latest) {
     return { kind: 'other', running: false, text: '' }
   }
-  const overlay = findActivityOverlay(toolOverlays, latest.id)
+  const overlay = findToolOverlay(toolOverlays, latest.id)
   const status = resolveToolStatus(latest.status, overlay?.status)
   return summarizeToolActivity(toActivityPart(latest, status), t)
 }
