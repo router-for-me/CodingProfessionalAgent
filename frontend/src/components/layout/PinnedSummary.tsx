@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, FileEdit, Folder, GitBranch, GitFork, Monitor, Puzzle } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ChevronDown, ChevronUp, FileEdit, Folder, GitBranch, GitFork, Monitor, Puzzle } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/cn'
 import { collectInvokedSkills } from '@/components/chat/skillPresentation'
@@ -459,6 +459,9 @@ function resolveActiveTodos(entries: readonly ConversationEntry[], overlays: Rea
 const EMPTY_ENTRIES: ConversationEntry[] = []
 const EMPTY_TODOS: TodoItem[] = []
 const EMPTY_OVERLAYS: Readonly<Record<string, unknown>> = Object.freeze({})
+const MIN_SCROLLABLE_TODO_COUNT = 4
+const TODO_MIN_SCROLL_STEP = 28
+const TODO_FALLBACK_SCROLL_STEP = 84
 
 function rectsOverlap(a: DOMRectReadOnly, b: DOMRectReadOnly): boolean {
   return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
@@ -468,6 +471,13 @@ function isPinnedSummaryToggle(target: EventTarget | null): boolean {
   return (
     target instanceof Element &&
     Boolean(target.closest('[data-testid="pinned-summary-toggle"]'))
+  )
+}
+
+function isPinnedSummaryKeepOpenControl(target: EventTarget | null): boolean {
+  return (
+    target instanceof Element &&
+    Boolean(target.closest('[data-pinned-summary-keep-open="true"]'))
   )
 }
 
@@ -533,6 +543,12 @@ export function PinnedSummary({ sessionId }: { sessionId: string | null }) {
   const [envOpen, setEnvOpen] = useState(true)
   const [todosOpen, setTodosOpen] = useState(true)
   const [sourcesOpen, setSourcesOpen] = useState(true)
+  const todosContentRef = useRef<HTMLDivElement>(null)
+  const todosScrollRef = useRef<HTMLDivElement>(null)
+  const todosListRef = useRef<HTMLUListElement>(null)
+  const [todosHasOverflow, setTodosHasOverflow] = useState(false)
+  const [canScrollTodosUp, setCanScrollTodosUp] = useState(false)
+  const [canScrollTodosDown, setCanScrollTodosDown] = useState(false)
 
   useEffect(() => {
     if (!projectPath) {
@@ -589,6 +605,110 @@ export function PinnedSummary({ sessionId }: { sessionId: string | null }) {
     return Math.min(completedCount + 1, totalCount)
   }, [todos])
 
+  const hasTodosVisible = todosOpen && todos.length > 0 && Boolean(sessionId)
+
+  const updateTodosScrollState = useCallback(() => {
+    const scroller = todosScrollRef.current
+    const content = todosContentRef.current
+    if (!scroller || !content) return
+
+    const { scrollTop, scrollHeight, clientHeight } = scroller
+    const availableHeight = content.clientHeight
+    // Compare full list height against the content wrapper (which includes any visible
+    // scroll buttons) so showing or hiding the buttons never oscillates at the threshold.
+    const nextHasOverflow =
+      availableHeight > 0
+        ? scrollHeight > availableHeight + 1
+        : scrollHeight > clientHeight + 1
+
+    setTodosHasOverflow((prev) => (prev === nextHasOverflow ? prev : nextHasOverflow))
+
+    if (!nextHasOverflow) {
+      setCanScrollTodosUp((prev) => (prev ? false : prev))
+      setCanScrollTodosDown((prev) => (prev ? false : prev))
+      return
+    }
+
+    const nextCanUp = scrollTop > 1
+    const nextCanDown =
+      clientHeight > 0 && scrollHeight > clientHeight
+        ? scrollTop + clientHeight < scrollHeight - 1
+        : true
+
+    setCanScrollTodosUp((prev) => (prev === nextCanUp ? prev : nextCanUp))
+    setCanScrollTodosDown((prev) => (prev === nextCanDown ? prev : nextCanDown))
+  }, [])
+
+  useEffect(() => {
+    if (todosScrollRef.current) {
+      todosScrollRef.current.scrollTop = 0
+    }
+  }, [sessionId])
+
+  useEffect(() => {
+    if (!hasTodosVisible) {
+      setTodosHasOverflow(false)
+      setCanScrollTodosUp(false)
+      setCanScrollTodosDown(false)
+      return
+    }
+
+    const content = todosContentRef.current
+    const scroller = todosScrollRef.current
+    const list = todosListRef.current
+    if (!content || !scroller) return
+
+    updateTodosScrollState()
+    const frameId = requestAnimationFrame(updateTodosScrollState)
+
+    let observer: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        updateTodosScrollState()
+      })
+      observer.observe(content)
+      observer.observe(scroller)
+      if (list) observer.observe(list)
+    }
+
+    window.addEventListener('resize', updateTodosScrollState)
+
+    return () => {
+      cancelAnimationFrame(frameId)
+      observer?.disconnect()
+      window.removeEventListener('resize', updateTodosScrollState)
+    }
+  }, [hasTodosVisible, updateTodosScrollState])
+
+  useEffect(() => {
+    if (!hasTodosVisible) return
+    const frameId = requestAnimationFrame(updateTodosScrollState)
+    return () => cancelAnimationFrame(frameId)
+  }, [hasTodosVisible, todos, envOpen, sourcesOpen, invokedSkills.length, updateTodosScrollState])
+
+  const handleTodosScroll = (direction: 'up' | 'down') => {
+    const el = todosScrollRef.current
+    if (!el) return
+    const step =
+      el.clientHeight > 0
+        ? Math.max(TODO_MIN_SCROLL_STEP, Math.round(el.clientHeight * 0.6))
+        : TODO_FALLBACK_SCROLL_STEP
+    const delta = direction === 'up' ? -step : step
+    if (typeof el.scrollBy === 'function') {
+      el.scrollBy({
+        top: delta,
+        behavior: 'smooth',
+      })
+    } else {
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+      el.scrollTop =
+        maxScroll > 0
+          ? Math.max(0, Math.min(maxScroll, el.scrollTop + delta))
+          : Math.max(0, el.scrollTop + delta)
+      updateTodosScrollState()
+    }
+  }
+
   useEffect(() => {
     if (!sessionId) return
     const currentChanges = useFileChangeStore.getState().changesBySession[sessionId]
@@ -608,7 +728,7 @@ export function PinnedSummary({ sessionId }: { sessionId: string | null }) {
     if (!root) return
 
     const onClick = (event: MouseEvent) => {
-      if (isPinnedSummaryToggle(event.target)) return
+      if (isPinnedSummaryToggle(event.target) || isPinnedSummaryKeepOpenControl(event.target)) return
       const messageList = document.querySelector(
         '[data-testid="message-list-content"]',
       )
@@ -637,12 +757,12 @@ export function PinnedSummary({ sessionId }: { sessionId: string | null }) {
       ref={rootRef}
       data-testid="pinned-summary"
       className={cn(
-        'pointer-events-auto w-[280px] overflow-hidden rounded-2xl',
+        'pointer-events-auto flex max-h-full min-h-0 w-[280px] flex-col overflow-x-hidden overflow-y-auto rounded-2xl',
         'border border-[var(--border-subtle)] bg-[var(--bg-elevated)]',
         'shadow-[0_12px_40px_rgba(0,0,0,0.35)]',
       )}
     >
-      <section className="px-3 pt-2.5 pb-2">
+      <section className="shrink-0 px-3 pt-2.5 pb-2">
         <h2 className="mb-1">
           <button
             type="button"
@@ -727,14 +847,20 @@ export function PinnedSummary({ sessionId }: { sessionId: string | null }) {
       <ExtensionSlot
         name="pinned.summary.subagents"
         props={{ sessionId }}
+        className="shrink-0"
       />
 
       {todos.length > 0 && sessionId ? (
         <section
           data-testid="pinned-summary-todos"
-          className="border-t border-[var(--border-subtle)] px-3 pt-2 pb-2.5"
+          className={cn(
+            'flex flex-col border-t border-[var(--border-subtle)] px-3 pt-2 pb-2.5',
+            todosOpen && todos.length >= MIN_SCROLLABLE_TODO_COUNT
+              ? 'min-h-[120px]'
+              : 'shrink-0',
+          )}
         >
-          <div className="mb-1">
+          <div className="mb-1 shrink-0">
             <h2>
               <button
                 type="button"
@@ -763,41 +889,93 @@ export function PinnedSummary({ sessionId }: { sessionId: string | null }) {
             </h2>
           </div>
           {todosOpen ? (
-            <ul id="pinned-summary-todos-content" className="flex flex-col gap-1">
-              {todos.map((todo) => (
-                <li
-                  key={todo.id}
-                  data-testid={`pinned-summary-todo-${todo.id}`}
-                  className="flex items-center gap-2 rounded-lg px-1 py-0.5 text-[13px]"
+            <div
+              ref={todosContentRef}
+              id="pinned-summary-todos-content"
+              className="flex min-h-0 flex-col"
+            >
+              {todosHasOverflow ? (
+                <button
+                  type="button"
+                  onClick={() => handleTodosScroll('up')}
+                  disabled={!canScrollTodosUp}
+                  aria-label={t('pinnedSummary.scrollUp', 'Scroll up')}
+                  data-testid="pinned-summary-todo-scroll-up"
+                  data-pinned-summary-keep-open="true"
+                  className={cn(
+                    'mb-0.5 flex w-full shrink-0 items-center justify-center rounded py-0.5 text-[var(--text-muted)] transition-colors',
+                    canScrollTodosUp
+                      ? 'cursor-pointer hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)]'
+                      : 'pointer-events-none cursor-not-allowed opacity-25',
+                  )}
                 >
-                  <TodoStatusIcon status={todo.status} />
-                  <span
-                    className={cn(
-                      'min-w-0 flex-1 truncate',
-                      todo.status === 'completed' &&
-                        'text-[var(--text-muted)]',
-                      todo.status === 'in-progress' &&
-                        'font-medium text-[var(--text-primary)]',
-                      todo.status === 'not-started' &&
-                        'text-[var(--text-secondary)]',
-                    )}
-                    title={
-                      todo.description
-                        ? `${todo.title} - ${todo.description}`
-                        : todo.title
-                    }
-                  >
-                    {todo.title}
-                  </span>
-                </li>
-              ))}
-            </ul>
+                  <ChevronUp className="size-3.5" aria-hidden />
+                </button>
+              ) : null}
+              <div
+                ref={todosScrollRef}
+                onScroll={updateTodosScrollState}
+                data-testid="pinned-summary-todos-scroller"
+                className={cn(
+                  'min-h-0 overflow-y-auto',
+                  todosHasOverflow && 'pr-0.5',
+                )}
+              >
+                <ul ref={todosListRef} className="flex flex-col gap-1">
+                  {todos.map((todo) => (
+                    <li
+                      key={todo.id}
+                      data-testid={`pinned-summary-todo-${todo.id}`}
+                      className="flex items-center gap-2 rounded-lg px-1 py-0.5 text-[13px]"
+                    >
+                      <TodoStatusIcon status={todo.status} />
+                      <span
+                        className={cn(
+                          'min-w-0 flex-1 truncate',
+                          todo.status === 'completed' &&
+                            'text-[var(--text-muted)]',
+                          todo.status === 'in-progress' &&
+                            'font-medium text-[var(--text-primary)]',
+                          todo.status === 'not-started' &&
+                            'text-[var(--text-secondary)]',
+                        )}
+                        title={
+                          todo.description
+                            ? `${todo.title} - ${todo.description}`
+                            : todo.title
+                        }
+                      >
+                        {todo.title}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              {todosHasOverflow ? (
+                <button
+                  type="button"
+                  onClick={() => handleTodosScroll('down')}
+                  disabled={!canScrollTodosDown}
+                  aria-label={t('pinnedSummary.scrollDown', 'Scroll down')}
+                  data-testid="pinned-summary-todo-scroll-down"
+                  data-pinned-summary-keep-open="true"
+                  className={cn(
+                    'mt-0.5 flex w-full shrink-0 items-center justify-center rounded py-0.5 text-[var(--text-muted)] transition-colors',
+                    canScrollTodosDown
+                      ? 'cursor-pointer hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)]'
+                      : 'pointer-events-none cursor-not-allowed opacity-25',
+                  )}
+                >
+                  <ChevronDown className="size-3.5" aria-hidden />
+                </button>
+              ) : null}
+            </div>
           ) : null}
         </section>
       ) : null}
 
       {invokedSkills.length > 0 ? (
-        <section className="border-t border-[var(--border-subtle)] px-3 pt-2 pb-2.5">
+        <section className="shrink-0 border-t border-[var(--border-subtle)] px-3 pt-2 pb-2.5">
           <h2 className="mb-1">
             <button
               type="button"

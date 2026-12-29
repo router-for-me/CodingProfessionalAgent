@@ -1157,6 +1157,8 @@
   "pinnedSummary.sources": "Sources",
   "pinnedSummary.noSources": "No sources",
   "pinnedSummary.todos": "Tasks",
+  "pinnedSummary.scrollUp": "Scroll up",
+  "pinnedSummary.scrollDown": "Scroll down",
   "pinnedSummary.viewAll": "View all",
   "contextUsage.used": "Context: {{percent}} used",
   "contextUsage.totalTokens": "Total tokens",

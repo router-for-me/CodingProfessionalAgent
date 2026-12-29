@@ -186,7 +186,7 @@ export function AppShell() {
                             } as React.CSSProperties}
                         >
                             {supportsPinnedSummary && pinnedSummaryVisible ? (
-                                <div className="pointer-events-none absolute top-2 right-3 z-10">
+                                <div className="pointer-events-none absolute top-2 right-3 bottom-2 z-10 flex flex-col">
                                     <PinnedSummary sessionId={chatSessionId} />
                                 </div>
                             ) : null}

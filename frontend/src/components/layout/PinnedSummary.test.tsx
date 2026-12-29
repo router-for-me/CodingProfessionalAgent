@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import i18n from '@/i18n'
@@ -1048,5 +1048,186 @@ describe('PinnedSummary', () => {
     expect(useUiStore.getState().rightPanelActiveTab).toBe('review')
     expect(useUiStore.getState().rightPanelOpenTabs).toContain('review')
     expect(useUiStore.getState().rightSidebarCollapsed).toBe(false)
+  })
+
+  it('does not show todo scroll buttons when the todo list fits within available height', () => {
+    setSessionTodoEntries(
+      'sess-1',
+      Array.from({ length: 6 }, (_, index) => ({
+        id: index + 1,
+        title: `Task ${index + 1}`,
+        description: '',
+        status: index < 2 ? 'completed' : index === 2 ? 'in-progress' : 'not-started',
+      })),
+    )
+
+    render(<PinnedSummary sessionId="sess-1" />)
+
+    const content = document.getElementById('pinned-summary-todos-content') as HTMLElement
+    const scroller = screen.getByTestId('pinned-summary-todos-scroller')
+    Object.defineProperty(content, 'clientHeight', { configurable: true, value: 300 })
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 300 })
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 180 })
+
+    act(() => {
+      window.dispatchEvent(new Event('resize'))
+    })
+
+    expect(screen.queryByTestId('pinned-summary-todo-scroll-up')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('pinned-summary-todo-scroll-down')).not.toBeInTheDocument()
+  })
+
+  it('shows todo scroll buttons when todos overflow available height and supports scrolling up/down', async () => {
+    const user = userEvent.setup()
+    setSessionTodoEntries(
+      'sess-1',
+      Array.from({ length: 41 }, (_, index) => ({
+        id: index + 1,
+        title: `Task ${index + 1}`,
+        description: `Detail ${index + 1}`,
+        status: index < 29 ? 'completed' : index === 29 ? 'in-progress' : 'not-started',
+      })),
+    )
+
+    render(<PinnedSummary sessionId="sess-1" />)
+    expect(screen.getByTestId('pinned-summary-todo-progress')).toHaveTextContent('30/41')
+
+    const content = document.getElementById('pinned-summary-todos-content') as HTMLElement
+    const scroller = screen.getByTestId('pinned-summary-todos-scroller')
+    let availableHeight = 260
+    let scrollerClientHeight = 220
+    let scrollHeight = 1150
+    let scrollTop = 0
+
+    Object.defineProperty(content, 'clientHeight', {
+      configurable: true,
+      get: () => availableHeight,
+    })
+    Object.defineProperty(scroller, 'clientHeight', {
+      configurable: true,
+      get: () => scrollerClientHeight,
+    })
+    Object.defineProperty(scroller, 'scrollHeight', {
+      configurable: true,
+      get: () => scrollHeight,
+    })
+    Object.defineProperty(scroller, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => {
+        scrollTop = value
+      },
+    })
+
+    act(() => {
+      window.dispatchEvent(new Event('resize'))
+    })
+
+    const upButton = screen.getByTestId('pinned-summary-todo-scroll-up')
+    const downButton = screen.getByTestId('pinned-summary-todo-scroll-down')
+    expect(upButton).toBeDisabled()
+    expect(downButton).not.toBeDisabled()
+    expect(upButton).toHaveAttribute('aria-label', 'Scroll up')
+    expect(downButton).toHaveAttribute('aria-label', 'Scroll down')
+
+    await user.click(downButton)
+    expect(scrollTop).toBeGreaterThan(0)
+    expect(upButton).not.toBeDisabled()
+    expect(downButton).not.toBeDisabled()
+
+    // Scroll all the way to the bottom and verify down button disables.
+    scrollTop = scrollHeight - scrollerClientHeight
+    fireEvent.scroll(scroller)
+    expect(upButton).not.toBeDisabled()
+    expect(downButton).toBeDisabled()
+
+    // Click up button to move back up and re-enable down button.
+    await user.click(upButton)
+    expect(scrollTop).toBeLessThan(scrollHeight - scrollerClientHeight)
+    expect(downButton).not.toBeDisabled()
+
+    // Expand available height so list fits without overflow -> buttons disappear.
+    availableHeight = 1200
+    scrollerClientHeight = 1150
+    act(() => {
+      window.dispatchEvent(new Event('resize'))
+    })
+    expect(screen.queryByTestId('pinned-summary-todo-scroll-up')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('pinned-summary-todo-scroll-down')).not.toBeInTheDocument()
+  })
+
+  it('uses smooth scrollBy when available and localizes scroll button aria-labels', async () => {
+    await i18n.changeLanguage('zh-CN')
+    const user = userEvent.setup()
+    setSessionTodoEntries(
+      'sess-1',
+      Array.from({ length: 20 }, (_, index) => ({
+        id: index + 1,
+        title: `任务 ${index + 1}`,
+        description: '',
+        status: 'not-started',
+      })),
+    )
+
+    render(<PinnedSummary sessionId="sess-1" />)
+
+    const content = document.getElementById('pinned-summary-todos-content') as HTMLElement
+    const scroller = screen.getByTestId('pinned-summary-todos-scroller')
+    const scrollByMock = vi.fn()
+    Object.defineProperty(content, 'clientHeight', { configurable: true, value: 240 })
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 200 })
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 600 })
+    Object.defineProperty(scroller, 'scrollBy', { configurable: true, value: scrollByMock })
+
+    act(() => {
+      window.dispatchEvent(new Event('resize'))
+    })
+
+    const upButton = screen.getByTestId('pinned-summary-todo-scroll-up')
+    const downButton = screen.getByTestId('pinned-summary-todo-scroll-down')
+    expect(upButton).toHaveAttribute('aria-label', '向上滚动')
+    expect(downButton).toHaveAttribute('aria-label', '向下滚动')
+
+    await user.click(downButton)
+    expect(scrollByMock).toHaveBeenCalledWith({ top: 120, behavior: 'smooth' })
+  })
+
+  it('keeps the overlapping pinned summary open when clicking todo scroll buttons', async () => {
+    const user = userEvent.setup()
+    setSessionTodoEntries(
+      'sess-1',
+      Array.from({ length: 20 }, (_, index) => ({
+        id: index + 1,
+        title: `Task ${index + 1}`,
+        description: '',
+        status: 'not-started',
+      })),
+    )
+
+    renderWithTranscript()
+    mockOverlappingRects()
+
+    const content = document.getElementById('pinned-summary-todos-content') as HTMLElement
+    const scroller = screen.getByTestId('pinned-summary-todos-scroller')
+    let scrollTop = 0
+    Object.defineProperty(content, 'clientHeight', { configurable: true, value: 240 })
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 200 })
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 600 })
+    Object.defineProperty(scroller, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => {
+        scrollTop = value
+      },
+    })
+
+    act(() => {
+      window.dispatchEvent(new Event('resize'))
+    })
+
+    await user.click(screen.getByTestId('pinned-summary-todo-scroll-down'))
+
+    expect(scrollTop).toBeGreaterThan(0)
+    expect(useUiStore.getState().pinnedSummaryVisible).toBe(true)
   })
 })

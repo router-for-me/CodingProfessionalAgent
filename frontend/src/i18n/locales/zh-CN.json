@@ -1154,6 +1154,8 @@
   "pinnedSummary.sources": "来源",
   "pinnedSummary.noSources": "暂无来源",
   "pinnedSummary.todos": "待办事项",
+  "pinnedSummary.scrollUp": "向上滚动",
+  "pinnedSummary.scrollDown": "向下滚动",
   "pinnedSummary.viewAll": "查看全部",
   "contextUsage.used": "上下文：已使用 {{percent}}",
   "contextUsage.totalTokens": "总 Token",
