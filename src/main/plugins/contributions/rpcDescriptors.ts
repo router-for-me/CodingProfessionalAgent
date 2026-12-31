@@ -404,6 +404,14 @@ export function createPlatformRpcDescriptors(
                 ),
         },
         {
+            method: 'native:getWebSocketSequence',
+            aliases: ['GetWebSocketSequence'],
+            ipcChannel: 'native:getWebSocketSequence',
+            capability: 'network.websocket',
+            invoke: async (context, args) =>
+                getService<WebSocketService>('websocketService', context).getWebSocketSequence(args[0] as string),
+        },
+        {
             method: 'native:cancelOperation',
             aliases: ['CancelOperation'],
             ipcChannel: 'native:cancelOperation',

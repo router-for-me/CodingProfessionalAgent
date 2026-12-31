@@ -25,7 +25,7 @@ import {
 } from './MessageItem.js'
 import { TurnHeader } from './TurnHeader.js'
 import { BotProcessingIndicator } from './BotProcessingIndicator.js'
-import { SystemPromptBuildStatus } from './SystemPromptBuildStatus.js'
+import { TurnActivityStatus } from './TurnActivityStatus.js'
 import {
   expandNestedSubagentParts,
   hasVisibleBotBody,
@@ -63,6 +63,7 @@ export interface MessageListProps {
   isCompacting?: boolean
   /** Ephemeral status while this session builds an enhanced system prompt. */
   isBuildingSystemPrompt?: boolean
+  isRetrying?: boolean
   /** Identity used to reset stick-to-bottom when switching conversations. */
   sessionKey?: string
   /** True when rendering a Bot session (left-aligned Bot bubbles, hidden assistant actions). */
@@ -138,6 +139,7 @@ export function MessageList({
   activeTurnStartedAt,
   isCompacting = false,
   isBuildingSystemPrompt = false,
+  isRetrying = false,
   sessionKey,
   isBotSession = false,
   unreadRevealRequest,
@@ -186,7 +188,8 @@ export function MessageList({
   const lastUserMessageKeyRef = useRef(lastUserMessageKey)
 
   const scrollKey = computeScrollFingerprint(effectiveMessages, effectiveIsCompacting, sessionKey)
-  const buildStatus = isBuildingSystemPrompt ? <SystemPromptBuildStatus key="system-prompt-build-status" /> : null
+  const activity = isBuildingSystemPrompt ? 'building-system-prompt' : isRetrying ? 'retrying' : null
+  const activityStatus = activity ? <TurnActivityStatus key={activity} kind={activity} /> : null
 
   useEffect(() => {
     return () => {
@@ -256,7 +259,7 @@ export function MessageList({
     if (!scroller || !pinnedRef.current) return
     scroller.scrollTop = scroller.scrollHeight
     lastKnownScrollTopRef.current = scroller.scrollTop
-  }, [scrollKey, isBuildingSystemPrompt, isUnreadRevealPending])
+  }, [scrollKey, activity, isUnreadRevealPending])
 
   useEffect(() => {
     const scroller = scrollerRef.current
@@ -431,7 +434,7 @@ export function MessageList({
                 isRunActive,
                 activeTurnStartedAt,
                 effectiveIsCompacting,
-                buildStatus,
+                activityStatus,
                 {
                   onApproveTool,
                   onRejectTool,
@@ -542,11 +545,11 @@ export function MessageList({
           {!compactActivity && effectiveIsCompacting ? (
             <CompactionDivider pending />
           ) : null}
-          {!compactActivity && buildStatus ? (
+          {!compactActivity && activityStatus ? (
             isBotSession ? (
-              <BotStatusBubble>{buildStatus}</BotStatusBubble>
+              <BotStatusBubble>{activityStatus}</BotStatusBubble>
             ) : (
-              buildStatus
+              activityStatus
             )
           ) : null}
           </div>
@@ -567,7 +570,7 @@ function renderCompactTurns(
   isRunActive: boolean,
   activeTurnStartedAt: number | undefined,
   isCompacting: boolean,
-  buildStatus: React.ReactElement | null,
+  activityStatus: React.ReactElement | null,
   handlers: CompactTurnHandlers,
   windowOptions?: {
     expandedAllHistory?: boolean
@@ -697,7 +700,7 @@ function renderCompactTurns(
           turn={displayedTurn}
           live={live}
           compacting={isCompacting && index === activeAssistantTurnIndex}
-          activityStatus={live ? buildStatus : null}
+          activityStatus={live ? activityStatus : null}
           highlightUnread={isHighlighted}
           handlers={handlers}
         />
@@ -744,15 +747,15 @@ function renderCompactTurns(
         }}
         live
         compacting={isCompacting}
-        activityStatus={buildStatus}
+        activityStatus={activityStatus}
         handlers={handlers}
       />,
     )
   } else if (isCompacting && lastTurn?.type !== 'assistant') {
     nodes.push(<CompactionDivider key="compaction-progress" pending />)
   }
-  if (buildStatus && activeAssistantTurnIndex === -1 && !needsPendingAssistantTurn) {
-    nodes.push(buildStatus)
+  if (activityStatus && activeAssistantTurnIndex === -1 && !needsPendingAssistantTurn) {
+    nodes.push(activityStatus)
   }
   return nodes
 }

@@ -60,7 +60,7 @@ export type PersonalityTone =
 
 export type ActionPlatform = 'darwin' | 'linux' | 'win32'
 
-export type AgentRunStatus = 'running' | 'thinking' | 'tool' | 'building-system-prompt' | 'idle' | 'error'
+export type AgentRunStatus = 'running' | 'thinking' | 'tool' | 'retrying' | 'building-system-prompt' | 'idle' | 'error'
 
 export type ComposerAttachmentKind = 'image' | 'file' | 'folder'
 

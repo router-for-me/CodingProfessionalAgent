@@ -832,6 +832,82 @@ describe('CodexConnectionManager', () => {
         await lease2.release({ keep: false })
     })
 
+    it('releases a cached session for a fresh full request on a pre-frame disconnect', async () => {
+        const bridge = new FakeNativeBridge()
+        const manager = new CodexConnectionManager(bridge)
+        const request = baseRequest()
+        const input = {
+            apiKey: 'k', baseUrl: 'http://127.0.0.1:8317/v1', signal: new AbortController().signal,
+            mode: 'session' as const, request,
+        }
+        bridge.queueWebSocket({ frames: [{ kind: 'websocket-open' }] })
+        bridge.queueWebSocketSendResponse(completedTextFrames('resp_first', 'ok'))
+        const first = await manager.acquire('session-1', input)
+        for await (const _ of first.events) { /* drain */ }
+        const reply = assistantMessageItem('ok')
+        first.commit({ fullRequestBody: request, responseId: 'resp_first', responseItems: [reply] })
+        await first.release({ keep: true })
+
+        const followUp = baseRequest({ input: [
+            ...request.input, reply, { role: 'user', content: [{ type: 'input_text', text: 'next' }] },
+        ] })
+        bridge.queueWebSocketSendResponse([{ kind: 'done', closeCode: 1012 }])
+        bridge.queueWebSocket({ frames: [{ kind: 'websocket-open' }] })
+        bridge.queueWebSocketSendResponse(completedTextFrames('resp_recovered', 'recovered'))
+        try {
+            await expect(manager.acquire('session-1', { ...input, request: followUp }))
+                .rejects.toThrow(/closed before response\.completed.*1012/)
+            expect(manager.cachedSessionCount).toBe(0)
+            const retry = await manager.acquire('session-1', { ...input, request: followUp })
+            expect(retry.operationId).not.toBe(first.operationId)
+            expect(retry.requestBody).toEqual(followUp)
+            await retry.release({ keep: false })
+        } finally {
+            await manager.dispose()
+        }
+    })
+
+    it('ignores late probes from a completed turn and never probes a cached idle socket', async () => {
+        vi.useFakeTimers()
+        let resolveProbe!: (open: boolean) => void
+        const probeWebSocket = vi.fn(() => new Promise<boolean>((resolve) => { resolveProbe = resolve }))
+        const bridge = Object.assign(new FakeNativeBridge(), { probeWebSocket })
+        const manager = new CodexConnectionManager(bridge)
+        const input = {
+            apiKey: 'k', baseUrl: 'http://127.0.0.1:8317/v1', signal: new AbortController().signal,
+            mode: 'session' as const, request: baseRequest(),
+        }
+        bridge.queueWebSocket({ frames: [{ kind: 'websocket-open' }] })
+        const created = { kind: 'websocket-text', data: JSON.stringify({ type: 'response.created' }) }
+        const completed = { kind: 'websocket-text', data: JSON.stringify({ type: 'response.completed' }) }
+        bridge.queueWebSocketSendResponse([created])
+        try {
+            const first = await manager.acquire('session-1', input)
+            await vi.advanceTimersByTimeAsync(15_000)
+            expect(probeWebSocket).not.toHaveBeenCalled()
+            await vi.advanceTimersByTimeAsync(60_000)
+            expect(probeWebSocket).toHaveBeenCalledTimes(1)
+            bridge.emit(first.operationId, completed)
+            for await (const _ of first.events) { /* drain */ }
+            await first.release({ keep: true })
+            expect(vi.getTimerCount()).toBe(0)
+            await vi.advanceTimersByTimeAsync(60_000)
+
+            bridge.queueWebSocketSendResponse([created])
+            const second = await manager.acquire('session-1', input)
+            expect(second.operationId).toBe(first.operationId)
+            resolveProbe(false)
+            await vi.advanceTimersByTimeAsync(0)
+            expect(manager.liveSocketCount).toBe(1)
+            expect(probeWebSocket).toHaveBeenCalledTimes(1)
+            await second.cancel()
+            expect(vi.getTimerCount()).toBe(0)
+        } finally {
+            await manager.dispose()
+            vi.useRealTimers()
+        }
+    })
+
     it('keeps one persistent native iterator across two successful session turns', async () => {
         const bridge = new FakeNativeBridge()
         const manager = new CodexConnectionManager(bridge, {
@@ -1206,12 +1282,13 @@ describe('CodexConnectionManager', () => {
             generateRequestId: () => 'op-iso-send',
         })
 
-        bridge.queueWebSocket({
-            hold: true,
-            frames: [{ kind: 'websocket-open' }],
-        })
-
-        vi.spyOn(bridge, 'sendWebSocket').mockRejectedValueOnce(new Error('send failed'))
+        // Exercise a real send rejection on every attempt, not the fake's default
+        // open + immediate close when it runs out of queued connections.
+        const send = vi.spyOn(bridge, 'sendWebSocket')
+        for (let i = 0; i < MAX_CONNECT_RETRIES; i += 1) {
+            bridge.queueWebSocket({ frames: [{ kind: 'websocket-open' }] })
+            send.mockRejectedValueOnce(new Error('send failed'))
+        }
 
         await expect(
             manager.acquire(null, {
@@ -1221,9 +1298,9 @@ describe('CodexConnectionManager', () => {
                 signal: new AbortController().signal,
                 mode: 'isolated',
             }),
-        ).rejects.toThrow(/send failed|not open/i)
+        ).rejects.toThrow('send failed')
 
-        expect(bridge.calls.filter((c) => c.method === 'cancel').length).toBeGreaterThanOrEqual(1)
+        expect(bridge.calls.filter((c) => c.method === 'cancel')).toHaveLength(MAX_CONNECT_RETRIES)
         // Isolated must never write session cache: a later session open is independent.
         bridge.queueWebSocket({
             frames: [{ kind: 'websocket-open' }, ...completedTextFrames('resp_after_iso', 'x')],

@@ -177,6 +177,8 @@ export interface WebSocketOpenInput {
 export interface NativeBridge {
     openWebSocket?: (input: WebSocketOpenInput) => Promise<NativeOperation>
     sendWebSocket?: (operationId: string, payload: string) => Promise<void>
+    /** False when the connection is gone or its native event stream has lost data. */
+    probeWebSocket?: (operationId: string) => Promise<boolean>
     closeWebSocket?: (operationId: string, code?: number, reason?: string) => Promise<void>
     cancel?: (operationId: string, reason?: string) => Promise<void>
     cancelOperation?: (operationId: string, reason?: string) => Promise<void>

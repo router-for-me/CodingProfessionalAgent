@@ -21,6 +21,7 @@ export const IDLE_TTL_MS = 5 * 60 * 1000
 export const MAX_AGE_MS = 55 * 60 * 1000
 export const CONNECT_TIMEOUT_MS = 15_000
 export const MAX_CONNECT_RETRIES = 3
+const SOCKET_PROBE_INTERVAL_MS = 15_000
 /** Maximum wait for physical cancel/iterator cleanup before resolving close/cancel. */
 export const CANCEL_CLEANUP_TIMEOUT_MS = 2_000
 
@@ -109,6 +110,8 @@ class ResponseEventQueue {
     private finished = false
     private failure: Error | undefined
     private abandoned = false
+    private probeTimer?: ReturnType<typeof setInterval>
+    private receivedSinceProbe = false
     private firstSettled = false
     /** Monotonic: once a valid protocol frame is accepted, never returns to false. */
     private started = false
@@ -143,6 +146,28 @@ class ResponseEventQueue {
         return this.started
     }
 
+    /** Probe only quiet, in-flight requests, never a socket cached between turns. */
+    watchForDisconnect(probe: () => Promise<boolean>, onDisconnect: () => void): void {
+        let pending = false
+        this.probeTimer = setInterval(async () => {
+            if (this.receivedSinceProbe) {
+                this.receivedSinceProbe = false
+                return
+            }
+            if (pending || this.isSettled) return
+            pending = true
+            try {
+                const open = await probe()
+                if (open === false && !this.isSettled) onDisconnect()
+            } catch {
+                // A failed bridge call alone does not prove the request was lost.
+                // Keep the normal stream watchdog as the fallback.
+            } finally {
+                pending = false
+            }
+        }, SOCKET_PROBE_INTERVAL_MS)
+    }
+
     private notifyFirstOk(): void {
         // Started is a monotonic latch independent of later fail/end.
         this.started = true
@@ -165,6 +190,7 @@ class ResponseEventQueue {
         if (this.abandoned || this.finished || this.failure) {
             return
         }
+        this.receivedSinceProbe = true
         this.notifyFirstOk()
         if (this.waiters.length > 0) {
             this.waiters.shift()!.resolve({ value, done: false })
@@ -178,6 +204,7 @@ class ResponseEventQueue {
             return
         }
         this.finished = true
+        clearInterval(this.probeTimer)
         if (!this.firstSettled) {
             this.notifyFirstErr(new Error(CODEX_STREAM_CLOSED_BEFORE_COMPLETED))
         }
@@ -190,6 +217,7 @@ class ResponseEventQueue {
             return
         }
         this.failure = error
+        clearInterval(this.probeTimer)
         this.notifyFirstErr(error)
         // Drain buffered events to waiters first; only reject once the buffer is empty.
         this.flushWaitersPreferBuffer()
@@ -528,6 +556,10 @@ function buildRequestBody(
     }
 }
 
+// After dispatch, the caller owns retries. Replaying here could hide a lost
+// response behind another first-event wait on a new connection.
+class WebSocketDisconnectError extends Error {}
+
 function isAbortError(error: unknown, signal?: AbortSignal): boolean {
     if (signal?.aborted) return true
     if (!(error instanceof Error)) return false
@@ -536,6 +568,12 @@ function isAbortError(error: unknown, signal?: AbortSignal): boolean {
         /abort/i.test(error.message) ||
         error.message === 'Request was aborted'
     )
+}
+
+function throwIfConnectRetryUnsafe(error: unknown, signal: AbortSignal): void {
+    if (error instanceof WebSocketDisconnectError || isAbortError(error, signal)) {
+        throw error instanceof Error ? error : new Error('Request was aborted')
+    }
 }
 
 function isTimeoutMessage(error: unknown): boolean {
@@ -960,9 +998,7 @@ export class CodexConnectionManager {
                         }
                     }
                 }
-                if (isAbortError(error, input.signal) || input.signal.aborted) {
-                    throw error instanceof Error ? error : new Error('Request was aborted')
-                }
+                throwIfConnectRetryUnsafe(error, input.signal)
                 // Cached pre-response failure consumes this attempt; retry fresh below on next loop.
                 if (usedCache && attempt + 1 < MAX_CONNECT_RETRIES) {
                     continue
@@ -988,9 +1024,7 @@ export class CodexConnectionManager {
                 return prepared
             } catch (error) {
                 lastError = error
-                if (isAbortError(error, input.signal) || input.signal.aborted) {
-                    throw error instanceof Error ? error : new Error('Request was aborted')
-                }
+                throwIfConnectRetryUnsafe(error, input.signal)
                 if (attempt + 1 >= MAX_CONNECT_RETRIES) {
                     break
                 }
@@ -1363,9 +1397,7 @@ export class CodexConnectionManager {
                 return await this.runConnectAttempt(input, requestId, sessionId)
             } catch (error) {
                 lastError = error
-                if (isAbortError(error, input.signal) || input.signal.aborted) {
-                    throw error instanceof Error ? error : new Error('Request was aborted')
-                }
+                throwIfConnectRetryUnsafe(error, input.signal)
                 if (attempt + 1 >= MAX_CONNECT_RETRIES) {
                     break
                 }
@@ -1722,7 +1754,7 @@ export class CodexConnectionManager {
             if (this.disposed || attempt.disposed) {
                 throw new Error('Connection manager disposed')
             }
-            if (timedOut || isTimeoutMessage(error)) {
+            if (timedOut || (!socket?.opened && isTimeoutMessage(error))) {
                 throw new Error(`WebSocket connect timeout after ${CONNECT_TIMEOUT_MS}ms`)
             }
             if (isAbortError(error, input.signal) || input.signal.aborted) {
@@ -1796,8 +1828,6 @@ export class CodexConnectionManager {
             throw new Error(CODEX_STREAM_CLOSED_BEFORE_COMPLETED)
         }
 
-        let abandoned = false
-        let sendFailed: Error | undefined
         if (!this.bridge.sendWebSocket) {
             throw new Error('sendWebSocket is unavailable on bridge')
         }
@@ -1806,48 +1836,14 @@ export class CodexConnectionManager {
             JSON.stringify(body),
         )
 
-        // Monitor send without racing it against first-protocol success.
-        void sendPromise.then(
-            () => {
-                // send ok
-            },
-            (error: unknown) => {
-                if (abandoned || queue.hasFirstProtocol) {
-                    // Late reject after first protocol or abort: swallow (no retry).
-                    return
-                }
-                sendFailed = this.asError(error)
-                if (!queue.isSettled) {
-                    queue.fail(sendFailed)
-                }
-            },
-        )
-
-        try {
-            await this.raceAbortable(queue.firstProtocol, signal)
-        } catch (error) {
-            if (isAbortError(error, signal) || signal.aborted) {
-                abandoned = true
-                void sendPromise.catch(() => {
-                    // swallow late rejection
-                })
-                throw new Error('Request was aborted')
+        // Settle through the queue only. A late send rejection must not replace an
+        // earlier disconnect, nor retry a request whose response already started.
+        void sendPromise.catch((error: unknown) => {
+            if (!signal.aborted && !queue.hasFirstProtocol && !queue.isSettled) {
+                queue.fail(this.asError(error))
             }
-            if (sendFailed) {
-                throw sendFailed
-            }
-            throw error
-        }
-
-        // First protocol arrived — abandon late send outcomes.
-        abandoned = true
-        void sendPromise.catch(() => {
-            // swallow late rejection
         })
-
-        if (!queue.hasFirstProtocol && queue.isSettled) {
-            throw new Error(CODEX_STREAM_CLOSED_BEFORE_COMPLETED)
-        }
+        await this.raceAbortable(queue.firstProtocol, signal)
     }
 
     private attachResponseQueue(socket: LiveSocket): ResponseEventQueue {
@@ -1869,6 +1865,17 @@ export class CodexConnectionManager {
         }
 
         const queue = new ResponseEventQueue()
+        const probe = this.bridge.probeWebSocket?.bind(this.bridge)
+        if (probe) {
+            queue.watchForDisconnect(
+                () => probe(socket.operationId),
+                () => this.handlePhysicalFailure(
+                    socket,
+                    new WebSocketDisconnectError(CODEX_STREAM_CLOSED_BEFORE_COMPLETED),
+                    true, // A lost event can leave the physical connection open.
+                ),
+            )
+        }
         socket.currentQueue = queue
         socket.responseStarted = false
         return queue
@@ -1893,7 +1900,7 @@ export class CodexConnectionManager {
                     // Do not await close from inside the pump (avoid self-deadlock).
                     this.handlePhysicalFailure(
                         socket,
-                        new Error(CODEX_STREAM_CLOSED_BEFORE_COMPLETED),
+                        new WebSocketDisconnectError(CODEX_STREAM_CLOSED_BEFORE_COMPLETED),
                         false,
                     )
                     return
@@ -1904,9 +1911,10 @@ export class CodexConnectionManager {
             if (socket.closed) {
                 return
             }
+            const cause = this.asError(error)
             this.handlePhysicalFailure(
                 socket,
-                error instanceof Error ? error : new Error(String(error)),
+                cause.name === 'AbortError' ? cause : new WebSocketDisconnectError(`WebSocket error: ${cause.message}`),
                 false,
             )
         }
@@ -1932,15 +1940,16 @@ export class CodexConnectionManager {
         if (event.kind === 'error') {
             this.handlePhysicalFailure(
                 socket,
-                new Error(event.error || 'WebSocket error'),
+                new WebSocketDisconnectError(event.error || 'WebSocket error'),
                 true,
             )
             return
         }
         if (event.kind === 'done') {
+            const detail = event.closeCode === undefined ? '' : ` (WebSocket close code ${event.closeCode})`
             this.handlePhysicalFailure(
                 socket,
-                new Error(CODEX_STREAM_CLOSED_BEFORE_COMPLETED),
+                new WebSocketDisconnectError(CODEX_STREAM_CLOSED_BEFORE_COMPLETED + detail),
                 false,
             )
             return

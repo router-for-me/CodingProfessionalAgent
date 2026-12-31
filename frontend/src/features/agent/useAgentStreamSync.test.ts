@@ -673,6 +673,30 @@ describe('useAgentStreamSync', () => {
         expect(broadcastStreamEventMock).not.toHaveBeenCalled()
     })
 
+    it('keeps the retry status through the empty assistant restart until the provider responds', async () => {
+        const scope = { sessionId: 'x', runId: 'x' }
+        const entry = {
+            id: 'a1', sessionId: 'x', createdAt: 1, kind: 'assistant' as const,
+            status: 'streaming' as const, stopReason: 'pending' as const, content: [],
+        }
+        service.streamEvents = [
+            { type: 'assistant-start', ...scope, entry },
+            { type: 'retrying', ...scope, attempt: 1, delayMs: 2_000, error: 'WebSocket closed' },
+            { type: 'assistant-start', ...scope, entry },
+            {
+                type: 'assistant-update', ...scope, entry,
+                streamEvent: { type: 'thinking-start', contentIndex: 0, partial: entry },
+            },
+        ]
+        const { result, unmount } = renderHook(() => useAgentStream(), { wrapper: createWrapper(service) })
+        await act(async () => { await result.current.send('test recovery') })
+        await waitFor(() => expect(result.current.isStreaming).toBe(false))
+        const statuses = broadcastRunStatusMock.mock.calls.map((call: any[]) => call[1])
+        expect(statuses.slice(0, 3)).toEqual(['running', 'retrying', 'thinking'])
+        expect(statuses.at(-1)).toBe('idle')
+        unmount()
+    })
+
     it('Host mode broadcasts SessionBroadcastRunStatus and SessionBroadcastStreamEvent', async () => {
         service.streamEvents = [
             {

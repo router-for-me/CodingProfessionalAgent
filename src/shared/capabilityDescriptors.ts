@@ -56,6 +56,7 @@ export const RENDERER_CAPABILITY_DESCRIPTORS: readonly RendererCapabilityDescrip
     // WebSocket
     { name: 'OpenWebSocket', method: 'native:openWebSocket', capability: 'network.websocket' },
     { name: 'SendWebSocket', method: 'native:sendWebSocket', capability: 'network.websocket' },
+    { name: 'GetWebSocketSequence', method: 'native:getWebSocketSequence', capability: 'network.websocket' },
     { name: 'CancelOperation', method: 'native:cancelOperation', capability: 'process.cancel' },
 
     // HTTP

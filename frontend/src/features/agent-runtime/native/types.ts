@@ -166,6 +166,8 @@ export interface NativeBridge {
     lookPath(name: string): Promise<string | null>
     openWebSocket(input: WebSocketOpenInput): Promise<NativeOperation>
     sendWebSocket(operationId: string, payload: string): Promise<void>
+    /** False when the connection is gone or its native event stream has lost data. */
+    probeWebSocket?(operationId: string): Promise<boolean>
     startProcess(input: ProcessStartInput): Promise<ProcessOperation>
     cancel(operationId: string): Promise<void>
     SessionBroadcastRunStatus(
@@ -221,6 +223,7 @@ export interface NativeBridgeBindings {
         connectTimeoutMs: number
     }): Promise<void>
     SendWebSocket(operationId: string, payload: string): Promise<void>
+    GetWebSocketSequence?(operationId: string): Promise<number | null>
     StartProcess(req: {
         operationId: string
         executable: string

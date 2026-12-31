@@ -73,13 +73,10 @@ describe('PowerSaveService', () => {
         expect(service.isBlockerActive()).toBe(false)
     })
 
-  it('supports thinking and tool statuses as active tasks', () => {
+  it.each(['thinking', 'tool', 'retrying'])('treats %s as an active task', (status) => {
     const service = new PowerSaveService({ blocker: mockBlocker, preventSleepEnabled: true })
 
-    service.handleRunStatus('session-1', 'thinking')
-    expect(service.isBlockerActive()).toBe(true)
-
-    service.handleRunStatus('session-1', 'tool')
+    service.handleRunStatus('session-1', status)
     expect(service.isBlockerActive()).toBe(true)
   })
 

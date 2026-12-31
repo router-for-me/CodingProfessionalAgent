@@ -125,6 +125,78 @@ describe('CodexClient stream stall watchdog', () => {
         await manager.dispose()
     })
 
+    it.each([
+        { mode: 'session', terminal: { kind: 'done', closeCode: 1006 }, expected: /closed before response\.completed/ },
+        { mode: 'isolated', terminal: { kind: 'error', error: 'websocket error: read timeout' }, expected: /read timeout/ },
+    ] as const)('surfaces a post-send disconnect without waiting on a silent replacement ($mode)', async ({ mode, terminal, expected }) => {
+        vi.useFakeTimers()
+        const bridge = new FakeNativeBridge()
+        const manager = new CodexConnectionManager(bridge)
+        const client = new CodexClient({
+            bridge, apiKey: 'k', baseUrl: 'http://127.0.0.1:8317/v1',
+            sessionId: 'sess-wd', connectionManager: manager,
+        })
+        bridge.queueWebSocket({ frames: [{ kind: 'websocket-open' }] })
+        bridge.queueWebSocketSendResponse([terminal])
+        // A transport-level replay would open successfully and wait for the 15-minute watchdog.
+        bridge.queueWebSocket({ frames: [{ kind: 'websocket-open' }] })
+        const controller = new AbortController()
+        const pending = drainStream(client.stream(
+            { model, systemPrompt: 'sys', entries: makeUserEntries(), seed: seedAssistant() },
+            controller.signal,
+            { connectionMode: mode },
+        ))
+        try {
+            await vi.advanceTimersByTimeAsync(0)
+            const outcome = await Promise.race([pending, Promise.resolve(undefined)])
+            expect(outcome?.error).toMatchObject({ message: expect.stringMatching(expected) })
+            expect(manager.liveSocketCount).toBe(0)
+            expect(vi.getTimerCount()).toBe(0)
+        } finally {
+            controller.abort()
+            await pending
+            await manager.dispose()
+        }
+    })
+
+    it('detects a lost close notification during long reasoning and stops probing after eviction', async () => {
+        vi.useFakeTimers()
+        let connected = true
+        const probeWebSocket = vi.fn(async () => connected)
+            .mockRejectedValueOnce(new Error('Temporary bridge failure'))
+        const bridge = Object.assign(new FakeNativeBridge(), { probeWebSocket })
+        const manager = new CodexConnectionManager(bridge)
+        const client = new CodexClient({
+            bridge, apiKey: 'k', baseUrl: 'http://127.0.0.1:8317/v1',
+            sessionId: 'sess-wd', connectionManager: manager,
+        })
+        bridge.queueWebSocket({ frames: [{ kind: 'websocket-open' }] })
+        bridge.queueWebSocketSendResponse([{
+            kind: 'websocket-text', data: JSON.stringify({ type: 'response.created', response: { id: 'thinking' } }),
+        }])
+        const controller = new AbortController()
+        const pending = drainStream(client.stream(
+            { model, systemPrompt: 'sys', entries: makeUserEntries(), seed: seedAssistant() },
+            controller.signal,
+        ))
+        try {
+            await vi.advanceTimersByTimeAsync(180_000)
+            expect(probeWebSocket.mock.calls.length).toBeGreaterThan(1)
+            expect(manager.liveSocketCount).toBe(1)
+            connected = false
+            await vi.advanceTimersByTimeAsync(60_000)
+            const result = await Promise.race([pending, Promise.resolve(undefined)])
+            expect(result?.error).toMatchObject({ message: expect.stringContaining('closed before response.completed') })
+            expect(manager.liveSocketCount).toBe(0)
+            expect(manager.cachedSessionCount).toBe(0)
+            expect(vi.getTimerCount()).toBe(0)
+        } finally {
+            controller.abort()
+            await pending
+            await manager.dispose()
+        }
+    })
+
     it('triggers STREAM_STALLED and evicts socket when no initial protocol frame arrives', async () => {
         vi.useFakeTimers()
         const bridge = new FakeNativeBridge()

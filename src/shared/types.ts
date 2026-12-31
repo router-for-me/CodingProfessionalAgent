@@ -765,6 +765,7 @@ export interface ElectronBridgeApi {
   // WebSocket
   OpenWebSocket(req: WebSocketOpenRequest): Promise<void>
   SendWebSocket(operationId: string, payload: string): Promise<void>
+  GetWebSocketSequence(operationId: string): Promise<number | null>
   CancelOperation(operationId: string): Promise<void>
 
   // HTTP

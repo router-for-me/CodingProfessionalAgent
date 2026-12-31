@@ -87,7 +87,7 @@ import { useSettingsStore } from '@/stores/settingsStore'
 import { useSubAgentStore } from '@/stores/subAgentStore'
 import { useWorktreeSetupStore } from '@/stores/worktreeSetupStore'
 import { useUiStore } from '@/stores/uiStore'
-import type { ComposerImage, ComposerRunStatus, EntryVisibility } from '@cpa/plugin-api'
+import type { AgentRunStatus, ComposerImage, ComposerRunStatus, EntryVisibility } from '@cpa/plugin-api'
 import i18n from '@/i18n'
 import type { AgentService } from './AgentService'
 import {
@@ -3881,7 +3881,8 @@ function replaceUserEntryText(entry: UserEntry, text: string, skillReferences?: 
 
 function mapEventToBroadcastStatus(
     event: AgentRunEvent,
-): 'running' | 'thinking' | 'tool' | 'idle' | null {
+    current: AgentRunStatus,
+): AgentRunStatus | null {
     switch (event.type) {
         case 'tool-approval-required':
         case 'tool-start':
@@ -3905,12 +3906,15 @@ function mapEventToBroadcastStatus(
             }
             return 'running'
         }
+        case 'retrying':
+            return 'retrying'
         case 'assistant-start':
+            // A retry resets the assistant placeholder before the provider replies.
+            return current === 'retrying' ? current : 'running'
         case 'assistant-end':
         case 'agent-start':
         case 'compaction-start':
         case 'compaction-end':
-        case 'retrying':
             return 'running'
         // The finalizer announces idle only after the authoritative event has been sent.
         case 'agent-end':
@@ -3931,6 +3935,7 @@ function mapRunStatus(
         case 'agent-start':
             return current === 'compacting' ? 'compacting' : 'connecting'
         case 'assistant-start':
+            return current === 'retrying' ? current : 'streaming'
         case 'assistant-update':
             return 'streaming'
         case 'tool-approval-required':
@@ -5783,8 +5788,7 @@ export function useAgentStream(
 
                 // Background lifecycle — callers may navigate immediately after accept.
                 void (async () => {
-                    let currentBroadcastStatus: 'running' | 'thinking' | 'tool' | 'idle' =
-                        'running'
+                    let currentBroadcastStatus: AgentRunStatus = 'running'
                     let runSucceeded = false
                     let hasError = false
                     let lastErrorMessage: string | undefined
@@ -5876,8 +5880,7 @@ export function useAgentStream(
                             if (publishing) {
                                 flight.terminal = { delivery: publishing, succeeded: !hasError, errorMessage: lastErrorMessage }
                             }
-                            const nextBroadcastStatus =
-                                mapEventToBroadcastStatus(event)
+                            const nextBroadcastStatus = mapEventToBroadcastStatus(event, currentBroadcastStatus)
                             if (
                                 nextBroadcastStatus &&
                                 nextBroadcastStatus !== currentBroadcastStatus
@@ -6933,7 +6936,7 @@ export function useAgentStream(
             )
 
             void (async () => {
-                let currentBroadcastStatus: 'running' | 'thinking' | 'tool' | 'idle' = 'running'
+                let currentBroadcastStatus: AgentRunStatus = 'running'
                 let runSucceeded = false
                 let hasError = false
                 let lastErrorMessage: string | undefined
@@ -7022,7 +7025,7 @@ export function useAgentStream(
                         if (publishing) {
                             flight.terminal = { delivery: publishing, succeeded: !hasError, errorMessage: lastErrorMessage }
                         }
-                        const nextBroadcastStatus = mapEventToBroadcastStatus(event)
+                        const nextBroadcastStatus = mapEventToBroadcastStatus(event, currentBroadcastStatus)
                         if (nextBroadcastStatus && nextBroadcastStatus !== currentBroadcastStatus) {
                             currentBroadcastStatus = nextBroadcastStatus
                             void getHostBridge()?.SessionBroadcastRunStatus(

@@ -126,6 +126,28 @@ describe('ChatView', () => {
         expect(listeners.size).toBe(0)
     })
 
+    it('shows retries only on visible turns and clears the hint without writing history', () => {
+        let run = { status: 'retrying', runId: 'run-1' }
+        mockServices.sessions.getActiveRun = () => run
+        const view = () => (
+            <HostServicesProvider services={mockServices}>
+                <ChatView sessionId="test-session-1" />
+            </HostServicesProvider>
+        )
+        const { rerender, unmount } = render(view())
+        expect(screen.getByRole('status')).toHaveTextContent('Retrying…')
+        run = { ...run, status: 'running' }
+        rerender(view())
+        expect(screen.queryByText('Retrying…')).not.toBeInTheDocument()
+        mockEntries = [{ kind: 'user', visibility: 'internal', content: [{ type: 'text', text: 'background' }] }]
+        run = { ...run, status: 'retrying' }
+        rerender(view())
+        expect(screen.queryByText('Retrying…')).not.toBeInTheDocument()
+        expect(mockServices.chatMessages.replaceSessionEntries).not.toHaveBeenCalled()
+        expect(mockServices.chatMessages.schedulePersist).not.toHaveBeenCalled()
+        unmount()
+    })
+
     it('reflects active running status from agent run state', () => {
         mockServices.chatMessages.getAgentRunState = () => ({
             isStreaming: true,

@@ -4,6 +4,7 @@ import type { WebSocketOpenRequest } from '../../shared/types.js'
 import type { EventEmitter } from './processService.js'
 import { getUserAgent } from '../utils/version.js'
 
+const TCP_KEEP_ALIVE_IDLE_MS = 30_000
 export const DEFAULT_RESUME_PING_TIMEOUT_MS = 5_000
 export const DEFAULT_GRACEFUL_CLOSE_TIMEOUT_MS = 2_000
 export const RESUME_STALLED_ERROR = 'websocket error: connection stalled after system resume'
@@ -154,6 +155,13 @@ export class WebSocketService {
         }
     }
 
+    /** Last native event emitted on this connection, or null if it is no longer open. */
+    getWebSocketSequence(operationId: string): number | null {
+        const op = this.operations.get(operationId)
+        if (!op || op.terminated || op.ws.readyState !== WebSocket.OPEN) return null
+        return op.sequence - 1
+    }
+
     async openWebSocket(req: WebSocketOpenRequest): Promise<void> {
         const { operationId, url, headers, connectTimeoutMs } = req
         if (!url) {
@@ -200,6 +208,12 @@ export class WebSocketService {
                 }
             }, connectTimeoutMs)
         }
+
+        // Detect dead TCP paths without requiring a busy inference server to read
+        // WebSocket Ping frames or timing out a Ping queued behind a large request.
+        ws.once('upgrade', ({ socket }) => {
+            socket.setKeepAlive(true, TCP_KEEP_ALIVE_IDLE_MS)
+        })
 
         ws.on('open', () => {
             if (op.connectTimer) {

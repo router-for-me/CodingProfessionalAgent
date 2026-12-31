@@ -64,6 +64,7 @@ class OperationQueue {
     private readonly buffer: NativeEvent[] = []
     private readonly waiters: Waiter[] = []
     private nextSequence = 1
+    private lastProbedSequence = 0
     private terminal = false
     private closed = false
     private iteratorTaken = false
@@ -72,6 +73,7 @@ class OperationQueue {
 
     constructor(
         readonly operationId: string,
+        private readonly isWebSocket: boolean,
         private readonly onRelease: () => void,
     ) {}
 
@@ -80,16 +82,28 @@ class OperationQueue {
         return this.closed || this.terminal || this.failure !== undefined
     }
 
-    /** Accept only the next expected sequence; ignore duplicates, gaps, and late events. */
+    /** Allow a full probe interval for events that were still in transit at the last check. */
+    checkWebSocketProgress(lastEmitted: number | null): boolean {
+        if (this.isSettled) return true // Let the consumer drain the accepted terminal.
+        if (lastEmitted === null || this.nextSequence <= this.lastProbedSequence) return false
+        this.lastProbedSequence = lastEmitted
+        return true
+    }
+
+    /** Data must be contiguous. A closed WebSocket cannot supply a missing frame. */
     push(event: NativeEvent): boolean {
         if (this.closed || this.terminal || this.failure !== undefined) {
             return false
         }
-        if (event.sequence !== this.nextSequence) {
+        const terminal = isTerminalEventKind(event.kind)
+        if (
+            event.sequence !== this.nextSequence &&
+            !(this.isWebSocket && terminal && event.sequence > this.nextSequence)
+        ) {
             return false
         }
-        this.nextSequence += 1
-        if (isTerminalEventKind(event.kind)) {
+        this.nextSequence = event.sequence + 1
+        if (terminal) {
             this.terminal = true
         }
 
@@ -97,7 +111,7 @@ class OperationQueue {
             const waiter = this.waiters.shift()!
             waiter.resolve({ value: event, done: false })
             // Terminal wakes one waiter with the event; remaining waiters resolve done (FIFO).
-            if (isTerminalEventKind(event.kind)) {
+            if (terminal) {
                 this.resolveWaitersDone()
             }
             return true
@@ -355,6 +369,7 @@ export function createDefaultBindings(): NativeBridgeBindings {
             }
             throw new Error('Host bridge SendWebSocket is unavailable')
         },
+        GetWebSocketSequence: (operationId) => ensureHostCapabilityFacade().GetWebSocketSequence(operationId),
         StartProcess: (req) => {
             const bridge = ensureHostCapabilityFacade()
             if (bridge?.StartProcess) {
@@ -512,12 +527,20 @@ export class ElectronNativeBridge implements NativeBridge {
     /** Per-op cancel latch so manager close + bridge dispose never double CancelOperation. */
     private readonly cancelledOps = new Set<string>()
     private readonly unsubscribe: () => void
+    readonly probeWebSocket?: (operationId: string) => Promise<boolean>
     private disposed = false
 
     constructor(
         private readonly bindings: NativeBridgeBindings = createDefaultBindings(),
         eventSource: NativeEventSource = createElectronEventSource(),
     ) {
+        const getSequence = bindings.GetWebSocketSequence?.bind(bindings)
+        if (getSequence) {
+            this.probeWebSocket = async (operationId) => {
+                const queue = this.queues.get(operationId)
+                return !!queue && queue.checkWebSocketProgress(await getSequence(operationId))
+            }
+        }
         this.unsubscribe = eventSource.on((event) => {
             this.route(event)
         })
@@ -640,7 +663,7 @@ export class ElectronNativeBridge implements NativeBridge {
     async openWebSocket(input: WebSocketOpenInput): Promise<NativeOperation> {
         // Register the queue before the binding call so dial-time events cannot be lost.
         // Abort is armed only after the operation is registered successfully.
-        const queue = this.ensureQueue(input.operationId)
+        const queue = this.ensureQueue(input.operationId, true)
         try {
             await this.bindings.OpenWebSocket({
                 operationId: input.operationId,
@@ -825,12 +848,12 @@ export class ElectronNativeBridge implements NativeBridge {
         }
     }
 
-    private ensureQueue(operationId: string): OperationQueue {
+    private ensureQueue(operationId: string, isWebSocket = false): OperationQueue {
         const existing = this.queues.get(operationId)
         if (existing) {
             return existing
         }
-        const queue = new OperationQueue(operationId, () => {
+        const queue = new OperationQueue(operationId, isWebSocket, () => {
             this.queues.delete(operationId)
             this.liveOps.delete(operationId)
             this.clearAbort(operationId)

@@ -473,6 +473,7 @@ export function ChatView(props: ChatViewProps) {
                     activeTurnStartedAt={worktreeRestart?.startedAt}
                     isCompacting={isCompacting && !isSilentInternalTurn && !isBotSession}
                     isBuildingSystemPrompt={isBuildingSystemPrompt && !isSilentInternalTurn}
+                    isRetrying={activeRun?.status === 'retrying' && !isSilentInternalTurn}
                     contentTestId="message-list-content"
                 />
             </div>

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { EventEmitter as NodeEventEmitter } from 'node:events'
+import { Socket } from 'node:net'
 import { WebSocketServer, type WebSocket as WsSocket } from 'ws'
 import type { NativeEvent } from '../src/shared/types.js'
 import {
@@ -163,6 +164,52 @@ describe('WebSocketService', () => {
         } finally {
             ;(serverSocket as unknown as { _socket?: { resume: () => void } } | undefined)?._socket?.resume()
             boundedService.dispose()
+        }
+    })
+
+    it('preserves a slow reply when the server cannot read control frames during inference', async () => {
+        const keepAlive = vi.spyOn(Socket.prototype, 'setKeepAlive')
+        const id = 'ws-probe'
+        let peer: WsSocket | undefined
+        let pings = 0
+        const messages: string[] = []
+        wss.on('connection', (socket) => {
+            peer = socket
+            socket.on('ping', () => { pings += 1 })
+            socket.on('message', (data) => messages.push(data.toString()))
+        })
+        try {
+            await service.openWebSocket({
+                operationId: id, url: `ws://127.0.0.1:${port}`, headers: null, connectTimeoutMs: 2000,
+            })
+            await waitFor(() => emittedEvents.some((event) => event.kind === 'websocket-open'))
+            expect(keepAlive).toHaveBeenCalledWith(true, 30_000)
+            await service.sendWebSocket(id, 'request')
+            await waitFor(() => messages.length === 1)
+            // A synchronous handler can keep writing while delaying reads (including Ping).
+            peer!.pause()
+            vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+            try {
+                expect(service.getWebSocketSequence(id)).toBe(1)
+                await vi.advanceTimersByTimeAsync(180_000)
+                expect(service.getWebSocketSequence(id)).toBe(1)
+                expect(emittedEvents.map((event) => event.kind)).toEqual(['websocket-open'])
+            } finally {
+                vi.useRealTimers()
+            }
+            peer!.send('response.completed')
+            await waitFor(() => emittedEvents.some((event) => event.kind === 'websocket-text'))
+            expect(emittedEvents.at(-1)).toMatchObject({ sequence: 2, data: 'response.completed' })
+            expect(service.getWebSocketSequence(id)).toBe(2)
+            peer!.resume()
+            service.cancelOperation(id)
+            expect(service.getWebSocketSequence(id)).toBeNull()
+            await waitFor(() => peer?.readyState === peer?.CLOSED)
+            expect(messages).toEqual(['request'])
+            expect(pings).toBe(0)
+        } finally {
+            peer?.resume()
+            keepAlive.mockRestore()
         }
     })
 

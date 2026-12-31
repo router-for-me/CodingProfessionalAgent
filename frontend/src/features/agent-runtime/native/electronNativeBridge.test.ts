@@ -126,6 +126,68 @@ describe('ElectronNativeBridge event routing', () => {
         ])
     })
 
+    it.each([
+        { kind: 'done', closeCode: 1006 },
+        { kind: 'error', error: 'websocket error: read ECONNRESET' },
+        { kind: 'cancelled' },
+    ])('delivers WebSocket $kind across a missing frame without accepting out-of-order data', async (terminal) => {
+        const source = createFakeEventSource()
+        const bridge = new ElectronNativeBridge(createFakeBindings(), source)
+        const operationId = 'ws-gap'
+        const operation = await bridge.openWebSocket({
+            operationId, url: 'ws://localhost/', connectTimeoutMs: 1000,
+        })
+        const iterator = operation.events[Symbol.asyncIterator]()
+        source.emit({ operationId, sequence: 1, kind: 'websocket-open' })
+        await iterator.next()
+        const pending = iterator.next()
+        source.emit({ operationId, sequence: 3, kind: 'websocket-text', data: 'out of order' })
+        source.emit({ operationId, sequence: 4, ...terminal })
+        source.emit({ operationId, sequence: 2, kind: 'websocket-text', data: 'late' })
+        try {
+            await expect(pending).resolves.toMatchObject({ done: false, value: { sequence: 4, ...terminal } })
+            await expect(iterator.next()).resolves.toMatchObject({ done: true })
+        } finally {
+            await bridge.dispose()
+        }
+    })
+
+    it('allows native events still in transit but detects a lost last frame without a later event', async () => {
+        const source = createFakeEventSource()
+        let lastEmitted = 2
+        const bindings = createFakeBindings({ GetWebSocketSequence: async () => lastEmitted })
+        const bridge = new ElectronNativeBridge(bindings, source)
+        const operationId = 'ws-delayed'
+        await bridge.openWebSocket({ operationId, url: 'ws://localhost/', connectTimeoutMs: 1000 })
+        try {
+            source.emit({ operationId, sequence: 1, kind: 'websocket-open' })
+            await expect(bridge.probeWebSocket!(operationId)).resolves.toBe(true)
+            source.emit({ operationId, sequence: 2, kind: 'websocket-text', data: 'delayed' })
+            await expect(bridge.probeWebSocket!(operationId)).resolves.toBe(true)
+            await expect(bridge.probeWebSocket!(operationId)).resolves.toBe(true)
+
+            lastEmitted = 3
+            await expect(bridge.probeWebSocket!(operationId)).resolves.toBe(true)
+            await expect(bridge.probeWebSocket!(operationId)).resolves.toBe(false)
+        } finally {
+            await bridge.dispose()
+        }
+    })
+
+    it('does not accept a process exit across a sequence gap', async () => {
+        const source = createFakeEventSource()
+        const bridge = new ElectronNativeBridge(createFakeBindings(), source)
+        const operationId = 'process-gap'
+        const operation = await bridge.startProcess({ operationId, executable: 'echo' })
+        source.emit({ operationId, sequence: 2, kind: 'done', exitCode: 0 })
+        source.emit({ operationId, sequence: 1, kind: 'process-stdout', data: 'first' })
+        source.emit({ operationId, sequence: 2, kind: 'done', exitCode: 1 })
+        await expect(collect(operation)).resolves.toMatchObject([
+            { kind: 'process-stdout', data: 'first' }, { kind: 'done', exitCode: 1 },
+        ])
+        await bridge.dispose()
+    })
+
     it('ignores events for unknown operations', async () => {
         const source = createFakeEventSource()
         const bridge = new ElectronNativeBridge(createFakeBindings(), source)
